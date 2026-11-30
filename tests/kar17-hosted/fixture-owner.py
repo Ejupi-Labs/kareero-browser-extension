@@ -6,6 +6,7 @@ source, fresh host, Docker engine and isolated browser scope. It must treat a
 timeout or mismatched inventory as unknown and preserve its first failure.
 """
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ import time
 
 BASE = Path(__file__).resolve().parent
 ASSETS = {
-    'fixture.compose.yml': '8394d446c69beb4a3c94f9153b99743dcdd8ff7ca9581aaa3a28dd26a05fca4f',
+    'fixture.compose.yml': '9d693843d6e12b098274283c17dd07128ff53b46d0e173b0fe5d42462216988e',
     'fixture-gateway.conf': 'e1ebe3486349bb8b14272e56b9cc0a918d1e042ddb03dbeb0acf4451fc0a3b15',
     'fixture-bootstrap.sql': '2f312857bd7a81a92c5fff9412294ad9de0bdc36ffe6a5ae0bf18d6fc6fa6e92',
     'fixture-seed.py': '2f3bba3762795bfb22b02dc1eba8a516ec298a26357f7ed0364129e48d77bfd3',
@@ -82,19 +83,104 @@ def validate_image(data, ref, config_id):
 
 
 def validate_gateway(data, project):
-    if len(data) != 1:
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
         return False
     item = data[0]
     config = item.get('Config') or {}
+    if not isinstance(config, dict):
+        return False
     labels = config.get('Labels') or {}
-    ports = (item.get('NetworkSettings') or {}).get('Ports') or {}
+    net_settings = item.get('NetworkSettings') or {}
+    host = item.get('HostConfig') or {}
+    state = item.get('State') or {}
+    if not all(isinstance(value, dict) for value in (labels, net_settings, host, state)):
+        return False
+    ports = net_settings.get('Ports')
+    bindings = host.get('PortBindings')
+    ports = {} if ports is None else ports
+    bindings = {} if bindings is None else bindings
     return (labels.get('com.docker.compose.project') == project
             and labels.get('com.docker.compose.service') == 'gateway'
             and config.get('Image') == IMAGES['gateway']
-            and (item.get('State') or {}).get('Running') is True
-            and (item.get('HostConfig') or {}).get('Privileged') is False
-            and ports.get('8080/tcp') == [{'HostIp': '127.0.0.1', 'HostPort': '18669'}]
-            and not any(value for key, value in ports.items() if key != '8080/tcp'))
+            and state.get('Running') is True
+            and host.get('Privileged') is False and host.get('PublishAllPorts') is False
+            and isinstance(bindings, dict) and not bindings
+            and isinstance(ports, dict) and not any(ports.values()))
+
+
+def gateway_endpoint(gateway, network, project):
+    """Join the exact gateway's inspected ingress attachment and network member."""
+    if not validate_gateway([gateway], project):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_MISMATCH')
+    if not isinstance(network, dict):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    identifier = gateway.get('Id') or ''
+    net_id, name = network.get('Id') or '', network.get('Name')
+    labels = network.get('Labels') or {}
+    if not (isinstance(identifier, str) and isinstance(net_id, str)
+            and re.fullmatch(r'[0-9a-f]{64}', identifier) and re.fullmatch(r'[0-9a-f]{64}', net_id)
+            and name == project + '_ingress' and network.get('Internal') is True
+            and network.get('Driver') == 'bridge' and network.get('EnableIPv6') is False
+            and isinstance(labels, dict) and labels.get('com.docker.compose.project') == project):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    members = network.get('Containers') or {}
+    attachments = (gateway.get('NetworkSettings') or {}).get('Networks') or {}
+    if not isinstance(members, dict) or not isinstance(attachments, dict) or set(members) != {identifier}:
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    attachment = attachments.get(name) or {}
+    if not isinstance(members[identifier], dict) or not isinstance(attachment, dict):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    member = members[identifier]
+    endpoint = attachment.get('EndpointID') or ''
+    if not (attachment.get('NetworkID') == net_id and isinstance(endpoint, str) and re.fullmatch(r'[0-9a-f]{64}', endpoint)
+            and member.get('EndpointID') == endpoint and not member.get('IPv6Address')):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    ipam = network.get('IPAM') or {}
+    configs = ipam.get('Config') or [] if isinstance(ipam, dict) else []
+    if not isinstance(configs, list) or len(configs) != 1 or not isinstance(configs[0], dict):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    try:
+        subnet = ipaddress.IPv4Network(configs[0]['Subnet'], strict=True)
+        interface = ipaddress.IPv4Interface(member['IPv4Address'])
+        router = ipaddress.IPv4Address(configs[0]['Gateway'])
+        address = interface.ip
+        permitted = tuple(ipaddress.IPv4Network(value) for value in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+        if not (any(subnet.subnet_of(block) for block in permitted) and interface.network == subnet
+                and address not in (subnet.network_address, subnet.broadcast_address, router)
+                and router in subnet and router not in (subnet.network_address, subnet.broadcast_address)
+                and attachment.get('IPAddress') == str(address)
+                and attachment.get('Gateway') in ('', str(router))
+                and not attachment.get('GlobalIPv6Address') and not attachment.get('IPv6Gateway')
+                and type(attachment.get('IPPrefixLen')) is int and attachment['IPPrefixLen'] == subnet.prefixlen):
+            raise ValueError('address')
+    except (KeyError, ValueError, TypeError):
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    default_bridge = 'br-' + net_id[:12]
+    options = network.get('Options')
+    options = {} if options is None else options
+    if not isinstance(options, dict) or options.get('com.docker.network.bridge.name', default_bridge) != default_bridge:
+        raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+    return {'address': str(address), 'network': net_id, 'endpoint': endpoint,
+            'bridge': default_bridge, 'subnet': str(subnet), 'router': str(router)}
+
+
+def validate_host_route(endpoint, routes, links):
+    if not (isinstance(routes, list) and len(routes) == 1 and isinstance(routes[0], dict)
+            and isinstance(links, list) and len(links) == 1 and isinstance(links[0], dict)):
+        return False
+    route, link = routes[0], links[0]
+    try:
+        subnet = ipaddress.IPv4Network(endpoint['subnet'], strict=True)
+        local = {(value.get('local'), value.get('prefixlen')) for value in link.get('addr_info', []) if value.get('family') == 'inet'}
+        return (route.get('dst') in (endpoint['address'], endpoint['address'] + '/32')
+                and route.get('dev') == endpoint['bridge'] and not route.get('gateway')
+                and (route.get('prefsrc') or route.get('src')) == endpoint['router']
+                and link.get('ifname') == endpoint['bridge'] and isinstance(link.get('flags'), list)
+                and 'UP' in link['flags']
+                and (link.get('linkinfo') or {}).get('info_kind') == 'bridge'
+                and (endpoint['router'], subnet.prefixlen) in local)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def container_image_matches(item, service, image_modes):
@@ -173,13 +259,18 @@ def validate_container(item, project, image_modes):
     wanted_networks = {project + '_backend'}
     if service == 'gateway':
         wanted_networks.add(project + '_ingress')
-    ports = (item.get('NetworkSettings') or {}).get('Ports') or {}
+    ports = (item.get('NetworkSettings') or {}).get('Ports')
+    host = item.get('HostConfig') or {}
+    bindings = host.get('PortBindings')
+    ports = {} if ports is None else ports
+    bindings = {} if bindings is None else bindings
     valid = (service in IMAGES and labels.get('com.docker.compose.project') == project
              and re.fullmatch(r'[0-9a-f]{64}', identifier) is not None
              and config.get('Image') == IMAGES.get(service)
              and container_image_matches(item, service, image_modes)
              and (item.get('State') or {}).get('Running') is True
-             and (item.get('HostConfig') or {}).get('Privileged') is False
+             and host.get('Privileged') is False and host.get('PublishAllPorts') is False
+             and isinstance(bindings, dict) and not bindings and isinstance(ports, dict)
              and actual_networks == wanted_networks)
     if not valid:
         return None
@@ -326,8 +417,31 @@ class FixtureOwner:
             raise FixtureUnavailable('FIXTURE_INVENTORY_UNAVAILABLE', unknown=True)
         return data[0]
 
-    def snapshot(self):
+    def host_route(self, endpoint):
+        try:
+            binary = Path('/usr/sbin/ip').resolve(strict=True)
+            info = binary.stat()
+        except OSError:
+            raise FixtureUnavailable('FIXTURE_GATEWAY_ROUTE_UNAVAILABLE')
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not stat.S_IMODE(info.st_mode) & 0o022):
+            raise FixtureUnavailable('FIXTURE_GATEWAY_ROUTE_UNAVAILABLE')
+        def query(args):
+            try:
+                result = subprocess.run([str(binary), '-j', *args], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                if result.returncode != 0 or len(result.stdout) > 65536:
+                    raise ValueError('route')
+                return json.loads(result.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise FixtureUnavailable('FIXTURE_GATEWAY_ROUTE_UNAVAILABLE')
+        routes = query(['-4', 'route', 'get', endpoint['address']])
+        links = query(['-details', '-4', 'address', 'show', 'dev', endpoint['bridge']])
+        if not validate_host_route(endpoint, routes, links):
+            raise FixtureUnavailable('FIXTURE_GATEWAY_ROUTE_UNAVAILABLE')
+
+    def snapshot(self, *, require_route=True):
         containers = {}
+        gateway_item = ingress = None
         for identifier in self.list_ids('container'):
             item = self.inspect('container', identifier)
             bound = validate_container(item, self.project, self.image_modes)
@@ -336,6 +450,8 @@ class FixtureOwner:
             if observed_mounts(item) != allowed_mounts(self.scope, self.project, bound[0]):
                 raise FixtureUnavailable('FIXTURE_INVENTORY_MISMATCH', unknown=True)
             containers[bound[0]] = bound[1]
+            if bound[0] == 'gateway':
+                gateway_item = item
         if set(containers) != set(IMAGES):
             raise FixtureUnavailable('FIXTURE_INVENTORY_MISMATCH', unknown=True)
         volumes = {}
@@ -362,9 +478,16 @@ class FixtureOwner:
                     or not re.fullmatch(r'[0-9a-f]{64}', full_id or '')):
                 raise FixtureUnavailable('FIXTURE_INVENTORY_MISMATCH', unknown=True)
             networks[name] = full_id
+            if name == self.project + '_ingress':
+                ingress = item
         if len(networks) != 2:
             raise FixtureUnavailable('FIXTURE_INVENTORY_MISMATCH', unknown=True)
-        return {'containers': containers, 'volumes': volumes, 'networks': networks}
+        if gateway_item is None or ingress is None:
+            raise FixtureUnavailable('FIXTURE_GATEWAY_ENDPOINT_MISMATCH')
+        endpoint = gateway_endpoint(gateway_item, ingress, self.project)
+        if require_route:
+            self.host_route(endpoint)
+        return {'containers': containers, 'volumes': volumes, 'networks': networks, 'gatewayEndpoint': endpoint}
 
     def preflight(self):
         for service, ref in IMAGES.items():
@@ -515,7 +638,7 @@ class FixtureOwner:
         self.inventory = self.snapshot()
         # The final controller must add backend isolation, all container/network
         # identities and fixture-evidence before allowing a browser launch.
-        return 'GATEWAY_MAPPING_MATCHED'
+        return 'PRIVATE_GATEWAY_MATCHED'
 
     def database_binding(self):
         raw = self.command(['container', 'ls', '-q', '--all', '--filter',
@@ -566,7 +689,7 @@ class FixtureOwner:
             raise FixtureUnavailable('FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
         recovery = self.inventory is None
         if self.inventory is not None:
-            if self.snapshot() != self.inventory:
+            if self.snapshot(require_route=False) != self.inventory:
                 raise FixtureUnavailable('FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
             bound = {'containers': {identifier: service for service, identifier in self.inventory['containers'].items()},
                      'volumes': self.inventory['volumes'], 'networks': self.inventory['networks']}

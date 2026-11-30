@@ -5,6 +5,7 @@ import grp
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import resource
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -30,8 +32,8 @@ CHROME_SHA = '6c7439981240ba7fb05c3534b4aa3ea3104ce388f300c2bbdf66884f8c554098'
 CHROME_SIZE = 142083448
 MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
 PINS = {
-    'fixture-owner.py': 'fb4b7a879306211eb229595177610159f25cd3c9b2356a6366977af5a40f4178',
-    'relay.py': 'adbb2edb61591b39914bd8d0950f290abda2642141b44db58f563835844d5a4e',
+    'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
+    'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': '0a1b8976cea6c5c5018d7f2a43232e2a135b7984d3cf4fe83303780994da77a6',
     'browser-session.py': '92988f9bd5f2570b80f4c6025a1696244d09655d7a7c02a81c437e10df1d4f46',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
@@ -70,6 +72,7 @@ FIXTURE_REASONS = {'FIXTURE_SOURCE_MISMATCH', 'FIXTURE_PARENT_UNAVAILABLE', 'DOC
                    'FIXTURE_DATABASE_BINDING_UNAVAILABLE', 'FIXTURE_DATABASE_BINDING_CHANGED',
                    'FIXTURE_INITIALIZE_UNAVAILABLE', 'FIXTURE_SEED_UNAVAILABLE',
                    'FIXTURE_SERVICE_UNAVAILABLE', 'FIXTURE_GATEWAY_UNAVAILABLE', 'FIXTURE_GATEWAY_MISMATCH',
+                   'FIXTURE_GATEWAY_ENDPOINT_MISMATCH', 'FIXTURE_GATEWAY_ROUTE_UNAVAILABLE',
                    'FIXTURE_SCOPE_MISMATCH', 'FIXTURE_INVENTORY_UNAVAILABLE', 'FIXTURE_INVENTORY_MISMATCH'}
 
 
@@ -220,6 +223,55 @@ def extension_binding(token, uid, gid):
     return result['binding']
 
 
+def gateway_reachable(endpoint):
+    try:
+        address = ipaddress.IPv4Address(endpoint['address'])
+        router = ipaddress.IPv4Address(endpoint['router'])
+        subnet = ipaddress.IPv4Network(endpoint['subnet'], strict=True)
+        private = tuple(ipaddress.IPv4Network(value) for value in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+        if (not any(subnet.subnet_of(block) for block in private) or address not in subnet or router not in subnet
+                or address in (router, subnet.network_address, subnet.broadcast_address)):
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.settimeout(3)
+            connection.connect((endpoint['address'], 8080))
+            return (connection.getpeername() == (endpoint['address'], 8080)
+                    and connection.getsockname()[0] == endpoint['router'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def fixture_rebind_failure(fixture, unavailable_type):
+    try:
+        return None if fixture.snapshot() == fixture.inventory else 'FIXTURE_REBIND_UNAVAILABLE'
+    except unavailable_type as exc:
+        return exc.stage if exc.stage in FIXTURE_REASONS else 'FIXTURE_REBIND_UNAVAILABLE'
+    except Exception:
+        return 'FIXTURE_REBIND_UNAVAILABLE'
+
+
+def preinput_gate(fixture, unavailable_type, write_marker):
+    failure = fixture_rebind_failure(fixture, unavailable_type)
+    if failure is not None:
+        return failure
+    try:
+        write_marker()
+    except Exception:
+        return 'ATTESTATION_UNAVAILABLE'
+    return None
+
+
+def write_attestation(scope, gid):
+    marker = scope / 'outer-attestation'
+    fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(b'OWNER_SCOPE_VERIFIED\n')
+    os.chmod(marker, 0o640)
+    bound = marker.lstat()
+    need(stat.S_ISREG(bound.st_mode) and bound.st_uid == os.geteuid()
+         and bound.st_gid == gid and bound.st_nlink == 1, 'ATTESTATION_UNAVAILABLE')
+
+
 def public_session(data):
     if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
@@ -281,6 +333,7 @@ def main(args):
     session_terminal = False
     account_attempted = False
     scope_joined = False
+    deferred_gateway_failure = None
     fixture_closed = browser_closed = False
     try:
         need(args == ['--run-owned'] and sys.platform == 'linux' and platform.machine() in ('aarch64', 'arm64')
@@ -317,7 +370,10 @@ def main(args):
             facts['fixtureRole'] = 'APP_TCP_READ_MATCHED'
         if fixture.sql_read_observation == 'POSTGRES_UID_SQL_READ_MATCHED':
             facts['fixtureSqlRead'] = 'POSTGRES_UID_SQL_READ_MATCHED'
-        facts['fixture'] = 'OWNED_GATEWAY_MAPPING_MATCHED'
+        facts['fixture'] = 'OWNED_PRIVATE_GATEWAY_MATCHED'
+        need(gateway_reachable(fixture.inventory['gatewayEndpoint']), 'FIXTURE_GATEWAY_REACHABILITY_UNAVAILABLE')
+        need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
+        facts['gatewayReachability'] = 'HOST_TCP_CONNECTED'
         token = secrets.token_hex(16)
         account = 'kar17' + token[:16]
         try:
@@ -374,7 +430,8 @@ def main(args):
         cgroup_identity = (info.st_dev, info.st_ino)
         need(cgroup_empty(cgroup, cgroup_identity), 'CGROUP_UNAVAILABLE', unknown=True)
         relay_env = {'PATH': '/usr/bin:/bin', 'KAR17_SCOPE_DIR': str(scope), 'KAR17_HOST_UID': str(os.geteuid()),
-                     'KAR17_BROWSER_UID': str(uid), 'KAR17_BROWSER_GID': str(gid)}
+                     'KAR17_BROWSER_UID': str(uid), 'KAR17_BROWSER_GID': str(gid),
+                     'KAR17_GATEWAY_IPV4': fixture.inventory['gatewayEndpoint']['address']}
         relay = subprocess.Popen([sys.executable, '-B', str(scope / 'relay.py'), 'host'], env=relay_env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
         relay_fd = os.pidfd_open(relay.pid)
@@ -405,25 +462,22 @@ def main(args):
                     except subprocess.TimeoutExpired:
                         raise Stop('SESSION_TERMINAL_UNKNOWN', unknown=True)
                     raise Stop('SESSION_DEADLINE')
-                if not scope_joined:
+                if not scope_joined and deferred_gateway_failure is None:
+                    probe_matched = False
                     try:
                         result = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), token, str(uid)],
                                      'SCOPE_PROBE_UNAVAILABLE', privileged=True, output=True, timeout=15)
-                        if json.loads(result) == {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}:
-                            marker = scope / 'outer-attestation'
-                            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640)
-                            with os.fdopen(fd, 'wb') as stream:
-                                stream.write(b'OWNER_SCOPE_VERIFIED\n')
-                            os.chmod(marker, 0o640)
-                            bound = marker.lstat()
-                            need(stat.S_ISREG(bound.st_mode) and bound.st_uid == os.geteuid()
-                                 and bound.st_gid == gid and bound.st_nlink == 1, 'ATTESTATION_UNAVAILABLE')
-                            scope_joined = True
+                        probe_matched = json.loads(result) == {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}
                     except Stop as exc:
                         if exc.unknown:
                             raise
                     except ValueError:
                         pass
+                    if probe_matched:
+                        deferred_gateway_failure = preinput_gate(fixture, fixture_module.FixtureUnavailable,
+                                                                 lambda: write_attestation(scope, gid))
+                        if deferred_gateway_failure is None:
+                            scope_joined = True
                 time.sleep(.25)
             session_terminal = True
             need(output.tell() <= 65536, 'SESSION_RECEIPT_UNAVAILABLE')
@@ -441,16 +495,18 @@ def main(args):
         facts['browserCleanup'] = 'CGROUP_AND_UID_EMPTY'
         need(extension_binding(token, uid, gid) == extension_before, 'EXTENSION_CUSTODY_UNAVAILABLE')
         facts['extensionCustody'] = 'EXACT_PACKAGE_BEFORE_AFTER'
+        if deferred_gateway_failure is not None:
+            raise Stop(deferred_gateway_failure)
         need(projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY', 'CHROME_JOURNEY_INCOMPLETE')
         need(scope_joined, 'SCOPE_PROBE_UNAVAILABLE')
         need(relay.poll() is None and (scope / 'ingress.sock').lstat().st_ino == relay_identity[1], 'HOST_RELAY_UNAVAILABLE')
         need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
         facts['stage'] = 'POSTFLIGHT'
     except Stop as exc:
-        facts['reason'] = exc.stage
+        facts['reason'] = deferred_gateway_failure or exc.stage
     except Exception as exc:
-        facts['reason'] = (exc.stage if fixture_module is not None and isinstance(exc, fixture_module.FixtureUnavailable)
-                           and exc.stage in FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
+        facts['reason'] = deferred_gateway_failure or (exc.stage if fixture_module is not None and isinstance(exc, fixture_module.FixtureUnavailable)
+                                                       and exc.stage in FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
     finally:
         if fixture is not None:
             if fixture.role_observation == 'APP_TCP_READ_MATCHED':

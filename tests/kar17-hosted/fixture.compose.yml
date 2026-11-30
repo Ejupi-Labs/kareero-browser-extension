@@ -36,8 +36,6 @@ services:
   gateway:
     image: docker.io/library/nginx@sha256:4bd7abff67b3541b9f2ff905196b1f29d204c167c238af6f05f49f2fb061788f
     platform: linux/arm64
-    ports:
-      - '127.0.0.1:18669:8080'
     volumes:
       - ./fixture-gateway.conf:/etc/nginx/nginx.conf:ro
     networks: [backend, ingress]

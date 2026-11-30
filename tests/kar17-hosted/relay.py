@@ -6,6 +6,7 @@ namespace, gateway identity, descriptor and teardown prerequisites.
 """
 import asyncio
 import inspect
+import ipaddress
 import os
 import re
 import signal
@@ -16,6 +17,7 @@ import sys
 
 PORT = 18669
 HOST = '127.0.0.1'
+GATEWAY_PORT = 8080
 MAX_CONNECTIONS = 16
 MAX_BYTES = 16 * 1024 * 1024
 IDLE_SECONDS = 30
@@ -70,6 +72,17 @@ def validate_identity(mode, host_uid, browser_uid, browser_gid, uid, gid, groups
         raise ValueError('groups')
 
 
+def private_gateway(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except (ValueError, TypeError):
+        raise ValueError('gateway')
+    allowed = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+    if str(address) != value or not any(address in ipaddress.IPv4Network(block) for block in allowed):
+        raise ValueError('gateway')
+    return str(address)
+
+
 def unix_server_options(loop, path):
     options = {'path': path, 'backlog': MAX_CONNECTIONS}
     if 'cleanup_socket' in inspect.signature(loop.create_unix_server).parameters:
@@ -119,9 +132,13 @@ async def bridge(client_r, client_w, connect):
                     pass
 
 
-async def serve(mode, root, scope, host_uid, browser_uid, browser_gid):
+async def serve(mode, root, scope, host_uid, browser_uid, browser_gid, gateway=None):
     uid = os.geteuid()
     validate_identity(mode, host_uid, browser_uid, browser_gid, uid, os.getegid(), os.getgroups())
+    if mode == 'host':
+        gateway = private_gateway(gateway)
+    elif gateway is not None:
+        raise ValueError('gateway')
     path = scope_path(root, scope, host_uid, browser_gid)
     limit = asyncio.Semaphore(MAX_CONNECTIONS)
     tasks = set()
@@ -143,7 +160,7 @@ async def serve(mode, root, scope, host_uid, browser_uid, browser_gid):
                         writer.close()
                         return
                     async def connect():
-                        return await asyncio.open_connection(HOST, PORT, family=socket.AF_INET)
+                        return await asyncio.open_connection(gateway, GATEWAY_PORT, family=socket.AF_INET)
                 else:
                     address = writer.get_extra_info('peername')
                     if not address or address[0] != HOST:
@@ -204,9 +221,10 @@ def main(argv):
     if len(argv) != 2 or argv[1] not in ('host', 'browser'):
         return 2
     try:
+        gateway = os.environ.get('KAR17_GATEWAY_IPV4')
         asyncio.run(serve(argv[1], '/run', os.environ['KAR17_SCOPE_DIR'],
                           int(os.environ['KAR17_HOST_UID']), int(os.environ['KAR17_BROWSER_UID']),
-                          int(os.environ['KAR17_BROWSER_GID'])))
+                          int(os.environ['KAR17_BROWSER_GID']), gateway))
     except (KeyError, OSError, ValueError):
         return 1
     return 0
