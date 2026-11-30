@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only private cgroup/namespace join for the hosted outer owner."""
 import json
+import errno
 import os
 from pathlib import Path
 import re
@@ -13,11 +14,29 @@ def fail():
     return {'outcome': 'UNAVAILABLE'}
 
 
-def proc_start(pid):
-    fields = (Path('/proc') / str(pid) / 'stat').read_text(encoding='ascii').rsplit(')', 1)[1].split()
-    if len(fields) < 20 or fields[0] == 'Z':
+def parse_proc_start(data, pid, *, require_live=False):
+    close = data.rfind(b')')
+    if close < 0 or not data.startswith(str(pid).encode('ascii') + b' ('):
+        raise ValueError('process')
+    fields = data[close + 1:].split()
+    if len(fields) < 20 or not fields[19].isdigit() or len(fields[0]) != 1 or (require_live and fields[0] == b'Z'):
         raise ValueError('process')
     return fields[19]
+
+
+def proc_start(pid):
+    return parse_proc_start((Path('/proc') / str(pid) / 'stat').read_bytes(), pid, require_live=True)
+
+
+def parse_uid_status(data):
+    lines = [line for line in data.splitlines() if line.startswith(b'Uid:')]
+    if len(lines) != 1:
+        raise ValueError('uid')
+    fields = lines[0].split()
+    if (len(fields) != 5 or fields[0] != b'Uid:' or any(not item.isdigit() for item in fields[1:])
+            or any(int(item) > 4294967295 for item in fields[1:])):
+        raise ValueError('uid')
+    return tuple(int(item) for item in fields[1:])
 
 
 def only_loopback(pid, *, require_lo=False):
@@ -72,11 +91,8 @@ def probe(token, uid):
     bound_nets = {}
     for member in members:
         process = Path('/proc') / member
-        status = (process / 'status').read_text(encoding='ascii').splitlines()
-        uids = [line.split()[1:] for line in status if line.startswith('Uid:')]
-        if len(uids) != 1 or len(uids[0]) != 4:
-            return fail()
-        if uids[0][0] != str(uid):
+        uids = parse_uid_status((process / 'status').read_bytes())
+        if uids[0] != uid:
             continue
         starts[member] = proc_start(member)
         net = os.stat(process / 'ns/net')
@@ -115,34 +131,72 @@ def probe(token, uid):
     return {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}
 
 
-def uid_empty(uid):
-    if os.geteuid() != 0 or uid <= 0:
-        return False
-    for path in Path('/proc').iterdir():
-        if not path.name.isdecimal():
-            continue
-        try:
-            lines = (path / 'status').read_text(encoding='ascii').splitlines()
-        except FileNotFoundError:
-            continue
-        found = [line.split()[1:] for line in lines if line.startswith('Uid:')]
-        if len(found) != 1 or len(found[0]) != 4 or any(not item.isdecimal() for item in found[0]):
-            return False
-        if str(uid) in found[0]:
-            return False
-    return True
+def scan_uid_once(uid, list_pids, read):
+    try:
+        before = list_pids()
+        if not before or len(before) > 8192:
+            return 'UID_SCAN_UNAVAILABLE'
+        starts = {}
+        observed_uids = {}
+        for pid in before:
+            first = parse_proc_start(read(pid, 'stat'), pid)
+            uids = parse_uid_status(read(pid, 'status'))
+            if parse_proc_start(read(pid, 'stat'), pid) != first:
+                return 'RETRY'
+            starts[pid] = first
+            observed_uids[pid] = uids
+            if uid in uids:
+                return 'UID_PRESENT'
+        if before != list_pids():
+            return 'RETRY'
+        for pid, start in starts.items():
+            later_uids = parse_uid_status(read(pid, 'status'))
+            if parse_proc_start(read(pid, 'stat'), pid) != start:
+                return 'RETRY'
+            if uid in later_uids:
+                return 'UID_PRESENT'
+            if later_uids != observed_uids[pid]:
+                return 'RETRY'
+        if before != list_pids():
+            return 'RETRY'
+        return 'UID_EMPTY'
+    except OSError as exc:
+        return 'RETRY' if exc.errno in (errno.ENOENT, errno.ESRCH) else 'UID_SCAN_UNAVAILABLE'
+    except (ValueError, TypeError, IndexError):
+        return 'UID_SCAN_UNAVAILABLE'
+
+
+def uid_observation(uid):
+    if os.geteuid() != 0 or type(uid) is not int or uid <= 0:
+        return 'UID_SCAN_UNAVAILABLE'
+    def list_pids():
+        with os.scandir('/proc') as entries:
+            return frozenset(entry.name for entry in entries if re.fullmatch(r'[0-9]+', entry.name))
+    def read(pid, leaf):
+        with open(Path('/proc') / pid / leaf, 'rb') as stream:
+            data = stream.read(131073)
+        if len(data) > 131072:
+            raise ValueError('proc')
+        return data
+    for _ in range(5):
+        outcome = scan_uid_once(uid, list_pids, read)
+        if outcome != 'RETRY':
+            return outcome
+    return 'UID_SCAN_UNAVAILABLE'
 
 
 def main(args):
     try:
         if len(args) == 2 and args[0] == '--uid-empty':
-            result = {'outcome': 'UID_EMPTY'} if uid_empty(int(args[1])) else fail()
+            result = {'outcome': uid_observation(int(args[1]))}
         else:
             result = probe(args[0], int(args[1])) if len(args) == 2 else fail()
     except (OSError, ValueError, UnicodeError, IndexError, TypeError, subprocess.SubprocessError):
         result = fail()
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-    return 0 if result['outcome'] in ('OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED', 'UID_EMPTY') else 1
+    if result['outcome'] in ('OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED', 'UID_EMPTY'):
+        return 0
+    return 1 if result['outcome'] == 'UID_PRESENT' else 2
 
 
 if __name__ == '__main__':

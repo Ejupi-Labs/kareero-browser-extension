@@ -39,7 +39,7 @@ PINS = {
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
-    'scope-probe.py': 'dc5deff293e82ef1eccdb11155a9375059388246a77c9f4eac6b96d649ac4433',
+    'scope-probe.py': '830027c9e8699a61d6a9a54fa41d9ae68d0dd9b577fe6cd254d003906b3b4998',
     'extension-probe.py': '6280907841c6a3b967b93ab57fe41b9e12b6ec14a9b745e0298b484b6de5b862',
     'cgroup-launch.sh': 'eb9d3c675da7315561e12872447fa645abdfb279a2003603868660b5d908ca3c',
 }
@@ -107,7 +107,8 @@ def pinned_inputs():
     need(values == [MANIFEST_SHA], 'DRIVER_MANIFEST_PIN_MISMATCH')
 
 
-def run(args, stage, *, timeout=60, cwd=None, input_bytes=None, output=False, privileged=False):
+def run(args, stage, *, timeout=60, cwd=None, input_bytes=None, output=False, privileged=False,
+        accepted=(0,), with_status=False):
     command = list(args)
     if privileged:
         command = ['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=TERM', '--kill-after=5s',
@@ -131,12 +132,13 @@ def run(args, stage, *, timeout=60, cwd=None, input_bytes=None, output=False, pr
                 raise Stop(stage, unknown=True)
         except OSError:
             raise Stop(stage)
-        need(child.returncode == 0, stage, unknown=privileged and child.returncode in (124, 137))
+        need(child.returncode in accepted, stage, unknown=privileged and child.returncode in (124, 137))
         if not output:
-            return b''
+            return (child.returncode, b'') if with_status else b''
         need(result.tell() <= 65536, stage)
         result.seek(0)
-        return result.read(65537)
+        data = result.read(65537)
+        return (child.returncode, data) if with_status else data
 
 
 def prepare_public_source(work):
@@ -207,10 +209,44 @@ def cgroup_empty(path, identity):
     return values.get('populated') == '0'
 
 
+def uid_result(uid):
+    try:
+        code, output = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), '--uid-empty', str(uid)],
+                           'UID_SCAN_UNAVAILABLE', privileged=True, output=True, timeout=15,
+                           accepted=(0, 1, 2), with_status=True)
+        data = json.loads(output)
+        expected = {0: 'UID_EMPTY', 1: 'UID_PRESENT', 2: 'UID_SCAN_UNAVAILABLE'}
+        if type(data) is dict and data == {'outcome': expected[code]}:
+            return expected[code]
+    except (Stop, ValueError, UnicodeError, KeyError, TypeError):
+        pass
+    return 'UID_SCAN_UNAVAILABLE'
+
+
 def uid_empty(uid):
-    output = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), '--uid-empty', str(uid)],
-                 'UID_CLEANUP_UNAVAILABLE', privileged=True, output=True, timeout=15)
-    return json.loads(output) == {'outcome': 'UID_EMPTY'}
+    return uid_result(uid) == 'UID_EMPTY'
+
+
+def select_unused_uid():
+    # Fixed high IDs avoid the system allocation pool used by container images.
+    for candidate in range(420000, 420016):
+        code, output = run(['/usr/bin/getent', 'passwd', str(candidate)], 'ACCOUNT_NSS_UNAVAILABLE',
+                           output=True, timeout=10, accepted=(0, 2), with_status=True)
+        if code == 0:
+            need(bool(output.strip()), 'ACCOUNT_NSS_UNAVAILABLE', unknown=True)
+            continue
+        need(not output.strip(), 'ACCOUNT_NSS_UNAVAILABLE', unknown=True)
+        try:
+            pwd.getpwuid(candidate)
+        except KeyError:
+            pass
+        else:
+            continue
+        state = uid_result(candidate)
+        if state == 'UID_EMPTY':
+            return candidate
+        need(state == 'UID_PRESENT', 'ACCOUNT_UID_SCAN_UNAVAILABLE', unknown=True)
+    raise Stop('ACCOUNT_UID_POOL_EXHAUSTED')
 
 
 def extension_binding(token, uid, gid):
@@ -387,16 +423,22 @@ def main(args):
         except KeyError:
             pass
         facts['stage'] = 'DEDICATED_ACCOUNT'
+        selected_uid = select_unused_uid()
         account_attempted = True
-        run(['/usr/sbin/useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin', '--user-group', account],
+        run(['/usr/sbin/useradd', '--system', '--uid', str(selected_uid), '--no-create-home', '--shell', '/usr/sbin/nologin', '--user-group', account],
             'ACCOUNT_SETUP_UNAVAILABLE', privileged=True, timeout=20)
         record = pwd.getpwnam(account)
+        need(record.pw_uid == selected_uid and pwd.getpwuid(selected_uid).pw_name == account,
+             'ACCOUNT_SETUP_UNAVAILABLE', unknown=True)
         uid, gid = record.pw_uid, record.pw_gid
         need(uid > 0 and gid > 0 and uid != os.geteuid() and grp.getgrnam(account).gr_gid == gid,
              'ACCOUNT_SETUP_UNAVAILABLE', unknown=True)
         need(not any(account in group.gr_mem and group.gr_gid != gid for group in grp.getgrall()),
              'ACCOUNT_GROUP_CONFLICT', unknown=True)
-        need(uid_empty(uid), 'ACCOUNT_UID_CONFLICT', unknown=True)
+        uid_state = uid_result(uid)
+        facts['accountUidScan'] = uid_state
+        need(uid_state == 'UID_EMPTY', 'ACCOUNT_UID_CONFLICT' if uid_state == 'UID_PRESENT'
+             else 'ACCOUNT_UID_SCAN_UNAVAILABLE', unknown=True)
         scope = Path('/run') / ('kar17-hosted-' + token)
         need(not os.path.lexists(scope), 'SCOPE_CONFLICT')
         run(['/usr/bin/install', '-d', '-o', str(os.geteuid()), '-g', str(gid), '-m', '2710', str(scope)],
