@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""One reviewed, disposable ARM64 Chrome/fixture attempt; never run unreviewed."""
+import ast
+import grp
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import resource
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+BASE = Path(__file__).resolve().parent
+PUBLIC_COMMIT = 'b9ec756f09201357e34e46bc7db50cf8129746f7'
+PUBLIC_REPO = 'https://github.com/Ejupi-Labs/kareero-browser-extension.git'
+CHROME_URL = 'https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_158.0.8127.88-1_arm64.deb'
+CHROME_SHA = '6c7439981240ba7fb05c3534b4aa3ea3104ce388f300c2bbdf66884f8c554098'
+CHROME_SIZE = 142083448
+MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
+PINS = {
+    'fixture-owner.py': 'f05dd08b798dc73189c1e56b545ce846f8d0a2721ffed298ead1b4955b9d2602',
+    'relay.py': 'adbb2edb61591b39914bd8d0950f290abda2642141b44db58f563835844d5a4e',
+    'browser-namespace.sh': '0a1b8976cea6c5c5018d7f2a43232e2a135b7984d3cf4fe83303780994da77a6',
+    'browser-session.py': '92988f9bd5f2570b80f4c6025a1696244d09655d7a7c02a81c437e10df1d4f46',
+    'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
+    'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
+    'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
+    'scope-probe.py': 'dc5deff293e82ef1eccdb11155a9375059388246a77c9f4eac6b96d649ac4433',
+    'extension-probe.py': '6280907841c6a3b967b93ab57fe41b9e12b6ec14a9b745e0298b484b6de5b862',
+    'cgroup-launch.sh': 'eb9d3c675da7315561e12872447fa645abdfb279a2003603868660b5d908ca3c',
+}
+PUBLIC_STAGES = {'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
+                 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'}
+SESSION_REASONS = {'ACCOUNT_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DBUS_UNAVAILABLE', 'NETWORK_SCOPE_UNAVAILABLE',
+                   'MANIFEST_UNAVAILABLE', 'HOST_ABSENCE_UNAVAILABLE', 'XAUTH_UNAVAILABLE', 'DISPLAY_UNAVAILABLE',
+                   'RELAY_LISTENER_UNAVAILABLE', 'FIXTURE_READER_CLEANUP_UNCONFIRMED', 'FIXTURE_READER_DEADLINE',
+                   'FIXTURE_RECEIPT_UNAVAILABLE', 'FIXTURE_LISTING_UNAVAILABLE', 'CHROME_START_UNAVAILABLE',
+                   'OUTER_SCOPE_ATTESTATION_UNAVAILABLE', 'DRIVER_RECEIPT_UNAVAILABLE', 'JOURNEY_INCOMPLETE',
+                   'RENDERER_RECHECK_UNAVAILABLE', 'OWNED_PROCESS_UNAVAILABLE', 'OWNED_PROCESS_CUSTODY_UNKNOWN',
+                   'SCOPED_COMMAND_UNAVAILABLE', 'SESSION_UNAVAILABLE'}
+DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCOPE_UNAVAILABLE',
+                  'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
+                  'CHROME_IDENTITY_UNAVAILABLE', 'CHROME_IDENTITY_CHANGED', 'JOURNEY_DEADLINE',
+                  'FOREGROUND_CHROME_UNAVAILABLE', 'ACCESSIBILITY_TREE_UNAVAILABLE', 'ACCESSIBILITY_BUS_UNAVAILABLE',
+                  'CHROME_ACCESSIBILITY_UNAVAILABLE', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+                  'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
+                  'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
+                  'FOLDER_LOCATION_FOCUS_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
+                  'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
+                  'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
+                  'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
+                  'BROWSER_RETURN_UNAVAILABLE', 'PREVIEW_FIELDS_UNAVAILABLE', 'HOSTED_INTERACTION_UNAVAILABLE'}
+FIXTURE_REASONS = {'FIXTURE_SOURCE_MISMATCH', 'FIXTURE_PARENT_UNAVAILABLE', 'DOCKER_UNAVAILABLE',
+                   'FIXTURE_IMAGE_UNAVAILABLE', 'FIXTURE_IMAGE_MISMATCH', 'FIXTURE_INITIAL_INVENTORY_UNAVAILABLE',
+                   'FIXTURE_INITIAL_INVENTORY_CONFLICT', 'FIXTURE_DATABASE_START_UNAVAILABLE',
+                   'FIXTURE_ROLE_UNAVAILABLE', 'FIXTURE_INITIALIZE_UNAVAILABLE', 'FIXTURE_SEED_UNAVAILABLE',
+                   'FIXTURE_SERVICE_UNAVAILABLE', 'FIXTURE_GATEWAY_UNAVAILABLE', 'FIXTURE_GATEWAY_MISMATCH',
+                   'FIXTURE_SCOPE_MISMATCH', 'FIXTURE_INVENTORY_UNAVAILABLE', 'FIXTURE_INVENTORY_MISMATCH'}
+
+
+class Stop(Exception):
+    def __init__(self, stage, *, unknown=False):
+        super().__init__(stage)
+        self.stage, self.unknown = stage, unknown
+
+
+def need(condition, stage, *, unknown=False):
+    if not condition:
+        raise Stop(stage, unknown=unknown)
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as leaf:
+        while chunk := leaf.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pinned_inputs():
+    for leaf, digest in PINS.items():
+        path = BASE / leaf
+        item = path.lstat()
+        need(stat.S_ISREG(item.st_mode) and not path.is_symlink() and file_hash(path) == digest,
+             'SOURCE_PIN_MISMATCH')
+    tree = ast.parse((BASE / 'chrome-journey.py').read_bytes())
+    values = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == 'MANIFEST_SHA' for target in node.targets)]
+    need(values == [MANIFEST_SHA], 'DRIVER_MANIFEST_PIN_MISMATCH')
+
+
+def run(args, stage, *, timeout=60, cwd=None, input_bytes=None, output=False, privileged=False):
+    command = list(args)
+    if privileged:
+        command = ['/usr/bin/sudo', '-n', '/usr/bin/timeout', '--signal=TERM', '--kill-after=5s',
+                   str(max(1, timeout - 7)) + 's', *command]
+    with tempfile.TemporaryFile() as result:
+        try:
+            def bound_output():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+            child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                                     stdout=result if output else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     close_fds=True, start_new_session=True, preexec_fn=bound_output if output else None)
+            try:
+                child.communicate(input=input_bytes, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if not privileged:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                raise Stop(stage, unknown=True)
+        except OSError:
+            raise Stop(stage)
+        need(child.returncode == 0, stage, unknown=privileged and child.returncode in (124, 137))
+        if not output:
+            return b''
+        need(result.tell() <= 65536, stage)
+        result.seek(0)
+        return result.read(65537)
+
+
+def prepare_public_source(work):
+    source = work / 'public-source'
+    run(['/usr/bin/git', 'clone', '--no-checkout', PUBLIC_REPO, str(source)], 'PUBLIC_SOURCE_UNAVAILABLE', timeout=180)
+    run(['/usr/bin/git', '-C', str(source), 'fetch', '--depth=1', 'origin', PUBLIC_COMMIT], 'PUBLIC_SOURCE_UNAVAILABLE', timeout=180)
+    run(['/usr/bin/git', '-C', str(source), '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', PUBLIC_COMMIT],
+        'PUBLIC_SOURCE_UNAVAILABLE', timeout=30)
+    head = run(['/usr/bin/git', '-C', str(source), 'rev-parse', 'HEAD'], 'PUBLIC_SOURCE_UNAVAILABLE', output=True).strip()
+    status = run(['/usr/bin/git', '-C', str(source), 'status', '--porcelain', '--untracked-files=all'],
+                 'PUBLIC_SOURCE_UNAVAILABLE', output=True)
+    need(head == PUBLIC_COMMIT.encode() and not status, 'PUBLIC_SOURCE_MISMATCH')
+    out = work / 'packages'
+    out.mkdir(mode=0o700)
+    run(['/usr/bin/pwsh', '-NoLogo', '-NoProfile', '-File', str(source / 'tools/package.ps1'),
+         '-OutputDirectory', str(out)], 'PACKAGE_BUILD_UNAVAILABLE', timeout=60)
+    evidence = run([sys.executable, '-I', '-B', str(BASE / 'package-evidence.py'), 'chromium'],
+                   'PACKAGE_EVIDENCE_UNAVAILABLE', cwd=out, output=True)
+    try:
+        data = json.loads(evidence)
+    except ValueError:
+        raise Stop('PACKAGE_EVIDENCE_UNAVAILABLE')
+    need(data.get('outcome') == 'APPROVED_ARCHIVE' and data.get('engine') == 'chromium'
+         and data.get('sha256') == '5b74fa8bea1c229638055d4232198e1a3f93e013841e6b1f70285c7ee5f15a02',
+         'PACKAGE_EVIDENCE_MISMATCH')
+    archive = (out / 'approved-kareero-chromium.zip').read_bytes()
+    need(hashlib.sha256(archive).hexdigest() == data['sha256'], 'PACKAGE_EVIDENCE_MISMATCH')
+    names = ['manifest.json', 'popup.html', 'popup.css', 'popup.mjs', 'listing.mjs',
+             'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md']
+    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+        need(bundle.namelist() == names, 'PACKAGE_EVIDENCE_MISMATCH')
+        leaves = {name: bundle.read(name) for name in names}
+    need(hashlib.sha256(leaves['manifest.json']).hexdigest() == MANIFEST_SHA, 'PACKAGE_EVIDENCE_MISMATCH')
+    return leaves
+
+
+def install_chrome(work):
+    deb = work / 'chrome-arm64.deb'
+    run(['/usr/bin/curl', '--fail', '--silent', '--noproxy', '*', '--proto', '=https', '--max-time', '300',
+         '--max-filesize', str(CHROME_SIZE), '--output', str(deb), CHROME_URL], 'CHROME_DOWNLOAD_UNAVAILABLE', timeout=310)
+    item = deb.lstat()
+    need(stat.S_ISREG(item.st_mode) and item.st_size == CHROME_SIZE and file_hash(deb) == CHROME_SHA,
+         'CHROME_PACKAGE_MISMATCH')
+    metadata = run(['/usr/bin/dpkg-deb', '-f', str(deb), 'Package', 'Version', 'Architecture'],
+                   'CHROME_PACKAGE_MISMATCH', output=True)
+    need(b'google-chrome-stable' in metadata and b'158.0.8127.88-1' in metadata and b'arm64' in metadata,
+         'CHROME_PACKAGE_MISMATCH')
+    unpacked = work / 'chrome-unpacked'
+    unpacked.mkdir(mode=0o700)
+    run(['/usr/bin/dpkg-deb', '-x', str(deb), str(unpacked)], 'CHROME_PACKAGE_MISMATCH', timeout=60)
+    run(['/usr/bin/env', 'DEBIAN_FRONTEND=noninteractive', '/usr/bin/apt-get', '-qq', 'update'],
+        'APT_UNAVAILABLE', privileged=True, timeout=420)
+    run(['/usr/bin/env', 'DEBIAN_FRONTEND=noninteractive', '/usr/bin/apt-get', '-y', '--no-install-recommends',
+         'install', str(deb), 'xvfb', 'xauth', 'x11-utils', 'xdotool', 'openbox', 'python3-gi',
+         'gir1.2-atspi-2.0', 'at-spi2-core', 'dbus-x11', 'iproute2'], 'APT_UNAVAILABLE', privileged=True, timeout=600)
+    version = run(['/usr/bin/dpkg-query', '-W', '-f=${Version}|${Architecture}', 'google-chrome-stable'],
+                  'CHROME_INSTALL_UNAVAILABLE', output=True)
+    binary = Path('/opt/google/chrome/chrome')
+    info = binary.stat()
+    need(version == b'158.0.8127.88-1|arm64' and info.st_uid == 0 and not stat.S_IMODE(info.st_mode) & 0o022
+         and file_hash(binary) == file_hash(unpacked / 'opt/google/chrome/chrome'), 'CHROME_INSTALL_MISMATCH')
+
+
+def cgroup_empty(path, identity):
+    info = path.lstat()
+    need(stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == identity, 'CGROUP_IDENTITY_UNAVAILABLE', unknown=True)
+    values = dict(line.split() for line in (path / 'cgroup.events').read_text(encoding='ascii').splitlines())
+    return values.get('populated') == '0'
+
+
+def uid_empty(uid):
+    output = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), '--uid-empty', str(uid)],
+                 'UID_CLEANUP_UNAVAILABLE', privileged=True, output=True, timeout=15)
+    return json.loads(output) == {'outcome': 'UID_EMPTY'}
+
+
+def extension_binding(token, uid, gid):
+    output = run(['/usr/bin/python3', '-B', str(BASE / 'extension-probe.py'), token, str(uid), str(gid)],
+                 'EXTENSION_CUSTODY_UNAVAILABLE', privileged=True, output=True, timeout=15)
+    result = json.loads(output)
+    need(isinstance(result, dict) and set(result) == {'outcome', 'binding'} and result['outcome'] == 'PACKAGE_BOUND'
+         and isinstance(result['binding'], str) and re.fullmatch(r'[0-9a-f]{64}', result['binding']) is not None,
+         'EXTENSION_CUSTODY_UNAVAILABLE')
+    return result['binding']
+
+
+def public_session(data):
+    if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
+        return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
+    journey = data.get('journey') if isinstance(data.get('journey'), dict) else {}
+    stage = journey.get('stage') if journey.get('stage') in PUBLIC_STAGES else 'PREFLIGHT'
+    output = {'outcome': 'INCOMPLETE', 'stage': stage}
+    if data.get('stage') in ('PREFLIGHT', 'JOURNEY', 'HANDOFF'):
+        output['sessionStage'] = data['stage']
+    if data.get('reason') in SESSION_REASONS:
+        output['sessionReason'] = data['reason']
+    if journey.get('reason') in DRIVER_REASONS:
+        output['driverReason'] = journey['reason']
+    for key, expected in (('network', 'LOOPBACK_ONLY'), ('dockerSocket', 'HIDDEN'),
+                          ('fixture', 'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'),
+                          ('hostAbsent', 'SCOPED_DISCOVERY_EMPTY'), ('nativeMessaging', 'NOT_REQUESTED'),
+                          ('outerBinding', 'OWNER_SCOPE_VERIFIED'),
+                          ('renderer', 'SECCOMP_2_SEPARATE_MOUNT'), ('rendererAfter', 'SECCOMP_2_SEPARATE_MOUNT'),
+                          ('accessibility', 'FORCE_RENDERER_ACCESSIBILITY'), ('cleanup', 'DIRECT_CHILDREN_JOINED')):
+        if data.get(key) == expected:
+            output[key] = expected
+    for key, expected in (('packageChannel', 'DEVELOPER_LOAD_UNPACKED'), ('initialPreview', 'EMPTY_OBSERVED'),
+                          ('firstEscape', 'LISTING_CONTEXT_OBSERVED'), ('keyboardOpen', 'NAMED_ACTION_AND_POPUP_OBSERVED'),
+                          ('readFocus', 'NAMED_FOCUS_OBSERVED'), ('readEnter', 'NATIVE_DISPATCH_RETURNED'),
+                          ('preview', 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'), ('secondEscape', 'LISTING_CONTEXT_OBSERVED')):
+        if journey.get(key) == expected:
+            output[key] = expected
+    if data.get('sandboxProbe') in ('SECCOMP_2_SEPARATE_MOUNT', 'MOUNT_READ_DENIED', 'CHROME_MOUNT_READ_DENIED', 'QUALIFYING_RENDERER_NOT_OBSERVED', 'CHROME_IDENTITY_CHANGED'):
+        output['sandboxProbe'] = data['sandboxProbe']
+    required = {'network', 'dockerSocket', 'fixture', 'hostAbsent', 'nativeMessaging', 'outerBinding', 'renderer', 'rendererAfter',
+                'accessibility', 'cleanup', 'packageChannel', 'initialPreview', 'firstEscape', 'keyboardOpen',
+                'readFocus', 'readEnter', 'preview', 'secondEscape'}
+    if (data.get('outcome') == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome') == 'READ_PREVIEW_OBSERVED'
+            and stage == 'COMPLETE' and required <= output.keys()):
+        output['outcome'] = 'OBSERVED_PENDING_OUTER_CUSTODY'
+    return output
+
+
+def main(args):
+    facts = {'schema': 'kar17-hosted-chrome-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
+             'fixtureCleanup': 'NOT_STARTED', 'browserCleanup': 'NOT_STARTED', 'firefox': 'NOT_RUN'}
+    fixture = fixture_module = relay = relay_fd = None
+    work = scope = cgroup = None
+    uid = gid = None
+    account = None
+    session_terminal = False
+    account_attempted = False
+    scope_joined = False
+    fixture_closed = browser_closed = False
+    try:
+        need(args == ['--run-owned'] and sys.platform == 'linux' and platform.machine() in ('aarch64', 'arm64')
+             and os.geteuid() > 0 and os.environ.get('GITHUB_ACTIONS') == 'true'
+             and os.environ.get('GITHUB_REPOSITORY') == 'Ejupi-Labs/kareero-browser-extension'
+             and os.environ.get('GITHUB_EVENT_NAME') == 'push'
+             and os.environ.get('GITHUB_REF') == 'refs/heads/kar17-hosted-chrome-verify'
+             and re.fullmatch(r'[0-9a-f]{40}', os.environ.get('GITHUB_SHA', '')) is not None, 'HOST_SCOPE_UNAVAILABLE')
+        head = run(['/usr/bin/git', '-C', str(BASE), 'rev-parse', 'HEAD'], 'HOST_SOURCE_UNAVAILABLE', output=True).strip()
+        clean = run(['/usr/bin/git', '-C', str(BASE), 'status', '--porcelain', '--untracked-files=all'],
+                    'HOST_SOURCE_UNAVAILABLE', output=True)
+        need(head == os.environ['GITHUB_SHA'].encode() and not clean, 'HOST_SOURCE_MISMATCH')
+        facts['sourceCommit'] = os.environ['GITHUB_SHA']
+        pinned_inputs()
+        parent = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+        parent_info = parent.stat()
+        need(stat.S_ISDIR(parent_info.st_mode) and parent_info.st_uid == os.geteuid(), 'RUNNER_TEMP_UNAVAILABLE')
+        work = Path(tempfile.mkdtemp(prefix='kar17-hosted-work-', dir=parent))
+        os.chmod(work, 0o700)
+        work_identity = (work.stat().st_dev, work.stat().st_ino)
+        facts['stage'] = 'PUBLIC_PACKAGE'
+        leaves = prepare_public_source(work)
+        facts['package'] = 'APPROVED_ARCHIVE'
+        facts['stage'] = 'CHROME_INSTALL'
+        install_chrome(work)
+        facts['chromePackage'] = 'PINNED_ARM64_INSTALLED'
+        module_spec = importlib.util.spec_from_file_location('fixture_owner', BASE / 'fixture-owner.py')
+        fixture_module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(fixture_module)
+        facts['stage'] = 'FRESH_FIXTURE'
+        fixture = fixture_module.FixtureOwner(parent)
+        fixture.start()
+        facts['fixture'] = 'OWNED_GATEWAY_MAPPING_MATCHED'
+        token = secrets.token_hex(16)
+        account = 'kar17' + token[:16]
+        try:
+            pwd.getpwnam(account)
+            raise Stop('ACCOUNT_CONFLICT')
+        except KeyError:
+            pass
+        try:
+            grp.getgrnam(account)
+            raise Stop('ACCOUNT_CONFLICT')
+        except KeyError:
+            pass
+        facts['stage'] = 'DEDICATED_ACCOUNT'
+        account_attempted = True
+        run(['/usr/sbin/useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin', '--user-group', account],
+            'ACCOUNT_SETUP_UNAVAILABLE', privileged=True, timeout=20)
+        record = pwd.getpwnam(account)
+        uid, gid = record.pw_uid, record.pw_gid
+        need(uid > 0 and gid > 0 and uid != os.geteuid() and grp.getgrnam(account).gr_gid == gid,
+             'ACCOUNT_SETUP_UNAVAILABLE', unknown=True)
+        need(not any(account in group.gr_mem and group.gr_gid != gid for group in grp.getgrall()),
+             'ACCOUNT_GROUP_CONFLICT', unknown=True)
+        need(uid_empty(uid), 'ACCOUNT_UID_CONFLICT', unknown=True)
+        scope = Path('/run') / ('kar17-hosted-' + token)
+        need(not os.path.lexists(scope), 'SCOPE_CONFLICT')
+        run(['/usr/bin/install', '-d', '-o', str(os.geteuid()), '-g', str(gid), '-m', '2710', str(scope)],
+            'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
+        info = scope.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == gid
+             and stat.S_IMODE(info.st_mode) == 0o2710, 'SCOPE_SETUP_UNAVAILABLE', unknown=True)
+        scope_identity = (info.st_dev, info.st_ino)
+        for leaf in ('relay.py', 'browser-namespace.sh', 'browser-session.py', 'fixture-evidence.py',
+                     'chrome-journey.py', 'cgroup-launch.sh'):
+            target = scope / leaf
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write((BASE / leaf).read_bytes())
+            os.chmod(target, 0o644)
+            need(file_hash(target) == PINS[leaf], 'SCOPE_SOURCE_MISMATCH')
+        for path, mode in ((scope / 'browser-home', '0700'), (scope / 'extension', '0500'), (scope / 'extension/icons', '0500')):
+            run(['/usr/bin/install', '-d', '-o', str(uid), '-g', str(gid), '-m', mode, str(path)],
+                'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
+        for name, value in leaves.items():
+            temp = work / ('leaf-' + str(len(name)) + '-' + hashlib.sha256(name.encode()).hexdigest()[:12])
+            temp.write_bytes(value)
+            run(['/usr/bin/install', '-o', str(uid), '-g', str(gid), '-m', '0444', str(temp), str(scope / 'extension' / name)],
+                'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
+        extension_before = extension_binding(token, uid, gid)
+        cgroup = Path('/sys/fs/cgroup') / ('kar17-' + token)
+        need(Path('/sys/fs/cgroup/cgroup.controllers').is_file() and not os.path.lexists(cgroup), 'CGROUP_UNAVAILABLE')
+        run(['/usr/bin/mkdir', str(cgroup)], 'CGROUP_UNAVAILABLE', privileged=True, timeout=15)
+        info = cgroup.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0, 'CGROUP_UNAVAILABLE', unknown=True)
+        cgroup_identity = (info.st_dev, info.st_ino)
+        need(cgroup_empty(cgroup, cgroup_identity), 'CGROUP_UNAVAILABLE', unknown=True)
+        relay_env = {'PATH': '/usr/bin:/bin', 'KAR17_SCOPE_DIR': str(scope), 'KAR17_HOST_UID': str(os.geteuid()),
+                     'KAR17_BROWSER_UID': str(uid), 'KAR17_BROWSER_GID': str(gid)}
+        relay = subprocess.Popen([sys.executable, '-B', str(scope / 'relay.py'), 'host'], env=relay_env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        relay_fd = os.pidfd_open(relay.pid)
+        deadline = time.monotonic() + 10
+        while True:
+            need(relay.poll() is None and time.monotonic() < deadline, 'HOST_RELAY_UNAVAILABLE')
+            try:
+                info = (scope / 'ingress.sock').lstat()
+                if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o620:
+                    relay_identity = (info.st_dev, info.st_ino)
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(.1)
+        need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
+        facts['stage'] = 'BROWSER_SESSION'
+        with tempfile.TemporaryFile(dir=work) as output:
+            proc = subprocess.Popen(['/usr/bin/sudo', '-n', '/bin/bash', str(scope / 'cgroup-launch.sh'), token, str(scope), account],
+                                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, close_fds=True)
+            deadline = time.monotonic() + 220
+            while proc.poll() is None:
+                if time.monotonic() >= deadline:
+                    need(cgroup.lstat().st_ino == cgroup_identity[1], 'CGROUP_IDENTITY_UNAVAILABLE', unknown=True)
+                    run(['/usr/bin/tee', str(cgroup / 'cgroup.kill')], 'CGROUP_CLEANUP_UNAVAILABLE',
+                        input_bytes=b'1\n', privileged=True, timeout=10)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        raise Stop('SESSION_TERMINAL_UNKNOWN', unknown=True)
+                    raise Stop('SESSION_DEADLINE')
+                if not scope_joined:
+                    try:
+                        result = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), token, str(uid)],
+                                     'SCOPE_PROBE_UNAVAILABLE', privileged=True, output=True, timeout=15)
+                        if json.loads(result) == {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}:
+                            marker = scope / 'outer-attestation'
+                            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640)
+                            with os.fdopen(fd, 'wb') as stream:
+                                stream.write(b'OWNER_SCOPE_VERIFIED\n')
+                            os.chmod(marker, 0o640)
+                            bound = marker.lstat()
+                            need(stat.S_ISREG(bound.st_mode) and bound.st_uid == os.geteuid()
+                                 and bound.st_gid == gid and bound.st_nlink == 1, 'ATTESTATION_UNAVAILABLE')
+                            scope_joined = True
+                    except Stop as exc:
+                        if exc.unknown:
+                            raise
+                    except ValueError:
+                        pass
+                time.sleep(.25)
+            session_terminal = True
+            need(output.tell() <= 65536, 'SESSION_RECEIPT_UNAVAILABLE')
+            output.seek(0)
+            try:
+                session = json.loads(output.read(65537))
+            except (ValueError, UnicodeError):
+                raise Stop('SESSION_RECEIPT_UNAVAILABLE')
+            projected = public_session(session)
+            facts['session'] = projected
+            need((proc.returncode == 0) == (projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY'),
+                 'SESSION_RECEIPT_UNAVAILABLE')
+        need(cgroup_empty(cgroup, cgroup_identity) and uid_empty(uid), 'BROWSER_FAMILY_UNAVAILABLE', unknown=True)
+        browser_closed = True
+        facts['browserCleanup'] = 'CGROUP_AND_UID_EMPTY'
+        need(extension_binding(token, uid, gid) == extension_before, 'EXTENSION_CUSTODY_UNAVAILABLE')
+        facts['extensionCustody'] = 'EXACT_PACKAGE_BEFORE_AFTER'
+        need(projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY', 'CHROME_JOURNEY_INCOMPLETE')
+        need(scope_joined, 'SCOPE_PROBE_UNAVAILABLE')
+        need(relay.poll() is None and (scope / 'ingress.sock').lstat().st_ino == relay_identity[1], 'HOST_RELAY_UNAVAILABLE')
+        need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
+        facts['stage'] = 'POSTFLIGHT'
+    except Stop as exc:
+        facts['reason'] = exc.stage
+    except Exception as exc:
+        facts['reason'] = (exc.stage if fixture_module is not None and isinstance(exc, fixture_module.FixtureUnavailable)
+                           and exc.stage in FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
+    finally:
+        if cgroup is not None:
+            try:
+                if cgroup_empty(cgroup, cgroup_identity):
+                    run(['/usr/bin/rmdir', str(cgroup)], 'CGROUP_CLEANUP_UNAVAILABLE', privileged=True, timeout=10)
+                    facts['cgroupCleanup'] = 'CLOSED'
+                else:
+                    facts['cgroupCleanup'] = 'UNKNOWN'
+                    facts['browserCleanup'] = 'UNKNOWN'
+            except Exception:
+                facts['cgroupCleanup'] = 'UNKNOWN'
+                facts['browserCleanup'] = 'UNKNOWN'
+        if relay is not None:
+            try:
+                need(cgroup is None or facts.get('cgroupCleanup') == 'CLOSED', 'RELAY_CLEANUP_UNAVAILABLE', unknown=True)
+                need(relay_fd is not None, 'RELAY_CLEANUP_UNAVAILABLE', unknown=True)
+                if relay.poll() is None:
+                    signal.pidfd_send_signal(relay_fd, signal.SIGTERM)
+                relay.wait(timeout=5)
+                os.close(relay_fd)
+                facts['relayCleanup'] = 'JOINED'
+            except Exception:
+                facts['relayCleanup'] = 'UNKNOWN'
+        if fixture is not None:
+            try:
+                need(cgroup is None or facts.get('cgroupCleanup') == 'CLOSED', 'FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
+                need(relay is None or facts.get('relayCleanup') == 'JOINED', 'FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
+                fixture.close()
+                fixture_closed = True
+                facts['fixtureCleanup'] = 'CLOSED'
+            except Exception:
+                facts['fixtureCleanup'] = 'UNKNOWN'
+        if scope is not None and uid is not None:
+            try:
+                need(cgroup is None or facts.get('cgroupCleanup') == 'CLOSED', 'SCOPE_CLEANUP_UNAVAILABLE', unknown=True)
+                need(relay is None or facts.get('relayCleanup') == 'JOINED', 'SCOPE_CLEANUP_UNAVAILABLE', unknown=True)
+                current = scope.lstat()
+                need((current.st_dev, current.st_ino) == scope_identity and uid_empty(uid), 'SCOPE_CLEANUP_UNAVAILABLE', unknown=True)
+                run(['/usr/bin/rm', '-rf', '--one-file-system', '--', str(scope)], 'SCOPE_CLEANUP_UNAVAILABLE', privileged=True, timeout=20)
+                need(not os.path.lexists(scope), 'SCOPE_CLEANUP_UNAVAILABLE', unknown=True)
+                facts['scopeCleanup'] = 'CLOSED'
+            except Exception:
+                facts['scopeCleanup'] = 'UNKNOWN'
+        if account is not None and uid is not None:
+            try:
+                need(scope is None or facts.get('scopeCleanup') == 'CLOSED', 'ACCOUNT_CLEANUP_UNAVAILABLE', unknown=True)
+                current = pwd.getpwnam(account)
+                need(current.pw_uid == uid and current.pw_gid == gid and uid_empty(uid), 'ACCOUNT_CLEANUP_UNAVAILABLE', unknown=True)
+                run(['/usr/sbin/userdel', account], 'ACCOUNT_CLEANUP_UNAVAILABLE', privileged=True, timeout=15)
+                try:
+                    current_group = grp.getgrnam(account)
+                except KeyError:
+                    current_group = None
+                if current_group is not None:
+                    need(current_group.gr_gid == gid and not current_group.gr_mem, 'ACCOUNT_CLEANUP_UNAVAILABLE', unknown=True)
+                    run(['/usr/sbin/groupdel', account], 'ACCOUNT_CLEANUP_UNAVAILABLE', privileged=True, timeout=15)
+                try:
+                    pwd.getpwnam(account)
+                    raise Stop('ACCOUNT_CLEANUP_UNAVAILABLE', unknown=True)
+                except KeyError:
+                    pass
+                facts['accountCleanup'] = 'REMOVED'
+            except Exception:
+                facts['accountCleanup'] = 'UNKNOWN'
+        elif account_attempted:
+            facts['accountCleanup'] = 'UNKNOWN'
+        if fixture is None and facts.get('stage') == 'FRESH_FIXTURE':
+            facts['fixtureCleanup'] = 'UNKNOWN'
+        if work is not None:
+            try:
+                need(cgroup is None or facts.get('cgroupCleanup') == 'CLOSED', 'WORK_CLEANUP_UNAVAILABLE', unknown=True)
+                current = work.lstat()
+                need((current.st_dev, current.st_ino) == work_identity and work.parent == parent, 'WORK_CLEANUP_UNAVAILABLE')
+                shutil.rmtree(work)
+            except Exception:
+                facts['workCleanup'] = 'UNKNOWN'
+            else:
+                facts['workCleanup'] = 'CLOSED'
+    if (facts.get('stage') == 'POSTFLIGHT' and session_terminal and scope_joined and browser_closed and fixture_closed
+            and facts.get('cgroupCleanup') == 'CLOSED' and facts.get('browserCleanup') == 'CGROUP_AND_UID_EMPTY'
+            and facts.get('extensionCustody') == 'EXACT_PACKAGE_BEFORE_AFTER'
+            and facts.get('relayCleanup') == 'JOINED' and facts.get('scopeCleanup') == 'CLOSED'
+            and facts.get('accountCleanup') == 'REMOVED' and facts.get('workCleanup') == 'CLOSED'):
+        facts['outcome'] = 'CHROME_READ_PREVIEW_OBSERVED'
+        for key in ('popupNativeWidth', 'popupNativeHeight'):
+            value = (session.get('journey') or {}).get(key)
+            if type(value) is int and 0 < value <= 8192:
+                facts.setdefault('session', {})[key] = value
+    print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
+    return 0 if facts['outcome'] == 'CHROME_READ_PREVIEW_OBSERVED' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

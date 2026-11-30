@@ -1,0 +1,16 @@
+#!/bin/bash
+# Root wrapper for exactly one new cgroup owned by the outer controller.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[[ "$#" == 3 && "$(id -u)" == 0 ]] || exit 20
+token=$1
+scope=$2
+account=$3
+[[ "$token" =~ ^[0-9a-f]{32}$ && "$scope" == "/run/kar17-hosted-$token" ]] || exit 21
+[[ "$account" == "kar17${token:0:16}" ]] || exit 21
+group="/sys/fs/cgroup/kar17-$token"
+[[ -d "$group" && ! -L "$group" && -f "$group/cgroup.procs" ]] || exit 22
+printf '%s\n' "$$" > "$group/cgroup.procs"
+exec /usr/bin/timeout --signal=TERM --kill-after=5s 200s \
+    /usr/bin/unshare --mount --net --fork \
+    /bin/bash "$scope/browser-namespace.sh" "$scope" "$account"

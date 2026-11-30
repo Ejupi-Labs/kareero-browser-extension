@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Draft dedicated-UID browser session, invoked only in the private namespace.
+
+Outer ownership, verified package extraction, namespace custody and final
+same-UID process-zero evidence are mandatory and are not established here.
+"""
+import json
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+CHROME = '/opt/google/chrome/chrome'
+DISPLAY = ':83'
+ROLES = ('xvfb', 'wm', 'relay', 'chrome')
+STAGES = frozenset({'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
+                    'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'})
+MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
+REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCOPE_UNAVAILABLE',
+    'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
+    'CHROME_IDENTITY_UNAVAILABLE', 'CHROME_IDENTITY_CHANGED', 'JOURNEY_DEADLINE',
+    'FOREGROUND_CHROME_UNAVAILABLE', 'ACCESSIBILITY_TREE_UNAVAILABLE', 'ACCESSIBILITY_BUS_UNAVAILABLE',
+    'CHROME_ACCESSIBILITY_UNAVAILABLE', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+    'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
+    'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
+    'FOLDER_LOCATION_FOCUS_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
+    'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
+    'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
+    'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
+    'BROWSER_RETURN_UNAVAILABLE', 'PREVIEW_FIELDS_UNAVAILABLE', 'HOSTED_INTERACTION_UNAVAILABLE'})
+
+
+class Stop(Exception):
+    pass
+
+
+def need(condition, reason):
+    if not condition:
+        raise Stop(reason)
+
+
+def direct(command, *, env, timeout=5, input_bytes=None):
+    result = subprocess.run(command, input=input_bytes, env=env, stdin=subprocess.DEVNULL if input_bytes is None else None,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    need(result.returncode == 0 and len(result.stdout) <= 65536, 'SCOPED_COMMAND_UNAVAILABLE')
+    return result.stdout
+
+
+def loopback_only(links, addresses, routes4, routes6):
+    assigned = {(x.get('local'), x.get('prefixlen')) for item in addresses for x in item.get('addr_info', [])}
+    return (len(links) == 1 and links[0].get('ifname') == 'lo' and 'UP' in links[0].get('flags', [])
+            and len(addresses) == 1 and addresses[0].get('ifname') == 'lo'
+            and ('127.0.0.1', 8) in assigned and ('::1', 128) in assigned
+            and all(route.get('dev') == 'lo' for route in [*routes4, *routes6]))
+
+
+def native_host_absent(manifest_bytes, directories):
+    if hashlib.sha256(manifest_bytes).hexdigest() != MANIFEST_SHA:
+        return False
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (ValueError, UnicodeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    permissions, optional = manifest.get('permissions'), manifest.get('optional_permissions', [])
+    if (not isinstance(permissions, list) or not all(isinstance(item, str) for item in permissions)
+            or len(permissions) != 2 or set(permissions) != {'activeTab', 'scripting'}
+            or not isinstance(optional, list) or 'nativeMessaging' in optional):
+        return False
+    for path in directories:
+        if os.path.realpath(path) != str(path):
+            return False
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        try:
+            entries = list(path.iterdir())
+        except OSError:
+            return False
+        if len(entries) > 256 or any(item.name.casefold().endswith('.json') for item in entries):
+            return False
+    return True
+
+
+def parse_proc_stat(text):
+    rest = text.rsplit(')', 1)[1].split()
+    if len(rest) < 20:
+        raise ValueError('proc')
+    return rest[0], int(rest[1]), rest[19]
+
+
+def process_real_uid(path):
+    status = (path / 'status').read_text(encoding='ascii')
+    match = re.search(r'^Uid:\s*(\d+)\s+\d+\s+\d+\s+\d+\s*$', status, re.M)
+    if not match:
+        raise ValueError('uid')
+    return int(match.group(1)), status
+
+
+def browser_sandbox(pid, uid):
+    """Report a live same-UID renderer, seccomp and mount observation separately."""
+    root = Path('/proc') / str(pid)
+    root_info = parse_proc_stat((root / 'stat').read_text(encoding='ascii'))
+    try:
+        parent_ns = os.stat(root / 'ns/mnt').st_ino
+    except PermissionError:
+        return 'CHROME_MOUNT_READ_DENIED'
+    found = []
+    denied = False
+    for path in Path('/proc').iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            actual_uid, status = process_real_uid(path)
+            if actual_uid != uid:
+                continue
+            state, parent, start = parse_proc_stat((path / 'stat').read_text(encoding='ascii'))
+            args = (path / 'cmdline').read_bytes().split(b'\0')
+            if b'--type=renderer' not in args or state == 'Z':
+                continue
+            seen = set()
+            while parent != pid and parent > 1 and parent not in seen:
+                seen.add(parent)
+                parent_path = Path('/proc') / str(parent)
+                if process_real_uid(parent_path)[0] != uid:
+                    break
+                _, parent, _ = parse_proc_stat((parent_path / 'stat').read_text(encoding='ascii'))
+            if parent != pid:
+                continue
+            match = re.search(r'^Seccomp:\s*(\d+)\s*$', status, re.M)
+            if match and match.group(1) == '2':
+                try:
+                    separate = os.stat(path / 'ns/mnt').st_ino != parent_ns
+                except PermissionError:
+                    denied = True
+                    continue
+                if separate:
+                    found.append((path.name, start))
+        except (OSError, ValueError, IndexError):
+            continue
+    if parse_proc_stat((root / 'stat').read_text(encoding='ascii')) != root_info:
+        return 'CHROME_IDENTITY_CHANGED'
+    if found:
+        return 'SECCOMP_2_SEPARATE_MOUNT'
+    return 'MOUNT_READ_DENIED' if denied else 'QUALIFYING_RENDERER_NOT_OBSERVED'
+
+
+def owned_loopback_listener(pid, port):
+    base = Path('/proc') / str(pid)
+    before = parse_proc_stat((base / 'stat').read_text(encoding='ascii'))
+    sockets = set()
+    for leaf in (base / 'fd').iterdir():
+        try:
+            target = os.readlink(leaf)
+        except OSError:
+            continue
+        match = re.fullmatch(r'socket:\[(\d+)\]', target)
+        if match:
+            sockets.add(match.group(1))
+    local = '0100007F:' + format(port, '04X')
+    rows = (Path('/proc/net/tcp').read_text(encoding='ascii').splitlines())[1:]
+    matches = [row.split() for row in rows if len(row.split()) > 9 and row.split()[1] == local
+               and row.split()[3] == '0A' and row.split()[9] in sockets]
+    return len(matches) == 1 and parse_proc_stat((base / 'stat').read_text(encoding='ascii')) == before
+
+
+def run_evidence(scope, env):
+    child = subprocess.Popen(['/usr/bin/python3', '-B', str(scope / 'fixture-evidence.py'), '--verify-owned-listing'],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             close_fds=True, start_new_session=True)
+    try:
+        output, _ = child.communicate(timeout=12)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Stop('FIXTURE_READER_CLEANUP_UNCONFIRMED')
+        raise Stop('FIXTURE_READER_DEADLINE')
+    need(len(output) <= 1024, 'FIXTURE_RECEIPT_UNAVAILABLE')
+    try:
+        data = json.loads(output)
+    except (ValueError, UnicodeError):
+        raise Stop('FIXTURE_RECEIPT_UNAVAILABLE')
+    need(child.returncode == 0 and data == {'schema': 'kar17-stock-listing-preflight-v1',
+         'scope': 'LOOPBACK_SYNTHETIC_LISTING', 'outcome': 'STOCK_HTML_MATCHED'}, 'FIXTURE_LISTING_UNAVAILABLE')
+
+
+def outer_attested(scope, host_uid, browser_gid):
+    try:
+        fd = os.open(scope / 'outer-attestation', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as leaf:
+            info = os.fstat(leaf.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_uid == host_uid and info.st_gid == browser_gid
+                    and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o640
+                    and leaf.read(64) == b'OWNER_SCOPE_VERIFIED\n')
+    except OSError:
+        return False
+
+
+def public_driver(result):
+    """Project only bounded fixed labels; extension IDs and private paths stay local."""
+    if not isinstance(result, dict) or result.get('schema') != 'kar17-chrome-journey-v1':
+        return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
+    stage = result.get('stage')
+    if stage not in STAGES:
+        return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
+    allowed = {'packageChannel': 'DEVELOPER_LOAD_UNPACKED', 'initialPreview': 'EMPTY_OBSERVED',
+               'firstEscape': 'LISTING_CONTEXT_OBSERVED', 'keyboardOpen': 'NAMED_ACTION_AND_POPUP_OBSERVED',
+               'readFocus': 'NAMED_FOCUS_OBSERVED', 'readEnter': 'NATIVE_DISPATCH_RETURNED',
+               'preview': 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED',
+               'secondEscape': 'LISTING_CONTEXT_OBSERVED'}
+    output = {'outcome': 'INCOMPLETE', 'stage': stage}
+    for key, value in allowed.items():
+        if result.get(key) == value:
+            output[key] = value
+    if result.get('outcome') == 'READ_PREVIEW_OBSERVED' and stage == 'COMPLETE' and all(output.get(k) == v for k, v in allowed.items()):
+        output['outcome'] = 'READ_PREVIEW_OBSERVED'
+    else:
+        reason = result.get('reason')
+        output['reason'] = reason if reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    for key in ('popupNativeWidth', 'popupNativeHeight'):
+        value = result.get(key)
+        if type(value) is int and 0 < value <= 8192:
+            output[key] = value
+    return output
+
+
+def start(command, env):
+    child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        pidfd = os.pidfd_open(child.pid)
+    except OSError:
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise Stop('OWNED_PROCESS_CUSTODY_UNKNOWN')
+        raise Stop('OWNED_PROCESS_UNAVAILABLE')
+    return child, pidfd
+
+
+def stop_owned(child, pidfd):
+    if child.poll() is None:
+        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        child.wait(timeout=3)
+    os.close(pidfd)
+
+
+def main():
+    facts = {'schema': 'kar17-chrome-session-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
+             'cleanup': 'UNKNOWN', 'outerFamily': 'UNMEASURED'}
+    children = {}
+    root = None
+    try:
+        scope = Path(os.environ['KAR17_SCOPE_DIR'])
+        uid, gid = os.geteuid(), os.getegid()
+        need(uid > 0 and uid == int(os.environ['KAR17_BROWSER_UID']) and gid == int(os.environ['KAR17_BROWSER_GID'])
+             and not (set(os.getgroups()) - {gid}), 'ACCOUNT_UNAVAILABLE')
+        need(re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}', str(scope)) is not None, 'SCOPE_UNAVAILABLE')
+        need(bool(os.environ.get('DBUS_SESSION_BUS_ADDRESS')), 'DBUS_UNAVAILABLE')
+        env = dict(os.environ)
+        self_fd = os.pidfd_open(os.getpid())
+        os.close(self_fd)
+        links = json.loads(direct(['/usr/sbin/ip', '-j', 'link', 'show'], env=env))
+        addresses = json.loads(direct(['/usr/sbin/ip', '-j', 'address', 'show', 'dev', 'lo'], env=env))
+        r4 = json.loads(direct(['/usr/sbin/ip', '-j', '-4', 'route', 'show', 'table', 'all'], env=env))
+        r6 = json.loads(direct(['/usr/sbin/ip', '-j', '-6', 'route', 'show', 'table', 'all'], env=env))
+        need(loopback_only(links, addresses, r4, r6) and not Path('/run/docker.sock').exists()
+             and not Path('/var/run/docker.sock').exists(), 'NETWORK_SCOPE_UNAVAILABLE')
+        facts.update(network='LOOPBACK_ONLY', dockerSocket='HIDDEN')
+        home, extension = scope / 'browser-home', scope / 'extension'
+        for path in (home, extension):
+            item = path.lstat()
+            need(stat.S_ISDIR(item.st_mode) and item.st_uid == uid and os.path.realpath(path) == str(path), 'SCOPE_UNAVAILABLE')
+        auth, profile = home / 'Xauthority', home / 'profile'
+        profile.mkdir(mode=0o700)
+        manifest_path = extension / 'manifest.json'
+        with os.fdopen(os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as leaf:
+            item = os.fstat(leaf.fileno())
+            need(stat.S_ISREG(item.st_mode) and item.st_uid == uid and item.st_nlink == 1
+                 and 0 < item.st_size <= 16384, 'MANIFEST_UNAVAILABLE')
+            manifest = leaf.read(16385)
+        need(len(manifest) == item.st_size and native_host_absent(manifest, [
+            Path('/etc/opt/chrome/native-messaging-hosts'),
+            Path('/opt/google/chrome/native-messaging-hosts'),
+            home / '.config/google-chrome/NativeMessagingHosts', profile / 'NativeMessagingHosts',
+        ]), 'HOST_ABSENCE_UNAVAILABLE')
+        facts.update(hostAbsent='SCOPED_DISCOVERY_EMPTY', nativeMessaging='NOT_REQUESTED')
+        cookie = secrets.token_hex(16)
+        old = os.umask(0o077)
+        try:
+            direct(['/usr/bin/xauth', '-f', str(auth)], env=env,
+                   input_bytes=('add ' + DISPLAY + ' . ' + cookie + '\n').encode())
+        finally:
+            os.umask(old)
+        need(stat.S_IMODE(auth.stat().st_mode) == 0o600 and auth.stat().st_uid == uid, 'XAUTH_UNAVAILABLE')
+        env.update(DISPLAY=DISPLAY, XAUTHORITY=str(auth), HOME=str(home))
+        children['xvfb'] = start(['/usr/bin/Xvfb', DISPLAY, '-screen', '0', '1280x800x24', '-nolisten', 'tcp', '-auth', str(auth)], env)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                direct(['/usr/bin/xdpyinfo'], env=env, timeout=1)
+                break
+            except (Stop, subprocess.TimeoutExpired):
+                need(time.monotonic() < deadline and children['xvfb'][0].poll() is None, 'DISPLAY_UNAVAILABLE')
+                time.sleep(.1)
+        children['wm'] = start(['/usr/bin/openbox'], env)
+        children['relay'] = start(['/usr/bin/python3', '-B', str(scope / 'relay.py'), 'browser'], env)
+        deadline = time.monotonic() + 10
+        while True:
+            need(children['relay'][0].poll() is None and time.monotonic() < deadline, 'RELAY_LISTENER_UNAVAILABLE')
+            try:
+                if owned_loopback_listener(children['relay'][0].pid, 18669):
+                    break
+            except (OSError, ValueError, IndexError):
+                pass
+            time.sleep(.1)
+        run_evidence(scope, env)
+        facts['fixture'] = 'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'
+        children['chrome'] = start([CHROME, '--user-data-dir=' + str(profile), '--force-renderer-accessibility',
+                                    'chrome://extensions/'], env)
+        root = children['chrome'][0]
+        deadline = time.monotonic() + 20
+        while True:
+            need(root.poll() is None and time.monotonic() < deadline, 'CHROME_START_UNAVAILABLE')
+            try:
+                facts['sandboxProbe'] = browser_sandbox(root.pid, uid)
+                if os.readlink('/proc/' + str(root.pid) + '/exe') == CHROME and facts['sandboxProbe'] == 'SECCOMP_2_SEPARATE_MOUNT':
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(.2)
+        facts.update(chrome='OWNED_PROCESS_OBSERVED', renderer='SECCOMP_2_SEPARATE_MOUNT',
+                     accessibility='FORCE_RENDERER_ACCESSIBILITY')
+        descriptor = {'chromePid': root.pid, 'profileDir': str(profile), 'extensionDir': str(extension),
+                      'display': DISPLAY, 'xauthority': str(auth)}
+        descriptor_path = home / 'driver-scope.json'
+        fd = os.open(descriptor_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(descriptor, stream, separators=(',', ':'))
+        deadline = time.monotonic() + 20
+        while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid):
+            need(root.poll() is None and time.monotonic() < deadline, 'OUTER_SCOPE_ATTESTATION_UNAVAILABLE')
+            time.sleep(.1)
+        facts['outerBinding'] = 'OWNER_SCOPE_VERIFIED'
+        facts['stage'] = 'JOURNEY'
+        driver = subprocess.run(['/usr/bin/python3', '-B', str(scope / 'chrome-journey.py'), str(descriptor_path)],
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=100, check=False)
+        need(len(driver.stdout) <= 8192 and driver.returncode in (0, 1), 'DRIVER_RECEIPT_UNAVAILABLE')
+        projected = public_driver(json.loads(driver.stdout))
+        if ((driver.returncode == 0) != (projected['outcome'] == 'READ_PREVIEW_OBSERVED')):
+            projected = {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
+        facts['journey'] = projected
+        facts['sandboxProbeAfter'] = browser_sandbox(root.pid, uid)
+        need(facts['sandboxProbeAfter'] == 'SECCOMP_2_SEPARATE_MOUNT', 'RENDERER_RECHECK_UNAVAILABLE')
+        facts['rendererAfter'] = 'SECCOMP_2_SEPARATE_MOUNT'
+        need(projected['outcome'] == 'READ_PREVIEW_OBSERVED', 'JOURNEY_INCOMPLETE')
+        facts['stage'] = 'HANDOFF'
+        facts['outcome'] = 'JOURNEY_OBSERVED_CLEANUP_PENDING'
+    except Stop as exc:
+        facts['reason'] = str(exc)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        facts['reason'] = 'SESSION_UNAVAILABLE'
+    finally:
+        closed = facts.get('reason') != 'OWNED_PROCESS_CUSTODY_UNKNOWN'
+        for role in reversed(ROLES):
+            if role in children:
+                try:
+                    stop_owned(*children[role])
+                except (OSError, subprocess.SubprocessError):
+                    closed = False
+        facts['cleanup'] = 'DIRECT_CHILDREN_JOINED' if closed else 'UNKNOWN'
+    print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
+    return 0 if facts['outcome'] == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and facts['cleanup'] == 'DIRECT_CHILDREN_JOINED' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Candidate native Chrome test step for the dedicated owned Linux display."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+CHROME = '/opt/google/chrome/chrome'
+XDO = '/usr/bin/xdotool'
+EXTENSION = 'Kareero Listing Preview'
+LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
+TITLE = 'Kareero Fixture — Synthetic Research Associate'
+EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
+MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
+PROFILE_KEYS = frozenset({'chromePid', 'profileDir', 'extensionDir', 'display', 'xauthority'})
+MAX_NODES = 3200
+UTC_READ = re.compile(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z \(UTC\)\Z')
+
+
+class Stop(Exception):
+    pass
+
+
+def need(condition, reason):
+    if not condition:
+        raise Stop(reason)
+
+
+def read_owned(path, limit, *, private=False):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as leaf:
+        file = os.fstat(leaf.fileno())
+        need(stat.S_ISREG(file.st_mode) and file.st_nlink == 1 and file.st_uid == os.geteuid()
+             and 0 < file.st_size <= limit and
+             (not private or stat.S_IMODE(file.st_mode) == 0o600), 'SCOPED_FILE_UNAVAILABLE')
+        body = leaf.read(limit + 1)
+    need(len(body) == file.st_size, 'SCOPED_FILE_UNAVAILABLE')
+    return body
+
+
+def checked_scope(path):
+    need(os.geteuid() > 0 and Path(path).is_absolute(), 'NONROOT_SCOPE_UNAVAILABLE')
+    scope = json.loads(read_owned(path, 4096, private=True))
+    need(type(scope) is dict and scope.keys() == PROFILE_KEYS and
+         type(scope['chromePid']) is int and scope['chromePid'] > 0, 'SCOPE_UNAVAILABLE')
+    for key in ('profileDir', 'extensionDir', 'xauthority'):
+        value = scope[key]
+        need(type(value) is str and Path(value).is_absolute() and os.path.realpath(value) == value,
+             'SCOPE_UNAVAILABLE')
+    need(type(scope['display']) is str and re.fullmatch(r':[0-9]{1,4}', scope['display']) and
+         os.getenv('DISPLAY') == scope['display'] and os.getenv('XAUTHORITY') == scope['xauthority']
+         and bool(os.getenv('DBUS_SESSION_BUS_ADDRESS')), 'DISPLAY_SCOPE_UNAVAILABLE')
+    for key in ('profileDir', 'extensionDir'):
+        folder = Path(scope[key]).lstat()
+        need(stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.geteuid(), 'SCOPE_UNAVAILABLE')
+    read_owned(scope['xauthority'], 4096, private=True)
+    manifest = read_owned(Path(scope['extensionDir']) / 'manifest.json', 16384)
+    need(hashlib.sha256(manifest).hexdigest() == MANIFEST_SHA, 'INSTALLED_INPUT_UNAVAILABLE')
+    return scope
+
+
+def native(args, *, seconds=2):
+    child = subprocess.run([XDO, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           check=False, timeout=seconds)
+    need(child.returncode == 0 and len(child.stdout) <= 1024, 'NATIVE_INPUT_UNAVAILABLE')
+    return child.stdout.decode('utf-8', 'strict').strip()
+
+
+def process_start(pid, profile):
+    proc = Path('/proc') / str(pid)
+    need(os.readlink(proc / 'exe') == CHROME and proc.stat().st_uid == os.geteuid(), 'CHROME_IDENTITY_UNAVAILABLE')
+    arguments = (proc / 'cmdline').read_bytes().split(b'\0')
+    need(os.fsencode('--user-data-dir=' + profile) in arguments and
+         not any(value in arguments for value in (b'--no-sandbox', b'--disable-setuid-sandbox',
+                                                   b'--disable-seccomp-filter-sandbox')),
+         'CHROME_IDENTITY_UNAVAILABLE')
+    fields = (proc / 'stat').read_text(encoding='ascii').rsplit(')', 1)[1].split()
+    need(len(fields) > 19 and fields[0] != 'Z', 'CHROME_IDENTITY_UNAVAILABLE')
+    return fields[19]
+
+
+class Driver:
+    def __init__(self, scope, atspi):
+        self.scope = scope
+        self.ax = atspi
+        self.pid = scope['chromePid']
+        self.start = process_start(self.pid, scope['profileDir'])
+        self.expires = time.monotonic() + 70
+        self.popup_uri = None
+
+    def bound_window(self):
+        need(process_start(self.pid, self.scope['profileDir']) == self.start, 'CHROME_IDENTITY_CHANGED')
+        need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+        window = native(['getwindowfocus'])
+        need(window.isascii() and window.isdecimal() and int(window) > 0 and
+             native(['getwindowpid', window]) == str(self.pid), 'FOREGROUND_CHROME_UNAVAILABLE')
+        return window
+
+    def key(self, key, *, window=None):
+        actual = self.bound_window()
+        need(window is None or actual == window, 'FOREGROUND_CHROME_CHANGED')
+        native(['key', '--clearmodifiers', key])
+
+    def type_text(self, text):
+        self.bound_window()
+        native(['type', '--clearmodifiers', '--', text], seconds=5)
+
+    def shown(self, node):
+        return node.get_state_set().contains(self.ax.StateType.SHOWING)
+
+    def nodes(self, root):
+        pending = [root]
+        total = 0
+        while pending:
+            need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+            node = pending.pop()
+            total += 1
+            count = node.get_child_count()
+            need(total <= MAX_NODES and 0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+            yield node
+            pending.extend(child for index in reversed(range(count))
+                           if (child := node.get_child_at_index(index)) is not None)
+
+    def roots(self):
+        desktop = self.ax.get_desktop(0)
+        need(desktop is not None and 0 <= desktop.get_child_count() <= 40, 'ACCESSIBILITY_BUS_UNAVAILABLE')
+        owned = [app for index in range(desktop.get_child_count())
+                 if (app := desktop.get_child_at_index(index)) is not None and app.get_process_id() == self.pid]
+        need(len(owned) == 1, 'CHROME_ACCESSIBILITY_UNAVAILABLE')
+        owned[0].clear_cache()
+        return owned[0]
+
+    def native_rect(self, node):
+        item = node.get_component_iface()
+        need(item is not None, 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+        rect = item.get_extents(self.ax.CoordType.SCREEN)
+        need(0 <= rect.x <= 8192 and 0 <= rect.y <= 8192 and 0 < rect.width <= 8192
+             and 0 < rect.height <= 8192, 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+        return rect
+
+    def matching(self, names, roles, root=None):
+        return [node for node in self.nodes(self.roots() if root is None else root)
+                if self.shown(node) and node.get_role() in roles and node.get_name() in names]
+
+    def selected(self, names, roles):
+        found = [node for node in self.matching(names, roles)
+                 if node.get_state_set().contains(self.ax.StateType.FOCUSED)]
+        return found[0] if len(found) == 1 else None
+
+    def await_value(self, outcome, reason, seconds=4):
+        deadline = time.monotonic() + seconds
+        while True:
+            result = outcome()
+            if result:
+                return result
+            need(time.monotonic() < deadline, reason)
+            time.sleep(.15)
+
+    def focus(self, names, roles, *, document=None, step='Tab', attempts=22):
+        for index in range(attempts + 1):
+            window = self.bound_window()
+            found = self.selected(names, roles)
+            if (found is not None and self.bound_window() == window and
+                    (document is None or self.document_ancestor(found) == document)):
+                return found, window
+            if index < attempts:
+                self.key(step)
+                time.sleep(.10)
+        raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
+
+    def click_install(self, names, roles):
+        found = self.await_value(lambda: self.matching(names, roles), 'INSTALL_CONTROL_UNAVAILABLE')
+        need(len(found) == 1, 'INSTALL_CONTROL_AMBIGUOUS')
+        self.bound_window()
+        rect = self.native_rect(found[0])
+        native(['mousemove', '--sync', str(rect.x + rect.width // 2), str(rect.y + rect.height // 2), 'click', '1'])
+
+    def goto(self, url):
+        self.key('ctrl+l')
+        self.await_value(lambda: self.selected({'Address and search bar'}, {self.ax.Role.ENTRY, self.ax.Role.TEXT}),
+                         'ADDRESS_BAR_FOCUS_UNAVAILABLE')
+        self.type_text(url)
+        self.key('Return')
+
+    def installed_id(self):
+        identifiers = set()
+        for filename in ('Preferences', 'Secure Preferences'):
+            source = Path(self.scope['profileDir']) / 'Default' / filename
+            if source.is_file():
+                values = json.loads(read_owned(source, 2 * 1024 * 1024)).get('extensions', {}).get('settings', {})
+                if isinstance(values, dict):
+                    for key, item in values.items():
+                        if (isinstance(key, str) and re.fullmatch(r'[a-p]{32}', key) and isinstance(item, dict)
+                                and item.get('path') == self.scope['extensionDir']):
+                            identifiers.add(key)
+        need(len(identifiers) <= 1, 'INSTALLED_ID_AMBIGUOUS')
+        return next(iter(identifiers), None)
+
+    def install(self):
+        self.goto('chrome://extensions/')
+        toggle_roles = {self.ax.Role.TOGGLE_BUTTON, self.ax.Role.CHECK_BOX}
+        if switch := getattr(self.ax.Role, 'SWITCH', None):
+            toggle_roles.add(switch)
+        toggle = self.await_value(lambda: self.matching({'Developer mode'}, toggle_roles),
+                                  'DEVELOPER_MODE_CONTROL_UNAVAILABLE')
+        need(len(toggle) == 1, 'INSTALL_CONTROL_AMBIGUOUS')
+        if not toggle[0].get_state_set().contains(self.ax.StateType.CHECKED):
+            self.click_install({'Developer mode'}, toggle_roles)
+        self.click_install({'Load unpacked'}, {self.ax.Role.PUSH_BUTTON})
+        self.await_value(lambda: self.matching({'Select the extension directory.', 'Select the extension directory',
+                                                'Select Folder'}, {self.ax.Role.FILE_CHOOSER, self.ax.Role.DIALOG}),
+                         'FOLDER_CHOOSER_UNAVAILABLE')
+        self.key('ctrl+l')
+        self.await_value(lambda: self.selected({'Location', 'Location:', ''}, {self.ax.Role.ENTRY, self.ax.Role.TEXT}),
+                         'FOLDER_LOCATION_FOCUS_UNAVAILABLE')
+        self.type_text(self.scope['extensionDir'])
+        self.key('Return')
+        return self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=8)
+
+    def ancestors(self, node):
+        for _ in range(20):
+            if node is None:
+                return
+            yield node
+            node = node.get_parent()
+
+    def document_ancestor(self, node):
+        return next((parent for parent in self.ancestors(node)
+                     if parent.get_role() == self.ax.Role.DOCUMENT_WEB), None)
+
+    def shown_documents(self, uri):
+        found = []
+        for node in self.nodes(self.roots()):
+            if node.get_role() == self.ax.Role.DOCUMENT_WEB and self.shown(node):
+                # Chromium's Aura Linux document adapter exposes the runtime URI.
+                document = node.get_document_iface()
+                if document is not None and document.get_document_attribute_value('URI') == uri:
+                    found.append(node)
+        return found
+
+    def matches_window(self, node, window):
+        geometry = native(['getwindowgeometry', '--shell', window])
+        fields = {}
+        for line in geometry.splitlines():
+            if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
+                fields[match[1]] = int(match[2])
+        need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'} and
+             fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
+        roles = {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG}
+        for parent in self.ancestors(node):
+            if (parent.get_role() not in roles or not self.shown(parent) or
+                    not parent.get_state_set().contains(self.ax.StateType.ACTIVE)):
+                continue
+            try:
+                rect = self.native_rect(parent)
+            except Stop:
+                continue
+            if (abs(rect.x - fields['X']) <= 2 and abs(rect.y - fields['Y']) <= 2 and
+                    abs(rect.width - fields['WIDTH']) <= 2 and abs(rect.height - fields['HEIGHT']) <= 2):
+                return True
+        return False
+
+    def showing_bound_document(self, uri):
+        window = self.bound_window()
+        documents = self.shown_documents(uri)
+        if len(documents) != 1 or not self.matches_window(documents[0], window):
+            return None
+        return (documents[0], window) if self.bound_window() == window else None
+
+    def activate_selected(self, captured, names, roles, *, document=None):
+        previous, window = captured
+        need(self.bound_window() == window, 'FOREGROUND_CHROME_CHANGED')
+        node = self.selected(names, roles)
+        need(node is not None and node == previous and self.matches_window(node, window),
+             'NAMED_ACTION_BINDING_UNAVAILABLE')
+        if document is not None:
+            current = self.showing_bound_document(self.popup_uri)
+            need(current == (document, window) and self.document_ancestor(node) == document,
+                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        self.key('Return', window=window)
+
+    def visible_text(self, root):
+        return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
+
+    def open_popup(self):
+        self.key('alt+shift+t')
+        roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
+        names = {'Extensions', EXTENSION}
+        entry = self.focus(names, roles)
+        was_menu = entry[0].get_name() == 'Extensions'
+        self.activate_selected(entry, names, roles)
+        if was_menu:
+            extension = self.focus({EXTENSION}, roles)
+            self.activate_selected(extension, {EXTENSION}, roles)
+        return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
+                                'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+
+    def listing_title(self):
+        bound = self.showing_bound_document(LISTING)
+        return bound is not None and self.matching({TITLE}, {self.ax.Role.HEADING}, root=bound[0])
+
+    def focus_read(self, bound):
+        popup, window = bound
+        names, roles = {'Read this listing'}, {self.ax.Role.PUSH_BUTTON}
+        captured = self.focus(names, roles, document=popup)
+        control, focused_window = captured
+        need(self.showing_bound_document(self.popup_uri) == bound and self.bound_window() == window == focused_window and
+             self.selected(names, roles) == control and self.document_ancestor(control) == popup,
+             'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        return captured
+
+    def listing_returned(self):
+        return not self.shown_documents(self.popup_uri) and self.listing_title()
+
+
+def run(scope, ax, facts):
+    driver = Driver(scope, ax)
+    facts['stage'] = 'LOAD_UNPACKED'
+    identifier = driver.install()
+    driver.popup_uri = 'chrome-extension://' + identifier + '/popup.html'
+    # This fixture ID is scoped to the run; the outer receipt may omit it.
+    facts['installedExtensionId'] = identifier
+    facts['packageChannel'] = 'DEVELOPER_LOAD_UNPACKED'
+    facts['stage'] = 'OWNED_LISTING'
+    driver.goto(LISTING)
+    driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')
+    facts['stage'] = 'FIRST_TOOLBAR_OPEN'
+    first = driver.open_popup()
+    driver.focus_read(first)
+    initial = driver.visible_text(first[0])
+    need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,
+         'INITIAL_POPUP_UNAVAILABLE')
+    facts['initialPreview'] = 'EMPTY_OBSERVED'
+    need(driver.showing_bound_document(driver.popup_uri) == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    driver.key('Escape', window=first[1])
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
+    active = driver.open_popup()
+    facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
+    control = driver.focus_read(active)
+    facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
+    driver.activate_selected(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
+    facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
+    required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
+
+    def observed_preview():
+        if driver.showing_bound_document(driver.popup_uri) != active:
+            return None
+        displayed = driver.visible_text(active[0])
+        if required <= displayed and any(UTC_READ.fullmatch(item) for item in displayed):
+            return driver.showing_bound_document(driver.popup_uri) == active
+        return None
+
+    driver.await_value(observed_preview, 'PREVIEW_FIELDS_UNAVAILABLE', seconds=8)
+    facts['preview'] = 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    extent = driver.native_rect(active[0])
+    facts['popupNativeWidth'] = extent.width
+    facts['popupNativeHeight'] = extent.height
+    driver.key('Escape', window=active[1])
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'] = 'COMPLETE'
+    facts['outcome'] = 'READ_PREVIEW_OBSERVED'
+
+
+def main(argv):
+    facts = {'schema': 'kar17-chrome-journey-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
+             'compact': 'NOT_MEASURED', 'cssViewport': 'NOT_MEASURED', 'paintedFocus': 'NOT_MEASURED',
+             'unsupported': 'NOT_RUN', 'denial': 'NOT_RUN'}
+    try:
+        need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
+        scope = checked_scope(argv[0])
+        import gi
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi
+        need(Atspi.init() in (0, 1), 'ACCESSIBILITY_BUS_UNAVAILABLE')
+        Atspi.set_timeout(700, 1200)
+        run(scope, Atspi, facts)
+    except Stop as exc:
+        facts['reason'] = str(exc)
+    except (Exception, KeyboardInterrupt):
+        facts['reason'] = 'HOSTED_INTERACTION_UNAVAILABLE'
+    print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
+    return 0 if facts['outcome'] == 'READ_PREVIEW_OBSERVED' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
