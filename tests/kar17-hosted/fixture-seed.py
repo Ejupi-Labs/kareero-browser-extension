@@ -12,9 +12,9 @@ websites = env['website'].sudo().search([])
 marker = env.ref('kareero_fixture.published_test_job', raise_if_not_found=False)
 if jobs.search_count([]) != 0 or len(websites) != 1 or marker:
     raise RuntimeError('FRESH_SEED_PRECONDITION')
-applicants_before = env['hr.applicant'].sudo().search_count([])
-mail_before = env['mail.mail'].sudo().search_count([])
-if applicants_before != 0 or mail_before != 0 or env['ir.mail_server'].sudo().search_count([]) != 0:
+counts = {name: env[name].sudo().search_count([]) for name in
+          ('hr.applicant', 'mail.mail', 'mail.message', 'mail.notification', 'ir.mail_server')}
+if any(counts[name] != 0 for name in ('hr.applicant', 'mail.mail', 'mail.notification', 'ir.mail_server')):
     raise RuntimeError('FRESH_SEED_PRECONDITION')
 env['ir.config_parameter'].sudo().set_param('web.base.url', ORIGIN)
 job = jobs.with_context(tracking_disable=True, mail_create_nosubscribe=True).create({
@@ -29,10 +29,10 @@ env['ir.model.data'].sudo().create({
 })
 marker = env.ref('kareero_fixture.published_test_job', raise_if_not_found=False)
 if (job.id != 1 or jobs.search_count([]) != 1 or not job.is_published
-        or job.name != TITLE or str(job.website_description).strip() != '<p>' + EXCERPT + '</p>'
+        or job.name != TITLE or job.website_id.id != websites.id
+        or str(job.website_description).strip() != '<p>' + EXCERPT + '</p>'
         or not marker or marker.id != job.id or marker._name != 'hr.job'
-        or env['hr.applicant'].sudo().search_count([]) != applicants_before
-        or env['mail.mail'].sudo().search_count([]) != mail_before):
+        or any(env[name].sudo().search_count([]) != count for name, count in counts.items())):
     raise RuntimeError('FRESH_SEED_MISMATCH')
 env.cr.commit()
 print('SYNTHETIC_SEED_COMMITTED')

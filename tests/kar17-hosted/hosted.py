@@ -30,7 +30,7 @@ CHROME_SHA = '6c7439981240ba7fb05c3534b4aa3ea3104ce388f300c2bbdf66884f8c554098'
 CHROME_SIZE = 142083448
 MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
 PINS = {
-    'fixture-owner.py': 'f05dd08b798dc73189c1e56b545ce846f8d0a2721ffed298ead1b4955b9d2602',
+    'fixture-owner.py': 'fb4b7a879306211eb229595177610159f25cd3c9b2356a6366977af5a40f4178',
     'relay.py': 'adbb2edb61591b39914bd8d0950f290abda2642141b44db58f563835844d5a4e',
     'browser-namespace.sh': '0a1b8976cea6c5c5018d7f2a43232e2a135b7984d3cf4fe83303780994da77a6',
     'browser-session.py': '92988f9bd5f2570b80f4c6025a1696244d09655d7a7c02a81c437e10df1d4f46',
@@ -65,7 +65,10 @@ DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCO
 FIXTURE_REASONS = {'FIXTURE_SOURCE_MISMATCH', 'FIXTURE_PARENT_UNAVAILABLE', 'DOCKER_UNAVAILABLE',
                    'FIXTURE_IMAGE_UNAVAILABLE', 'FIXTURE_IMAGE_MISMATCH', 'FIXTURE_INITIAL_INVENTORY_UNAVAILABLE',
                    'FIXTURE_INITIAL_INVENTORY_CONFLICT', 'FIXTURE_DATABASE_START_UNAVAILABLE',
-                   'FIXTURE_ROLE_UNAVAILABLE', 'FIXTURE_INITIALIZE_UNAVAILABLE', 'FIXTURE_SEED_UNAVAILABLE',
+                   'FIXTURE_ROLE_UNAVAILABLE', 'FIXTURE_APP_ROLE_UNAVAILABLE', 'FIXTURE_APP_ROLE_MISMATCH',
+                   'FIXTURE_SQL_READ_UNAVAILABLE', 'FIXTURE_SQL_READ_MISMATCH',
+                   'FIXTURE_DATABASE_BINDING_UNAVAILABLE', 'FIXTURE_DATABASE_BINDING_CHANGED',
+                   'FIXTURE_INITIALIZE_UNAVAILABLE', 'FIXTURE_SEED_UNAVAILABLE',
                    'FIXTURE_SERVICE_UNAVAILABLE', 'FIXTURE_GATEWAY_UNAVAILABLE', 'FIXTURE_GATEWAY_MISMATCH',
                    'FIXTURE_SCOPE_MISMATCH', 'FIXTURE_INVENTORY_UNAVAILABLE', 'FIXTURE_INVENTORY_MISMATCH'}
 
@@ -254,6 +257,20 @@ def public_session(data):
     return output
 
 
+def public_database(data):
+    states = {'NOT_OBSERVED', 'UNKNOWN', 'CREATED', 'RUNNING', 'EXITED', 'RESTARTING', 'PAUSED', 'DEAD'}
+    if (type(data) is not dict or set(data) - {'state', 'exitCode', 'health'}
+            or type(data.get('state')) is not str or data['state'] not in states):
+        return {'state': 'UNKNOWN'}
+    state = data['state']
+    code = data.get('exitCode')
+    if (state == 'EXITED' and (type(code) is not int or not 0 <= code <= 255)) or (state != 'EXITED' and 'exitCode' in data):
+        return {'state': 'UNKNOWN'}
+    if 'health' in data and data['health'] not in ('STARTING', 'HEALTHY', 'UNHEALTHY'):
+        return {'state': 'UNKNOWN'}
+    return dict(data)
+
+
 def main(args):
     facts = {'schema': 'kar17-hosted-chrome-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
              'fixtureCleanup': 'NOT_STARTED', 'browserCleanup': 'NOT_STARTED', 'firefox': 'NOT_RUN'}
@@ -296,6 +313,10 @@ def main(args):
         facts['stage'] = 'FRESH_FIXTURE'
         fixture = fixture_module.FixtureOwner(parent)
         fixture.start()
+        if fixture.role_observation == 'APP_TCP_READ_MATCHED':
+            facts['fixtureRole'] = 'APP_TCP_READ_MATCHED'
+        if fixture.sql_read_observation == 'POSTGRES_UID_SQL_READ_MATCHED':
+            facts['fixtureSqlRead'] = 'POSTGRES_UID_SQL_READ_MATCHED'
         facts['fixture'] = 'OWNED_GATEWAY_MAPPING_MATCHED'
         token = secrets.token_hex(16)
         account = 'kar17' + token[:16]
@@ -431,6 +452,13 @@ def main(args):
         facts['reason'] = (exc.stage if fixture_module is not None and isinstance(exc, fixture_module.FixtureUnavailable)
                            and exc.stage in FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
     finally:
+        if fixture is not None:
+            if fixture.role_observation == 'APP_TCP_READ_MATCHED':
+                facts['fixtureRole'] = 'APP_TCP_READ_MATCHED'
+            if fixture.sql_read_observation == 'POSTGRES_UID_SQL_READ_MATCHED':
+                facts['fixtureSqlRead'] = 'POSTGRES_UID_SQL_READ_MATCHED'
+            if fixture.db_observation is not None:
+                facts['fixtureDatabase'] = public_database(fixture.db_observation)
         if cgroup is not None:
             try:
                 if cgroup_empty(cgroup, cgroup_identity):
@@ -457,9 +485,10 @@ def main(args):
             try:
                 need(cgroup is None or facts.get('cgroupCleanup') == 'CLOSED', 'FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
                 need(relay is None or facts.get('relayCleanup') == 'JOINED', 'FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
-                fixture.close()
-                fixture_closed = True
-                facts['fixtureCleanup'] = 'CLOSED'
+                closed = fixture.close()
+                need(closed in ('FIXTURE_CLOSED', 'FIXTURE_RECOVERY_CLOSED'), 'FIXTURE_CLEANUP_UNAVAILABLE', unknown=True)
+                fixture_closed = closed == 'FIXTURE_CLOSED'
+                facts['fixtureCleanup'] = 'CLOSED' if fixture_closed else 'RECOVERY_CLOSED'
             except Exception:
                 facts['fixtureCleanup'] = 'UNKNOWN'
         if scope is not None and uid is not None:
