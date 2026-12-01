@@ -16,6 +16,11 @@ XPROP = '/usr/bin/xprop'
 FOLDER_TITLE = 'Select the extension directory.'
 PREF_COMMIT_WAIT_SECONDS = 20  # Chromium's default delayed commit interval is 10 seconds.
 EXTENSION = 'Kareero Listing Preview'
+# Chromium 158's primary menu action appends one exact site-access phrase.
+EXTENSION_MENU_NAMES = frozenset({EXTENSION, EXTENSION + ', No access needed',
+    EXTENSION + ', Ask on every visit. Select to change site permissions',
+    EXTENSION + ', Always on this site. Select to change site permissions',
+    EXTENSION + ', Always on all sites. Select to change site permissions'})
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
@@ -330,7 +335,7 @@ class Driver:
             return None
         return (documents[0], window) if self.bound_window() == window else None
 
-    def activate_selected(self, captured, names, roles, *, document=None):
+    def activate_selected(self, captured, names, roles, *, document=None, extension_menu=False):
         previous, window = captured
         need(self.bound_window() == window, 'FOREGROUND_CHROME_CHANGED')
         node = self.selected(names, roles)
@@ -340,7 +345,25 @@ class Driver:
             current = self.showing_bound_document(self.popup_uri)
             need(current == (document, window) and self.document_ancestor(node) == document,
                  'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        if extension_menu:
+            need(self.is_extensions_menu_action(node, window), 'NAMED_ACTION_BINDING_UNAVAILABLE')
         self.key('Return', window=window)
+
+    def is_extensions_menu_action(self, node, window):
+        # The browser-owned dialog/menu and its manage button distinguish the
+        # primary action from page content and from secondary extension controls.
+        if (self.bound_window() != window or self.document_ancestor(node) is not None
+                or node.get_role() != self.ax.Role.PUSH_BUTTON or node.get_name() not in EXTENSION_MENU_NAMES
+                or not self.matches_window(node, window)):
+            return False
+        for parent in self.ancestors(node):
+            if parent.get_role() not in (self.ax.Role.DIALOG, self.ax.Role.MENU) or not self.shown(parent):
+                continue
+            manage = self.matching({'Manage extensions', 'Manage Extensions'}, {self.ax.Role.PUSH_BUTTON}, root=parent)
+            if (len(manage) == 1 and self.document_ancestor(manage[0]) is None
+                    and self.matches_window(manage[0], window) and self.bound_window() == window):
+                return True
+        return False
 
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
@@ -355,8 +378,9 @@ class Driver:
         self.activate_selected(entry, names, roles)
         if was_menu:
             facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
-            extension = self.focus({EXTENSION}, roles)
-            self.activate_selected(extension, {EXTENSION}, roles)
+            menu_roles = {self.ax.Role.PUSH_BUTTON}
+            extension = self.focus(EXTENSION_MENU_NAMES, menu_roles)
+            self.activate_selected(extension, EXTENSION_MENU_NAMES, menu_roles, extension_menu=True)
         facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')

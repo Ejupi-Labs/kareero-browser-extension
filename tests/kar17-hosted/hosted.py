@@ -39,7 +39,7 @@ PINS = {
     'browser-session.py': 'f3161eab33e73a39237d801ab4b60f0201afcc2917f5b0e9df4a18039a2422af',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'fa5c4ce7ae18addafd1f631c0d781ca6bc01cf5bf9b0745725a6700008ecb343',
+    'chrome-journey.py': 'b8dcbcbbf2190f0d7b2914639a66c201c924672f6115993158bdf5ef43fc62fa',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
