@@ -192,6 +192,20 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+def project_popup_observation(value):
+    keys={'foreground','document','other','missingUri','ancestor','geometry'}
+    if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
+    if value['foreground'] not in ('SAME','DIFFERENT','UNAVAILABLE') or value['document'] not in ('ZERO','ONE','MULTIPLE','UNAVAILABLE'):return None
+    if value['other'] not in ('NONE','SOME','UNAVAILABLE') or value['missingUri'] not in ('NONE','SOME','UNAVAILABLE'):return None
+    if value['ancestor'] not in ('NOT_SAMPLED','NONE_ACTIVE','ALERT_ONLY','ACTIVE_WINDOW') or value['geometry'] not in ('NOT_SAMPLED','MATCHED','NOT_MATCHED','UNAVAILABLE'):return None
+    if value['foreground']=='UNAVAILABLE' and (value['document'],value['other'],value['missingUri'])!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE'):return None
+    if value['document']=='UNAVAILABLE' and (value['other'],value['missingUri'])!=('UNAVAILABLE','UNAVAILABLE'):return None
+    if (value['document']!='ONE' or value['missingUri']!='NONE') and (value['ancestor'],value['geometry'])!=('NOT_SAMPLED','NOT_SAMPLED'):return None
+    if value['ancestor'] in ('NOT_SAMPLED','NONE_ACTIVE','ALERT_ONLY') and value['geometry']!='NOT_SAMPLED':return None
+    if value['ancestor']=='ACTIVE_WINDOW' and value['geometry'] not in ('MATCHED','NOT_MATCHED','UNAVAILABLE'):return None
+    return dict(value)
+
+
 def project_menu_snapshot(value):
     keys={'phase','menu','primary','sameWindow','focus'}
     if type(value) is not dict or set(value) not in (keys, keys | {'issue'}):return None
@@ -270,6 +284,9 @@ def public_driver(result):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    popup_observation=project_popup_observation(result.get('popupObservation'))
+    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerMenuPrimary')=='OWNED_MENU_PRIMARY_CLICK_RETURNED' and popup_observation is not None:
+        output['popupObservation']=popup_observation
     snapshot = project_menu_snapshot(result.get('menuSnapshot'))
     if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE') and snapshot is not None:
         output['menuSnapshot'] = snapshot

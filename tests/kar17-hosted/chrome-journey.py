@@ -669,6 +669,98 @@ class Driver:
         need(witnessed()==before,'POINTER_TARGET_CHANGED')
         native(['click','1'])
 
+    def pointer_popup_sample(self, parent_window):
+        """One read-only, owned sample; values are fixed non-identifying classes."""
+        obs={'foreground':'UNAVAILABLE','document':'UNAVAILABLE','other':'UNAVAILABLE','missingUri':'UNAVAILABLE',
+             'ancestor':'NOT_SAMPLED','geometry':'NOT_SAMPLED'}
+        try:window=self.bound_window()
+        except Stop as exc:
+            if str(exc) not in ('FOREGROUND_CHROME_UNAVAILABLE','NATIVE_INPUT_UNAVAILABLE'):raise
+            return None,obs
+        obs['foreground']='SAME' if window==parent_window else 'DIFFERENT'
+        try:
+            def scan_documents():
+                documents=[];other=False;missing=False
+                for node in self.nodes(self.roots()):
+                    if node.get_role()!=self.ax.Role.DOCUMENT_WEB or not self.shown(node):continue
+                    interface=node.get_document_iface()
+                    value=interface.get_document_attribute_value('URI') if interface is not None else None
+                    if not isinstance(value,str) or not value:missing=True
+                    elif value==self.popup_uri:
+                        path=self._menu_path(node)
+                        if path is None:raise ValueError('document path unavailable')
+                        aliases=[prior for prior in documents if prior[0]==node]
+                        if aliases:
+                            previous=aliases[0][1]
+                            if len(aliases)!=1 or len(previous)!=len(path) or any(a!=b for a,b in zip(previous,path)):
+                                raise ValueError('document path changed')
+                        else:documents.append((node,path))
+                    else:other=True
+                return documents,other,missing
+            documents,other,missing=scan_documents()
+            obs['document']='ZERO' if not documents else ('ONE' if len(documents)==1 else 'MULTIPLE')
+            obs['other']='SOME' if other else 'NONE';obs['missingUri']='SOME' if missing else 'NONE'
+            if len(documents)!=1 or missing:
+                need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+                return None,obs
+            document,document_path=documents[0];active=[];alert=False
+            for ancestor in self.ancestors(document):
+                if not self.shown(ancestor) or not ancestor.get_state_set().contains(self.ax.StateType.ACTIVE):continue
+                role=ancestor.get_role()
+                if role in (self.ax.Role.FRAME,self.ax.Role.WINDOW,self.ax.Role.DIALOG):active.append(ancestor)
+                elif role==self.ax.Role.ALERT:alert=True
+            if not active:
+                obs['ancestor']='ALERT_ONLY' if alert else 'NONE_ACTIVE'
+                need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+                return None,obs
+            obs['ancestor']='ACTIVE_WINDOW'
+            try:
+                client=client_geometry(window);rects=[]
+                for ancestor in active:
+                    r=self.native_rect(ancestor);rects.append((r.x,r.y,r.width,r.height))
+            except Stop as exc:
+                if str(exc) not in ('POINTER_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):raise
+                need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+                obs['geometry']='UNAVAILABLE';return None,obs
+            matching=[(ancestor,rect) for ancestor,rect in zip(active,rects) if all(abs(a-b)<=2 for a,b in zip(rect,client))]
+            obs['geometry']='MATCHED' if matching else 'NOT_MATCHED'
+            if not matching:
+                need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+                return None,obs
+            rebound,_,missing_after=scan_documents()
+            need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+            if (missing_after or len(rebound)!=1 or rebound[0][0]!=document or len(rebound[0][1])!=len(document_path)
+                    or any(a!=b for a,b in zip(rebound[0][1],document_path))):
+                obs.update(document='UNAVAILABLE',other='UNAVAILABLE',missingUri='UNAVAILABLE',ancestor='NOT_SAMPLED',geometry='NOT_SAMPLED')
+                return None,obs
+            ancestor,previous=matching[0]
+            try:
+                r=self.native_rect(ancestor)
+                stable=(self.shown(ancestor) and ancestor.get_state_set().contains(self.ax.StateType.ACTIVE)
+                        and any(node==ancestor for node in self.ancestors(document))
+                        and (r.x,r.y,r.width,r.height)==previous and client_geometry(window)==client)
+            except Stop as exc:
+                if str(exc) not in ('POINTER_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):raise
+                stable=False
+            need(self.bound_window()==window,'FOREGROUND_CHROME_CHANGED')
+            if not stable:
+                obs['geometry']='UNAVAILABLE'
+                return None,obs
+            return (document,window),obs
+        except Stop:raise
+        except Exception:
+            try:current=self.bound_window()
+            except Stop as exc:
+                if str(exc) not in ('FOREGROUND_CHROME_UNAVAILABLE','NATIVE_INPUT_UNAVAILABLE'):raise
+                obs['foreground']='UNAVAILABLE'
+            else:need(current==window,'FOREGROUND_CHROME_CHANGED')
+            obs.update(document='UNAVAILABLE',other='UNAVAILABLE',missingUri='UNAVAILABLE',ancestor='NOT_SAMPLED',geometry='NOT_SAMPLED')
+            return None,obs
+
+    def pointer_popup_document(self):
+        bound,_=self.pointer_popup_sample(self.pointer_parent_window)
+        return bound
+
     def pointer_open_popup(self, facts):
         """Open the stock Extensions surface, then click a uniquely bound primary."""
         self.key('F10')
@@ -691,14 +783,21 @@ class Driver:
                     and snapshot['sameWindow']=='MATCHED')
         self.pointer_click(primary,menu,window,same)
         facts['pointerMenuPrimary']='OWNED_MENU_PRIMARY_CLICK_RETURNED'
-        bound=self.await_value(lambda:self.showing_bound_document(self.popup_uri),'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        self.pointer_parent_window=window
+        deadline=min(self.expires,time.monotonic()+4)
+        while True:
+            bound,observation=self.pointer_popup_sample(window)
+            facts['popupObservation']=observation
+            if bound is not None:break
+            need(time.monotonic()<deadline,'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+            time.sleep(min(.15,max(0,deadline-time.monotonic())))
         facts['pointerPopup']='INSTALLED_POPUP_BOUND'
         return bound
 
     def pointer_read(self, bound):
         document,window=bound
         def unique():
-            if self.showing_bound_document(self.popup_uri)!=bound or self.bound_window()!=window:return None
+            if self.pointer_popup_document()!=bound or self.bound_window()!=window:return None
             found=self.matching({'Read this listing'},{self.ax.Role.PUSH_BUTTON},root=document)
             return found[0] if len(found)==1 and self.document_ancestor(found[0])==document else None
         node=unique()
@@ -852,13 +951,13 @@ def run_pointer(scope, ax, facts):
     driver.pointer_read(popup);facts['pointerRead']='OWNED_READ_CLICK_RETURNED'
     required={TITLE,EXCERPT,LISTING,'Odoo Recruitment · Job 1','Employer not identified on this listing.','Read at'}
     def preview():
-        if driver.showing_bound_document(driver.popup_uri)!=popup:return None
+        if driver.pointer_popup_document()!=popup:return None
         displayed=driver.visible_text(popup[0])
-        return required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed) and driver.showing_bound_document(driver.popup_uri)==popup
+        return required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed) and driver.pointer_popup_document()==popup
     driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=8)
     facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
     extent=driver.native_rect(popup[0]);facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
-    need(driver.showing_bound_document(driver.popup_uri)==popup,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    need(driver.pointer_popup_document()==popup,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
     driver.key('Escape',window=popup[1]);driver.await_value(driver.listing_returned,'BROWSER_RETURN_UNAVAILABLE')
     facts['pointerEscape']='LISTING_CONTEXT_OBSERVED'
     facts['stage']='COMPLETE';facts['outcome']='POINTER_READ_PREVIEW_OBSERVED'

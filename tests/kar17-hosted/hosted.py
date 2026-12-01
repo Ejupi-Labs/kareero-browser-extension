@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '561adf23f6da23fe7289c3a6d98cd28c288f770c4e74000321cbcbe39285dc5a',
+    'browser-session.py': '7a9ab9f19be0cc70baa1f9013f9fa6e3c4f88bc5d1c26a9a9474ec687a5641ab',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '9a8b4375648d4db3c5ab5ad988839c7fa6772e747762843a403f5d1e7ed61966',
+    'chrome-journey.py': '014096a125170b07d1784a5de8486faf2934dbd02a59b65ce6aec0c853a46999',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -420,6 +420,20 @@ def renderer_observation(code, result):
     return {}
 
 
+def project_popup_observation(value):
+    keys={'foreground','document','other','missingUri','ancestor','geometry'}
+    if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
+    if value['foreground'] not in ('SAME','DIFFERENT','UNAVAILABLE') or value['document'] not in ('ZERO','ONE','MULTIPLE','UNAVAILABLE'):return None
+    if value['other'] not in ('NONE','SOME','UNAVAILABLE') or value['missingUri'] not in ('NONE','SOME','UNAVAILABLE'):return None
+    if value['ancestor'] not in ('NOT_SAMPLED','NONE_ACTIVE','ALERT_ONLY','ACTIVE_WINDOW') or value['geometry'] not in ('NOT_SAMPLED','MATCHED','NOT_MATCHED','UNAVAILABLE'):return None
+    if value['foreground']=='UNAVAILABLE' and (value['document'],value['other'],value['missingUri'])!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE'):return None
+    if value['document']=='UNAVAILABLE' and (value['other'],value['missingUri'])!=('UNAVAILABLE','UNAVAILABLE'):return None
+    if (value['document']!='ONE' or value['missingUri']!='NONE') and (value['ancestor'],value['geometry'])!=('NOT_SAMPLED','NOT_SAMPLED'):return None
+    if value['ancestor'] in ('NOT_SAMPLED','NONE_ACTIVE','ALERT_ONLY') and value['geometry']!='NOT_SAMPLED':return None
+    if value['ancestor']=='ACTIVE_WINDOW' and value['geometry'] not in ('MATCHED','NOT_MATCHED','UNAVAILABLE'):return None
+    return dict(value)
+
+
 def project_menu_snapshot(value):
     keys={'phase','menu','primary','sameWindow','focus'}
     if type(value) is not dict or set(value) not in (keys, keys | {'issue'}):return None
@@ -492,6 +506,9 @@ def public_session(data):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    popup_observation=project_popup_observation(journey.get('popupObservation'))
+    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerMenuPrimary')=='OWNED_MENU_PRIMARY_CLICK_RETURNED' and popup_observation is not None:
+        output['popupObservation']=popup_observation
     snapshot = project_menu_snapshot(journey.get('menuSnapshot'))
     if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE') and snapshot is not None:
         output['menuSnapshot'] = snapshot
