@@ -690,36 +690,92 @@ class Driver:
                 if str(exc) not in retryable or time.monotonic() >= end: raise
                 time.sleep(.15)
 
-    def chooser_location(self, dialog, window, parent_window, parent_title, names, expected=None):
+    def chooser_location(self, dialog, window, parent_window, parent_title, phase, expected=None):
+        need(phase in ('BEFORE', 'AFTER'), 'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
+        def fail(suffix): raise Stop('CHOOSER_LOC_' + phase + '_' + suffix)
+        def owned():
+            try:
+                if self.owned_chooser(parent_window, parent_title) != (dialog, window): fail('OWNER')
+            except Stop as exc:
+                if str(exc).startswith('CHOOSER_') and str(exc) != 'CHOOSER_LOC_' + phase + '_OWNER': fail('OWNER')
+                raise
+        def focused():
+            try:
+                return [n for n in self.nodes(self.roots()) if self.shown(n)
+                        and n.get_state_set().contains(self.ax.StateType.FOCUSED)]
+            except Stop: raise
+            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_AX') from exc
+        def value(node):
+            try:
+                text = node.get_text_iface()
+                if text is None: fail('VALUE')
+                count = text.get_character_count()
+                wanted = '' if phase == 'BEFORE' else self.scope['xpiPath']
+                if type(count) is not int or count < 0 or count > 4096 or count != len(wanted): fail('VALUE')
+                if text.get_text(0, count) != wanted: fail('VALUE')
+            except Stop: raise
+            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_VALUE') from exc
+        def inspect(node):
+            try:
+                if node.get_role() != self.ax.Role.TEXT: fail('ROLE')
+                states = node.get_state_set()
+                if not all(states.contains(getattr(self.ax.StateType, flag)) for flag in ('FOCUSED', 'EDITABLE', 'SENSITIVE')): fail('STATE')
+                attrs = node.get_attributes()
+                if type(attrs) is not dict or attrs.get('placeholder-text') != 'Location': fail('WITNESS')
+                if node.get_process_id() != self.pid or not any(a == dialog for a in self.ancestors(node)): fail('OWNER')
+            except Stop: raise
+            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_AX') from exc
+        owned()
+        found = focused()
+        if not found: fail('NO_FOCUS')
+        if len(found) != 1: fail('AMBIGUOUS')
+        node = found[0]
+        if expected is not None and node != expected[0]: fail('CHANGED')
+        inspect(node)
         try:
-            if self.owned_chooser(parent_window, parent_title) != (dialog, window): return None
-            roles = {self.ax.Role.ENTRY, self.ax.Role.TEXT}
-            selected = self.selected(names, roles)
-            if selected is None or (expected is not None and selected != expected): return None
-            if selected.get_process_id() != self.pid or not picker_location_owned(
-                    selected, selected, dialog, self.ancestors(selected), window, self.bound_window(),
-                    transient_for(window, parent_window)):
-                return None
-            item, body = self.rect(selected), self.rect(dialog)
+            item, body = self.rect(node), self.rect(dialog)
             client = address_client_geometry(window)
-            def contains(outer, inner):
-                x,y,w,h=outer
-                return x <= inner.x and y <= inner.y and inner.x+inner.width <= x+w and inner.y+inner.height <= y+h
-            if not contains((body.x,body.y,body.width,body.height), item) or not contains(client, item): return None
-            if self.owned_chooser(parent_window, parent_title) != (dialog, window): return None
-            if self.selected(names, roles) != selected or self.bound_window() != window: return None
-            return selected
+            item_box=(item.x,item.y,item.width,item.height); body_box=(body.x,body.y,body.width,body.height)
+        except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_GEOMETRY') from exc
+        def contains(outer, inner):
+            x,y,w,h=outer; a,b,c,d=inner
+            return x <= a and y <= b and a+c <= x+w and b+d <= y+h
+        if not contains(body_box, item_box) or not contains(client, item_box): fail('GEOMETRY')
+        snapshot=(node,item_box,body_box,client)
+        if expected is not None and snapshot != expected: fail('CHANGED')
+        value(node)
+        owned()
+        found = focused()
+        if len(found) != 1 or found[0] != node: fail('CHANGED')
+        inspect(node)
+        value(node)
+        try:
+            item2, body2 = self.rect(node), self.rect(dialog)
+            final_geometry = ((item2.x,item2.y,item2.width,item2.height),
+                              (body2.x,body2.y,body2.width,body2.height), address_client_geometry(window))
+        except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_GEOMETRY') from exc
+        if final_geometry != (item_box,body_box,client): fail('CHANGED')
+        owned()
+        found = focused()
+        if len(found) != 1 or found[0] != node: fail('CHANGED')
+        inspect(node)
+        value(node)
+        try: current_window = self.bound_window()
         except Stop as exc:
-            if str(exc) in ('CHOOSER_FOREGROUND_UNAVAILABLE', 'CHOOSER_PID_UNAVAILABLE',
-                            'CHOOSER_NATIVE_TITLE_UNAVAILABLE', 'CHOOSER_NATIVE_TYPE_UNAVAILABLE',
-                            'CHOOSER_NATIVE_MODAL_UNAVAILABLE', 'CHOOSER_TRANSIENT_UNAVAILABLE',
-                            'CHOOSER_AX_DIALOG_UNAVAILABLE', 'CHOOSER_AX_MODAL_UNAVAILABLE',
-                            'CHOOSER_X_GEOMETRY_UNAVAILABLE', 'CHOOSER_AX_RECT_UNAVAILABLE',
-                            'CHOOSER_RECT_MISMATCH', 'FOREGROUND_FIREFOX_UNAVAILABLE',
-                            'FOREGROUND_FIREFOX_CHANGED', 'ADDRESS_GEOMETRY_UNAVAILABLE',
-                            'ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
-                return None
+            if str(exc) in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): fail('OWNER')
             raise
+        if current_window != window: fail('OWNER')
+        return snapshot
+
+    def wait_chooser_location(self, dialog, window, parent_window, parent_title, seconds=5):
+        retryable = {'CHOOSER_LOC_BEFORE_NO_FOCUS', 'CHOOSER_LOC_BEFORE_ROLE',
+                     'CHOOSER_LOC_BEFORE_STATE', 'CHOOSER_LOC_BEFORE_WITNESS'}
+        end = time.monotonic() + seconds
+        while True:
+            try: return self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE')
+            except Stop as exc:
+                if str(exc) not in retryable or time.monotonic() >= end: raise
+                time.sleep(.15)
 
     def install(self):
         self.goto('about:debugging')
@@ -740,15 +796,10 @@ class Driver:
         dialog, window = self.wait_owned_chooser(parent_window, parent_title)
         need(self.owned_chooser(parent_window, parent_title) == (dialog, window), 'CHOOSER_FOREGROUND_UNAVAILABLE')
         self.key('ctrl+l', window=window)
-        location_names = {'Location', 'Location:'}
-        location = self.await_value(lambda: self.chooser_location(dialog, window, parent_window, parent_title, location_names),
-                                    'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
-        need(self.chooser_location(dialog, window, parent_window, parent_title, location_names, location) == location,
-             'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
+        location = self.wait_chooser_location(dialog, window, parent_window, parent_title)
+        self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location)
         self.type_text(self.scope['xpiPath'], window)
-        need(self.chooser_location(dialog, window, parent_window, parent_title,
-                                   location_names | {self.scope['xpiPath']}, location) == location,
-             'CHOOSER_LOCATION_AFTER_UNAVAILABLE')
+        self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location)
         self.key('Return', window=window)
         def card():
             observed = self.debugging_checked('SELECTED')
@@ -842,6 +893,8 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_NATIVE_TYPE_UNAVAILABLE','CHOOSER_NATIVE_MODAL_UNAVAILABLE','CHOOSER_TRANSIENT_UNAVAILABLE',
     'CHOOSER_AX_DIALOG_UNAVAILABLE','CHOOSER_AX_MODAL_UNAVAILABLE','CHOOSER_GEOMETRY_UNAVAILABLE',
     'CHOOSER_X_GEOMETRY_UNAVAILABLE','CHOOSER_AX_RECT_UNAVAILABLE','CHOOSER_RECT_MISMATCH',
+    'CHOOSER_LOC_BEFORE_NO_FOCUS','CHOOSER_LOC_BEFORE_AMBIGUOUS','CHOOSER_LOC_BEFORE_ROLE','CHOOSER_LOC_BEFORE_STATE','CHOOSER_LOC_BEFORE_WITNESS','CHOOSER_LOC_BEFORE_OWNER','CHOOSER_LOC_BEFORE_GEOMETRY','CHOOSER_LOC_BEFORE_VALUE','CHOOSER_LOC_BEFORE_CHANGED','CHOOSER_LOC_BEFORE_AX',
+    'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
     'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
