@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'da05a96dbf62f6074cbb8399803d6f85d1c2eac6e478a418e522a076ee65a7b1',
+    'browser-session.py': 'af55d98163a5c857d5836e30806034f1a57f72e320940111932e6baf6143179b',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '0f7547310161ca708d9c1dee4daa1754acdba5efa32f199ca216a3edc8aca529',
+    'chrome-journey.py': 'e95b16cd737c4556e556b358180753d42b10e7ad7e9dc8f01714a09fd4be9b1b',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -421,6 +421,28 @@ def renderer_observation(code, result):
     return {}
 
 
+KEYBOARD_PROGRESS=('FIRST_MENU_RETURNED','FIRST_ACTION_RETURNED','FIRST_POPUP_BOUND','FIRST_EMPTY_OBSERVED',
+                   'FIRST_ESCAPE_RETURNED','FIRST_LISTING_REBOUND','SECOND_MENU_RETURNED','SECOND_ACTION_RETURNED',
+                   'SECOND_POPUP_BOUND','READ_FOCUS_OBSERVED','READ_ENTER_RETURNED','PREVIEW_OBSERVED',
+                   'SECOND_ESCAPE_RETURNED','SECOND_LISTING_REBOUND')
+
+
+def project_keyboard_progress(value,stage):
+    progress=value.get('keyboardProgress')
+    if value.get('keyboardMethod')!='UNPINNED_EXTENSIONS_MENU' or type(progress) is not list:return None
+    n=len(progress)
+    if n>len(KEYBOARD_PROGRESS) or progress!=list(KEYBOARD_PROGRESS[:n]):return None
+    if not ((stage=='FIRST_TOOLBAR_OPEN' and n<=6) or (stage=='KEYBOARD_REOPEN_AND_READ' and 6<=n<=13)
+            or (stage=='COMPLETE' and n==14)):return None
+    checks=((4,'initialPreview','EMPTY_OBSERVED'),(6,'firstEscape','LISTING_CONTEXT_OBSERVED'),
+            (9,'keyboardOpen','NAMED_ACTION_AND_POPUP_OBSERVED'),(9,'keyboardRoute','EXTENSIONS_MENU_TWICE'),
+            (10,'readFocus','NAMED_FOCUS_OBSERVED'),(11,'readEnter','NATIVE_DISPATCH_RETURNED'),
+            (12,'preview','SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'),(14,'secondEscape','LISTING_CONTEXT_OBSERVED'))
+    if any((value.get(k)==v)!=(n>=minimum) for minimum,k,v in checks):return None
+    if any(k in value for k in (*POINTER_FACTS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
+    return list(progress)
+
+
 def project_post_key_drift(value):
     keys={'comparison','heading','popupGeometry','clientGeometry'}
     if type(value) is not dict or set(value)!=keys:return None
@@ -556,6 +578,15 @@ def public_session(data):
                           ('accessibility', 'FORCE_RENDERER_ACCESSIBILITY'), ('cleanup', 'DIRECT_CHILDREN_JOINED')):
         if data.get(key) == expected:
             output[key] = expected
+    keyboard_progress=project_keyboard_progress(journey,stage)
+    base_expected={'browserAccessibility':'OWNED_APPLICATION_OBSERVED','nativeFolderChooser':'SAME_CHROME_X11_TRANSIENT_OBSERVED',
+                   'nativeFolderResult':'CHROME_PARENT_FOREGROUND_OBSERVED','packageChannel':'DEVELOPER_LOAD_UNPACKED'}
+    base_ok=all(journey.get(k)==v for k,v in base_expected.items())
+    unpinned=keyboard_progress is not None and base_ok
+    pinned=(base_ok and not any(k in journey for k in ('keyboardMethod','keyboardProgress',*POINTER_FACTS))
+            and journey.get('toolbarSetup')=='DETAILS_PIN_OBSERVED' and journey.get('toolbarPinAfter')=='CHECKED'
+            and (journey.get('toolbarPinBefore')=='CHECKED' or (journey.get('toolbarPinBefore')=='UNCHECKED'
+                 and journey.get('toolbarPinAction')=='NATIVE_DISPATCH_RETURNED')))
     for key, expected in (('browserAccessibility', 'OWNED_APPLICATION_OBSERVED'),
                           ('nativeFolderChooser', 'SAME_CHROME_X11_TRANSIENT_OBSERVED'),
                           ('nativeFolderResult', 'CHROME_PARENT_FOREGROUND_OBSERVED'),
@@ -563,10 +594,15 @@ def public_session(data):
                           ('firstEscape', 'LISTING_CONTEXT_OBSERVED'), ('keyboardOpen', 'NAMED_ACTION_AND_POPUP_OBSERVED'),
                           ('readFocus', 'NAMED_FOCUS_OBSERVED'), ('readEnter', 'NATIVE_DISPATCH_RETURNED'),
                           ('preview', 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'), ('secondEscape', 'LISTING_CONTEXT_OBSERVED')):
-        if journey.get(key) == expected:
+        legacy_stage=(stage in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') if key in ('initialPreview','firstEscape')
+                      else stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE'))
+        if journey.get(key)==expected and (key in base_expected or unpinned or (pinned and legacy_stage)):
             output[key] = expected
+    if unpinned:
+        output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
     pointer_keys=list(POINTER_FACTS)
-    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
+    pointer_allowed=not any(k in journey for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
+    if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
         for index,key in enumerate(pointer_keys):
             if stage=='FIRST_TOOLBAR_OPEN' and index>=3:break
             if journey.get(key)!=POINTER_FACTS[key]:break
@@ -574,13 +610,14 @@ def public_session(data):
     pin_before=journey.get('toolbarPinBefore')
     pin_action=journey.get('toolbarPinAction')
     pin_after=journey.get('toolbarPinAfter')
-    if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED'):
+    if (not any(k in journey for k in ('keyboardMethod','keyboardProgress',*POINTER_FACTS))
+            and stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED')):
         output['toolbarPinBefore']=pin_before
         if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':output['toolbarPinAction']=pin_action
         if pin_after=='CHECKED' and (pin_before=='CHECKED' or pin_action=='NATIVE_DISPATCH_RETURNED'):
             output['toolbarPinAfter']='CHECKED'
             if journey.get('toolbarSetup')=='DETAILS_PIN_OBSERVED':output['toolbarSetup']='DETAILS_PIN_OBSERVED'
-    if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+    if (unpinned and stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
     if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED':
@@ -693,6 +730,7 @@ def public_session(data):
     menu_required=required-{'toolbarSetup'}
     if (data.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome')=='MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
             and stage=='COMPLETE' and menu_required<=output.keys() and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+            and output.get('keyboardProgress')==list(KEYBOARD_PROGRESS)
             and not any(k in journey for k in POINTER_FACTS)):
         output['outcome']='MENU_KEYBOARD_OBSERVED_PENDING_OUTER_CUSTODY'
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'

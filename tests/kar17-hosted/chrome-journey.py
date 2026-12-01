@@ -726,7 +726,7 @@ class Driver:
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
 
-    def open_unpinned_popup(self, facts):
+    def open_unpinned_popup(self, facts, progress):
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
@@ -738,13 +738,17 @@ class Driver:
              and any(parent.get_role()==self.ax.Role.TOOL_BAR and self.shown(parent) for parent in self.ancestors(node))
              and self.selected(names,roles)==node and self.bound_window()==window,'NAMED_ACTION_BINDING_UNAVAILABLE')
         self.activate_selected(entry, names, roles)
+        facts['keyboardProgress'].append(progress + '_MENU_RETURNED')
         if was_menu:
             facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
             facts['menuSnapshot'] = self.menu_snapshot()
             self.focus_menu_action(self.menu_binding)
+            facts['keyboardProgress'].append(progress + '_ACTION_RETURNED')
         facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
-        return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
-                                'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        self.pointer_parent_window=window
+        popup=self.await_value(self.pointer_popup_document,'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        facts['keyboardProgress'].append(progress + '_POPUP_BOUND')
+        return popup
 
     def pointer_click(self, node, container, window, recheck):
         """One click only after stable same-node native and AT-SPI witnesses."""
@@ -1371,6 +1375,27 @@ class Driver:
              'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         return captured
 
+    def focus_unpinned_read(self, bound):
+        popup,window=bound;names={'Read this listing'};roles={self.ax.Role.PUSH_BUTTON}
+        for index in range(23):
+            need(self.bound_window()==window and self.pointer_popup_document()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            control=self.selected(names,roles)
+            if control is not None and self.document_ancestor(control)==popup:
+                need(self.pointer_popup_document()==bound and self.bound_window()==window
+                     and self.selected(names,roles)==control and self.document_ancestor(control)==popup,
+                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                return control,window
+            if index<22:
+                self.key('Tab',window=window);time.sleep(.10)
+        raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
+
+    def activate_unpinned_read(self, captured, bound):
+        control,window=captured;popup,_=bound;names={'Read this listing'};roles={self.ax.Role.PUSH_BUTTON}
+        need(self.bound_window()==window and self.pointer_popup_document()==bound
+             and self.selected(names,roles)==control and self.document_ancestor(control)==popup
+             and self.bound_window()==window,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        self.key('Return',window=window)
+
     def listing_returned(self):
         return not self.shown_documents(self.popup_uri) and self.listing_title()
 
@@ -1445,44 +1470,51 @@ def run_unpinned_keyboard(scope, ax, facts):
     driver.goto(LISTING)
     driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
-    first = driver.open_unpinned_popup(facts)
-    facts['toolbarStep'] = 'POPUP_READ_FOCUS'
-    driver.focus_read(first)
+    facts['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';facts['keyboardProgress']=[]
+    first = driver.open_unpinned_popup(facts,'FIRST')
     initial = driver.visible_text(first[0])
     need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,
          'INITIAL_POPUP_UNAVAILABLE')
     facts['initialPreview'] = 'EMPTY_OBSERVED'
-    need(driver.showing_bound_document(driver.popup_uri) == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    facts['keyboardProgress'].append('FIRST_EMPTY_OBSERVED')
+    need(driver.pointer_popup_document() == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
     driver.key('Escape', window=first[1])
+    facts['keyboardProgress'].append('FIRST_ESCAPE_RETURNED')
     driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['keyboardProgress'].append('FIRST_LISTING_REBOUND')
     facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
-    active = driver.open_unpinned_popup(facts)
+    active = driver.open_unpinned_popup(facts,'SECOND')
     facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
     facts['keyboardRoute'] = 'EXTENSIONS_MENU_TWICE'
     facts['toolbarStep'] = 'POPUP_READ_FOCUS'
-    control = driver.focus_read(active)
+    control = driver.focus_unpinned_read(active)
     facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
-    driver.activate_selected(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
+    facts['keyboardProgress'].append('READ_FOCUS_OBSERVED')
+    driver.activate_unpinned_read(control,active)
     facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
+    facts['keyboardProgress'].append('READ_ENTER_RETURNED')
     required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
 
     def observed_preview():
-        if driver.showing_bound_document(driver.popup_uri) != active:
+        if driver.pointer_popup_document() != active:
             return None
         displayed = driver.visible_text(active[0])
         if required <= displayed and any(UTC_READ.fullmatch(item) for item in displayed):
-            return driver.showing_bound_document(driver.popup_uri) == active
+            return driver.pointer_popup_document() == active
         return None
 
     driver.await_value(observed_preview, 'PREVIEW_FIELDS_UNAVAILABLE', seconds=8)
     facts['preview'] = 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    facts['keyboardProgress'].append('PREVIEW_OBSERVED')
     extent = driver.native_rect(active[0])
     facts['popupNativeWidth'] = extent.width
     facts['popupNativeHeight'] = extent.height
     driver.key('Escape', window=active[1])
+    facts['keyboardProgress'].append('SECOND_ESCAPE_RETURNED')
     driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['keyboardProgress'].append('SECOND_LISTING_REBOUND')
     facts['stage'] = 'COMPLETE'
     facts['outcome'] = 'MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
 
@@ -1703,7 +1735,7 @@ def main(argv):
     try:
         need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
         scope = checked_scope(argv[0])
-        run_pointer(scope, accessibility(), facts)
+        run_unpinned_keyboard(scope, accessibility(), facts)
     except Stop as exc:
         facts['reason'] = str(exc)
     except (Exception, KeyboardInterrupt):

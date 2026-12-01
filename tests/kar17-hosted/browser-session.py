@@ -193,6 +193,28 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+KEYBOARD_PROGRESS=('FIRST_MENU_RETURNED','FIRST_ACTION_RETURNED','FIRST_POPUP_BOUND','FIRST_EMPTY_OBSERVED',
+                   'FIRST_ESCAPE_RETURNED','FIRST_LISTING_REBOUND','SECOND_MENU_RETURNED','SECOND_ACTION_RETURNED',
+                   'SECOND_POPUP_BOUND','READ_FOCUS_OBSERVED','READ_ENTER_RETURNED','PREVIEW_OBSERVED',
+                   'SECOND_ESCAPE_RETURNED','SECOND_LISTING_REBOUND')
+
+
+def project_keyboard_progress(value,stage):
+    progress=value.get('keyboardProgress')
+    if value.get('keyboardMethod')!='UNPINNED_EXTENSIONS_MENU' or type(progress) is not list:return None
+    n=len(progress)
+    if n>len(KEYBOARD_PROGRESS) or progress!=list(KEYBOARD_PROGRESS[:n]):return None
+    if not ((stage=='FIRST_TOOLBAR_OPEN' and n<=6) or (stage=='KEYBOARD_REOPEN_AND_READ' and 6<=n<=13)
+            or (stage=='COMPLETE' and n==14)):return None
+    checks=((4,'initialPreview','EMPTY_OBSERVED'),(6,'firstEscape','LISTING_CONTEXT_OBSERVED'),
+            (9,'keyboardOpen','NAMED_ACTION_AND_POPUP_OBSERVED'),(9,'keyboardRoute','EXTENSIONS_MENU_TWICE'),
+            (10,'readFocus','NAMED_FOCUS_OBSERVED'),(11,'readEnter','NATIVE_DISPATCH_RETURNED'),
+            (12,'preview','SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'),(14,'secondEscape','LISTING_CONTEXT_OBSERVED'))
+    if any((value.get(k)==v)!=(n>=minimum) for minimum,k,v in checks):return None
+    if any(k in value for k in (*POINTER_FACTS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
+    return list(progress)
+
+
 def project_post_key_drift(value):
     keys={'comparison','heading','popupGeometry','clientGeometry'}
     if type(value) is not dict or set(value)!=keys:return None
@@ -323,12 +345,25 @@ def public_driver(result):
                'readFocus': 'NAMED_FOCUS_OBSERVED', 'readEnter': 'NATIVE_DISPATCH_RETURNED',
                'preview': 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED',
                'secondEscape': 'LISTING_CONTEXT_OBSERVED'}
+    keyboard_progress=project_keyboard_progress(result,stage)
+    base=('browserAccessibility','nativeFolderChooser','nativeFolderResult','packageChannel')
+    base_ok=all(result.get(k)==allowed[k] for k in base)
+    unpinned=keyboard_progress is not None and base_ok
+    pinned=(base_ok and not any(k in result for k in ('keyboardMethod','keyboardProgress',*POINTER_FACTS))
+            and result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED' and result.get('toolbarPinAfter')=='CHECKED'
+            and (result.get('toolbarPinBefore')=='CHECKED' or (result.get('toolbarPinBefore')=='UNCHECKED'
+                 and result.get('toolbarPinAction')=='NATIVE_DISPATCH_RETURNED')))
     output = {'outcome': 'INCOMPLETE', 'stage': stage}
     for key, value in allowed.items():
-        if result.get(key) == value:
-            output[key] = value
+        legacy_stage=(stage in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') if key in ('initialPreview','firstEscape')
+                      else stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE'))
+        if result.get(key)==value and (key in base or unpinned or (pinned and legacy_stage)):
+            output[key]=value
+    if unpinned:
+        output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
     pointer_keys=list(POINTER_FACTS)
-    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
+    pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
+    if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
         for index,key in enumerate(pointer_keys):
             if stage=='FIRST_TOOLBAR_OPEN' and index>=3:break
             if result.get(key)!=POINTER_FACTS[key]:break
@@ -337,6 +372,7 @@ def public_driver(result):
         output['outcome'] = 'READ_PREVIEW_OBSERVED'
     elif (result.get('outcome')=='MENU_KEYBOARD_READ_PREVIEW_OBSERVED' and stage=='COMPLETE'
           and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+          and output.get('keyboardProgress')==list(KEYBOARD_PROGRESS)
           and all(output.get(k)==v for k,v in allowed.items())
           and not any(k in result for k in POINTER_FACTS)):
         output['outcome']='MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
@@ -354,13 +390,14 @@ def public_driver(result):
     pin_before=result.get('toolbarPinBefore')
     pin_action=result.get('toolbarPinAction')
     pin_after=result.get('toolbarPinAfter')
-    if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED'):
+    if (not any(k in result for k in ('keyboardMethod','keyboardProgress',*POINTER_FACTS))
+            and stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED')):
         output['toolbarPinBefore']=pin_before
         if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':output['toolbarPinAction']=pin_action
         if pin_after=='CHECKED' and (pin_before=='CHECKED' or pin_action=='NATIVE_DISPATCH_RETURNED'):
             output['toolbarPinAfter']='CHECKED'
             if result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED':output['toolbarSetup']='DETAILS_PIN_OBSERVED'
-    if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+    if (unpinned and stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
     if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED':
