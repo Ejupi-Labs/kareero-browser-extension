@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'e58959ebbd2cdd16f87fa0ad8a0f6326b84dee7cee553f686b45776c584bfd27',
+    'browser-session.py': '76396a5036e0df5a813d6c528e059b3a76c749571dd215445ee695c3f7cd6964',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'c8ae4327e3ae16d1ff868d28fc63ba2dcd97f65223472ea730b8a8bd02141f85',
+    'chrome-journey.py': '2dd636f4cbf869f9280d90cdd61ac6c27efcca31ef9670518bbdeaba29999987',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -440,9 +440,18 @@ def project_read_probe(value,progress,stage):
     if (value.get('outcome')!='INCOMPLETE' or stage!='KEYBOARD_REOPEN_AND_READ'
             or progress!=list(KEYBOARD_PROGRESS[:9]) or value.get('toolbarStep')!='POPUP_READ_FOCUS'
             or value.get('reason')!='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' or 'readFocusDiagnostic' in value
-            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'})
+            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'},{'lastPhase','pathIssue','pathDetail'})
             or type(probe['lastPhase']) is not str or probe['lastPhase'] not in phases):return None
     if 'pathIssue' in probe and (probe['lastPhase']!='FOCUS_PATH' or type(probe['pathIssue']) is not str or probe['pathIssue'] not in issues):return None
+    if 'pathDetail' in probe:
+        detail=probe['pathDetail']
+        if (probe.get('pathIssue')!='INCOMING_PATH_MISMATCH' or type(detail) is not dict
+                or set(detail)!={'subject','document','divergence'}
+                or any(type(detail[key]) is not str for key in ('subject','document','divergence'))
+                or detail['subject'] not in ('READ_TARGET','OTHER_FOCUSED')
+                or detail['document'] not in ('POPUP','LISTING','UNKNOWN')
+                or detail['divergence'] not in ('ABOVE_DOCUMENT','LOCAL_CHAIN','UNKNOWN')
+                or ((detail['document']=='UNKNOWN') != (detail['divergence']=='UNKNOWN'))):return None
     return dict(probe)
 
 

@@ -231,6 +231,41 @@ class MenuFocusEvents:
         return bool(ok)
 
 
+def classify_incoming_path(path, incoming, node, control, popup, listing):
+    # Nearest among these two captured bound markers only; other documents are not sampled.
+    try:
+        forward = tuple(reversed(incoming))
+        upward = tuple(path)
+        def nearest_known(sequence):
+            markers = []
+            for label, document in (('POPUP', popup), ('LISTING', listing)):
+                if document is None:
+                    continue
+                indices = [i for i, item in enumerate(sequence) if item == document]
+                if len(indices) > 1:
+                    return None
+                if indices:
+                    markers.append((indices[0], label))
+            if not markers:
+                return None
+            markers.sort()
+            if len(markers) > 1 and markers[0][0] == markers[1][0]:
+                return None
+            return markers[0]
+        subject = 'READ_TARGET' if node == control else 'OTHER_FOCUSED'
+        left, right = nearest_known(upward), nearest_known(forward)
+        if left is None or right is None or left[1] != right[1]:
+            return {'subject': subject, 'document': 'UNKNOWN', 'divergence': 'UNKNOWN'}
+        a, label = left
+        b, _ = right
+        same_local = len(upward[:a + 1]) == len(forward[:b + 1]) and all(
+            x == y for x, y in zip(upward[:a + 1], forward[:b + 1]))
+        return {'subject': subject, 'document': label,
+                'divergence': 'ABOVE_DOCUMENT' if same_local else 'LOCAL_CHAIN'}
+    except Exception:
+        return None
+
+
 class Driver:
     def __init__(self, scope, atspi):
         self.scope = scope
@@ -1784,7 +1819,15 @@ class Driver:
                 path=self._menu_path(node)
                 path_need(path is not None,'UPWARD_PATH_UNAVAILABLE')
                 path_need(len(path)>=len(incoming),'UPWARD_PATH_SHORT')
-                path_need(all(a==b for a,b in zip(path,reversed(incoming))),'INCOMING_PATH_MISMATCH')
+                same_incoming = all(a==b for a,b in zip(path,reversed(incoming)))
+                if not same_incoming:
+                    probe = getattr(self, '_read_probe', None)
+                    saved = getattr(self, 'keyboard_listing', None)
+                    listing = saved[0] if type(saved) is tuple and len(saved) == 3 else None
+                    detail = classify_incoming_path(path, incoming, node, control, popup, listing)
+                    if type(probe) is dict and detail is not None:
+                        probe['pathDetail'] = detail
+                path_need(same_incoming,'INCOMING_PATH_MISMATCH')
                 path=tuple(path)
                 if node==control:
                     if target_paths:path_need(path==target_paths[0],'TARGET_ALIAS_CHANGED')

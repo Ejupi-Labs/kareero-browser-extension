@@ -212,9 +212,18 @@ def project_read_probe(value,progress,stage):
     if (value.get('outcome')!='INCOMPLETE' or stage!='KEYBOARD_REOPEN_AND_READ'
             or progress!=list(KEYBOARD_PROGRESS[:9]) or value.get('toolbarStep')!='POPUP_READ_FOCUS'
             or value.get('reason')!='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' or 'readFocusDiagnostic' in value
-            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'})
+            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'},{'lastPhase','pathIssue','pathDetail'})
             or type(probe['lastPhase']) is not str or probe['lastPhase'] not in phases):return None
     if 'pathIssue' in probe and (probe['lastPhase']!='FOCUS_PATH' or type(probe['pathIssue']) is not str or probe['pathIssue'] not in issues):return None
+    if 'pathDetail' in probe:
+        detail=probe['pathDetail']
+        if (probe.get('pathIssue')!='INCOMING_PATH_MISMATCH' or type(detail) is not dict
+                or set(detail)!={'subject','document','divergence'}
+                or any(type(detail[key]) is not str for key in ('subject','document','divergence'))
+                or detail['subject'] not in ('READ_TARGET','OTHER_FOCUSED')
+                or detail['document'] not in ('POPUP','LISTING','UNKNOWN')
+                or detail['divergence'] not in ('ABOVE_DOCUMENT','LOCAL_CHAIN','UNKNOWN')
+                or ((detail['document']=='UNKNOWN') != (detail['divergence']=='UNKNOWN'))):return None
     return dict(probe)
 
 
