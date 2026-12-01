@@ -243,6 +243,49 @@ class Driver:
                 raise
             return False
 
+    def post_install_parent(self, parent, *, seconds=3):
+        """Rebind the original parent using read-only X11 queries only."""
+        need(type(parent) is str and parent.isascii() and parent.isdecimal() and int(parent)>0,
+             'POST_INSTALL_PARENT_UNAVAILABLE')
+        need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+        deadline=min(self.expires,time.monotonic()+seconds)
+        def identity():
+            try:current=process_start(self.pid,self.scope['profileDir'])
+            except Stop:raise
+            except (OSError,ValueError,IndexError,UnicodeError):raise Stop('CHROME_IDENTITY_UNAVAILABLE')
+            need(current==self.start,'CHROME_IDENTITY_CHANGED')
+        def query(args):
+            remaining=deadline-time.monotonic()
+            if remaining<=0:return None
+            try:return native(args,seconds=min(1.0,remaining))
+            except Stop as exc:
+                if str(exc)!='NATIVE_INPUT_UNAVAILABLE':raise
+            except (OSError,UnicodeError,subprocess.SubprocessError):pass
+            return None
+        def number(value):
+            return int(value) if type(value) is str and value.isascii() and value.isdecimal() and int(value)>0 else None
+        while time.monotonic()<deadline:
+            need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+            identity()
+            first=number(query(['getwindowfocus']))
+            if first is not None and first!=int(parent):raise Stop('POST_INSTALL_FOREIGN_WINDOW')
+            if first is not None:
+                owner=number(query(['getwindowpid',str(first)]))
+                if owner is not None and owner!=self.pid:raise Stop('POST_INSTALL_FOREIGN_OWNER')
+                if owner is not None:
+                    second=number(query(['getwindowfocus']))
+                    if second is not None and second!=int(parent):raise Stop('POST_INSTALL_FOREIGN_WINDOW')
+                    if second is not None:
+                        owner_after=number(query(['getwindowpid',str(second)]))
+                        if owner_after is not None and owner_after!=self.pid:raise Stop('POST_INSTALL_FOREIGN_OWNER')
+                        if owner_after is not None:
+                            identity()
+                            if time.monotonic()<=deadline:return
+            remaining=deadline-time.monotonic()
+            if remaining>0:time.sleep(min(.1,remaining))
+        need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+        raise Stop('POST_INSTALL_PARENT_UNAVAILABLE')
+
     def installed_id(self):
         identifiers = set()
         for filename in ('Preferences', 'Secure Preferences'):
@@ -282,7 +325,8 @@ class Driver:
         self.await_value(lambda: self.parent_returned(parent), 'FOLDER_PARENT_RETURN_UNAVAILABLE', seconds=6)
         facts['nativeFolderResult'] = 'CHROME_PARENT_FOREGROUND_OBSERVED'
         identifier = self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=PREF_COMMIT_WAIT_SECONDS)
-        need(self.bound_window() == parent, 'FOREGROUND_CHROME_CHANGED')
+        facts['installIdObservation'] = 'PROFILE_PATH_ID_OBSERVED'
+        self.post_install_parent(parent)
         return identifier
 
     def ancestors(self, node):
