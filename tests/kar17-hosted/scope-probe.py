@@ -87,11 +87,45 @@ def renderer_attributes(status, pid, path):
     return nspid, seccomp, pidns
 
 
+def chrome_tokens(args):
+    if type(args) is not list or not args or any(type(item) is not bytes for item in args):
+        return None
+    parts = list(args)
+    while parts and not parts[-1]:
+        parts.pop()
+    if not parts or any(not item for item in parts):
+        return None
+    flattened = len(parts) == 1 and b' ' in parts[0]
+    if flattened:
+        title = parts[0]
+        if (any(c < 32 or c == 127 for c in title) or any(c in title for c in (b'"', b"'", b'\\'))
+                or b'  ' in title):
+            return None
+        parts = title.split(b' ')
+        if any(not item for item in parts):
+            return None
+    return parts, flattened
+
+
+def renderer_cmdline(args):
+    parsed = chrome_tokens(args)
+    if parsed is None:
+        return False
+    tokens, flattened = parsed
+    types = [token for token in tokens[1:] if token == b'--type' or token.startswith(b'--type=')]
+    return (len(tokens) > 1 and tokens[1] == b'--type=renderer' and types == [b'--type=renderer']
+            and (not flattened or tokens[0] == b'/opt/google/chrome/chrome'))
+
+
 def sandbox_args_safe(args):
+    parsed = chrome_tokens(args)
+    if parsed is None:
+        return False
+    tokens, _ = parsed
     bypass = (b'--no-sandbox', b'--disable-sandbox', b'--disable-setuid-sandbox',
               b'--disable-seccomp-filter-sandbox', b'--disable-namespace-sandbox',
-              b'--disable-gpu-sandbox', b'--single-process', b'--no-zygote')
-    return not any(arg == option or arg.startswith(option + b'=') for arg in args for option in bypass)
+              b'--disable-gpu-sandbox', b'--single-process', b'--no-zygote', b'--renderer-cmd-prefix')
+    return not any(arg == option or arg.startswith(option + b'=') for arg in tokens for option in bypass)
 
 
 def qualifying_renderer(records, root):
@@ -101,7 +135,7 @@ def qualifying_renderer(records, root):
     rank = 0
     seccomp_unavailable = False
     for pid, candidate in records.items():
-        if pid == root or candidate['exe'] != '/opt/google/chrome/chrome' or b'--type=renderer' not in candidate['args']:
+        if pid == root or candidate['exe'] != '/opt/google/chrome/chrome' or not renderer_cmdline(candidate['args']):
             continue
         rank = max(rank, 1)
         current, seen = candidate['parent'], {pid}
@@ -208,7 +242,7 @@ def probe(token, uid, phase):
         if parse_proc_start(stat_data, member, require_live=True) != starts[member]:
             return fail()
         if exe == '/opt/google/chrome/chrome':
-            if ((int(member) == chrome or b'--type=renderer' in args) and not exact_uid_slots(status, uid)):
+            if ((int(member) == chrome or renderer_cmdline(args)) and not exact_uid_slots(status, uid)):
                 return fail()
             if not sandbox_args_safe(args):
                 return fail()

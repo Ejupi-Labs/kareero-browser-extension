@@ -40,7 +40,7 @@ PINS = {
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'scope-probe.py': '9d3bd68dfd010bbcca8974c8161b13e1f96dcab4100a424fd1e53af693891903',
+    'scope-probe.py': '2ee8f5d9b0fbd5574a87da8cfd35dc315c6e0b42f748e36c34c9514659a1f5af',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
