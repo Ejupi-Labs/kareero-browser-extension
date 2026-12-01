@@ -37,7 +37,7 @@ CHROME_LOG_LINE = re.compile(
 MAX_LOG_LINE = 4096
 ROLES = ('xvfb', 'wm', 'relay', 'chrome')
 STAGES = frozenset({'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
-                    'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'})
+                    'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE'})
 MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
 REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCOPE_UNAVAILABLE',
     'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
@@ -50,8 +50,11 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_
     'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
     'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
     'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
+    'POINTER_TARGET_CHANGED','POINTER_POSITION_UNAVAILABLE','POINTER_TARGET_DISABLED','POINTER_GEOMETRY_UNAVAILABLE','POINTER_TARGET_OUTSIDE_CLIENT','POINTER_HIT_TEST_UNAVAILABLE','POINTER_MENU_TRIGGER_UNAVAILABLE','POINTER_PRIMARY_UNAVAILABLE','POINTER_READ_UNAVAILABLE',
     'BROWSER_RETURN_UNAVAILABLE', 'PREVIEW_FIELDS_UNAVAILABLE', 'HOSTED_INTERACTION_UNAVAILABLE'})
 
+
+POINTER_FACTS = {'pointerMenuTrigger': 'OWNED_EXTENSIONS_RETURN_DISPATCHED', 'pointerMenuPrimary': 'OWNED_MENU_PRIMARY_CLICK_RETURNED', 'pointerPopup': 'INSTALLED_POPUP_BOUND', 'pointerInitial': 'EMPTY_OBSERVED', 'pointerRead': 'OWNED_READ_CLICK_RETURNED', 'pointerPreview': 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED', 'pointerEscape': 'LISTING_CONTEXT_OBSERVED'}
 
 class Stop(Exception):
     pass
@@ -191,18 +194,26 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
 
 def project_menu_snapshot(value):
     keys={'phase','menu','primary','sameWindow','focus'}
-    if type(value) is not dict or set(value)!=keys or value.get('phase')!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':
-        return None
-    if value.get('menu') not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):
-        return None
-    if value['menu']!='ONE':
-        return dict(value) if all(value.get(k)=='NOT_SAMPLED' for k in ('primary','sameWindow','focus')) else None
-    if value.get('primary') not in ('ONE','ZERO','MULTIPLE'):
-        return None
-    if value['primary']!='ONE':
-        return dict(value) if value.get('sameWindow')=='NOT_SAMPLED' and value.get('focus')=='NOT_SAMPLED' else None
-    if value.get('sameWindow') not in ('MATCHED','NOT_MATCHED') or value.get('focus') not in ('FOCUSED','NOT_FOCUSED'):
-        return None
+    if type(value) is not dict or set(value) not in (keys, keys | {'issue'}):return None
+    if any(type(v) is not str for v in value.values()):return None
+    if value['phase']!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':return None
+    menu,primary,window,focus=value['menu'],value['primary'],value['sameWindow'],value['focus']
+    if menu not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):return None
+    if menu!='ONE':
+        if any(value[k]!='NOT_SAMPLED' for k in ('primary','sameWindow','focus')):return None
+    elif primary not in ('ONE','ZERO','MULTIPLE'):return None
+    elif primary!='ONE':
+        if window!='NOT_SAMPLED' or focus!='NOT_SAMPLED':return None
+    elif window not in ('MATCHED','NOT_MATCHED') or focus not in ('FOCUSED','NOT_FOCUSED'):return None
+    if 'issue' in value:
+        issue=value['issue']
+        multiple={'MANAGE_DISTINCT','MANAGE_DUPLICATE_NODE','MANAGE_DOCUMENT','MANAGE_WINDOW_UNMATCHED',
+                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_NON_CHAIN',
+                  'PRIMARY_PARENT_UNAVAILABLE','PRIMARY_DOCUMENT','PRIMARY_OUTSIDE_CHAIN'}
+        if not ((menu=='MULTIPLE' and issue in multiple) or
+                (menu=='UNAVAILABLE' and issue=='GEOMETRY_UNAVAILABLE') or
+                (menu=='ONE' and primary=='MULTIPLE' and issue=='PRIMARY_MULTIPLE') or
+                (menu=='ONE' and primary=='ONE' and window=='NOT_MATCHED' and issue=='PRIMARY_WINDOW_UNMATCHED')):return None
     return dict(value)
 
 
@@ -225,8 +236,25 @@ def public_driver(result):
     for key, value in allowed.items():
         if result.get(key) == value:
             output[key] = value
+    pointer_keys=list(POINTER_FACTS)
+    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
+        for index,key in enumerate(pointer_keys):
+            if stage=='FIRST_TOOLBAR_OPEN' and index>=3:break
+            if result.get(key)!=POINTER_FACTS[key]:break
+            output[key]=POINTER_FACTS[key]
     if result.get('outcome') == 'READ_PREVIEW_OBSERVED' and stage == 'COMPLETE' and all(output.get(k) == v for k, v in allowed.items()) and result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED' and result.get('toolbarPinBefore') in ('CHECKED','UNCHECKED') and result.get('toolbarPinAfter')=='CHECKED' and (result.get('toolbarPinBefore')=='CHECKED' or result.get('toolbarPinAction')=='NATIVE_DISPATCH_RETURNED'):
         output['outcome'] = 'READ_PREVIEW_OBSERVED'
+    elif (result.get('outcome')=='MENU_KEYBOARD_READ_PREVIEW_OBSERVED' and stage=='COMPLETE'
+          and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+          and all(output.get(k)==v for k,v in allowed.items())
+          and not any(k in result for k in POINTER_FACTS)):
+        output['outcome']='MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
+        output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    elif (result.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED' and stage=='COMPLETE'
+          and all(output.get(k)==v for k,v in POINTER_FACTS.items())
+          and all(output.get(k)==allowed[k] for k in ('browserAccessibility','nativeFolderChooser','nativeFolderResult','packageChannel'))
+          and not any(k in result for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
+        output['outcome']='POINTER_READ_PREVIEW_OBSERVED'
     else:
         reason = result.get('reason')
         output['reason'] = reason if reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
@@ -235,18 +263,20 @@ def public_driver(result):
     pin_after=result.get('toolbarPinAfter')
     if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED'):
         output['toolbarPinBefore']=pin_before
-        if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':
-            output['toolbarPinAction']=pin_action
+        if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':output['toolbarPinAction']=pin_action
         if pin_after=='CHECKED' and (pin_before=='CHECKED' or pin_action=='NATIVE_DISPATCH_RETURNED'):
             output['toolbarPinAfter']='CHECKED'
             if result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED':output['toolbarSetup']='DETAILS_PIN_OBSERVED'
+    if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+            and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
+        output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
     snapshot = project_menu_snapshot(result.get('menuSnapshot'))
-    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE') and snapshot is not None:
+    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE') and snapshot is not None:
         output['menuSnapshot'] = snapshot
     if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('installIdObservation') == 'PROFILE_PATH_ID_OBSERVED':
         output['installIdObservation'] = 'PROFILE_PATH_ID_OBSERVED'
     toolbar_step = result.get('toolbarStep')
-    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
+    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE')
             and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',
                                  'POPUP_DOCUMENT_BINDING', 'POPUP_READ_FOCUS')):
         output['toolbarStep'] = toolbar_step
@@ -443,7 +473,7 @@ def main():
                                 stderr=subprocess.DEVNULL, timeout=100, check=False)
         need(len(driver.stdout) <= 8192 and driver.returncode in (0, 1), 'DRIVER_RECEIPT_UNAVAILABLE')
         projected = public_driver(json.loads(driver.stdout))
-        if ((driver.returncode == 0) != (projected['outcome'] == 'READ_PREVIEW_OBSERVED')):
+        if ((driver.returncode == 0) != (projected['outcome'] in ('READ_PREVIEW_OBSERVED','POINTER_READ_PREVIEW_OBSERVED','MENU_KEYBOARD_READ_PREVIEW_OBSERVED'))):
             projected = {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
         facts['journey'] = projected
         request = home / 'post-attestation-request'
@@ -456,7 +486,7 @@ def main():
             need(time.monotonic() < deadline, 'RENDERER_RECHECK_UNAVAILABLE')
             time.sleep(.1)
         facts['rendererAfter'] = 'HOST_NESTED_PID_SECCOMP_2'
-        need(projected['outcome'] == 'READ_PREVIEW_OBSERVED', 'JOURNEY_INCOMPLETE')
+        need(projected['outcome'] in ('READ_PREVIEW_OBSERVED','POINTER_READ_PREVIEW_OBSERVED','MENU_KEYBOARD_READ_PREVIEW_OBSERVED'), 'JOURNEY_INCOMPLETE')
         facts['stage'] = 'HANDOFF'
         facts['outcome'] = 'JOURNEY_OBSERVED_CLEANUP_PENDING'
     except Stop as exc:

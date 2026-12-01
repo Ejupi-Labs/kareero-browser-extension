@@ -13,6 +13,7 @@ import time
 CHROME = '/opt/google/chrome/chrome'
 XDO = '/usr/bin/xdotool'
 XPROP = '/usr/bin/xprop'
+XWININFO = '/usr/bin/xwininfo'
 FOLDER_TITLE = 'Select the extension directory.'
 PREF_COMMIT_WAIT_SECONDS = 20  # Chromium's default delayed commit interval is 10 seconds.
 EXTENSION = 'Kareero Listing Preview'
@@ -78,6 +79,27 @@ def native(args, *, seconds=2, executable=XDO):
                            check=False, timeout=seconds)
     need(child.returncode == 0 and len(child.stdout) <= 1024, 'NATIVE_INPUT_UNAVAILABLE')
     return child.stdout.decode('utf-8', 'strict').strip()
+
+
+def client_geometry(window):
+    """Bind the exact viewable client through C-locale X11 geometry."""
+    need(type(window) is str and window.isascii() and window.isdecimal() and int(window)>0,'POINTER_GEOMETRY_UNAVAILABLE')
+    try:
+        child=subprocess.run([XWININFO,'-id',window],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=False,timeout=2,env={**os.environ,'LC_ALL':'C'})
+        need(child.returncode==0 and len(child.stdout)<=8192,'POINTER_GEOMETRY_UNAVAILABLE')
+        output=child.stdout.decode('utf-8','strict')
+    except (OSError,UnicodeError,subprocess.TimeoutExpired) as exc:raise Stop('POINTER_GEOMETRY_UNAVAILABLE') from exc
+    ids=re.findall(r'^xwininfo: Window id: (0x[0-9a-fA-F]{1,16})(?=\s|$)',output,re.MULTILINE)
+    need(len(ids)==1 and int(ids[0],16)==int(window),'POINTER_GEOMETRY_UNAVAILABLE')
+    values=[]
+    for key in ('Absolute upper-left X','Absolute upper-left Y','Width','Height','Border width'):
+        hits=re.findall(r'^\s*'+re.escape(key)+r':\s*(-?[0-9]{1,6})\s*$',output,re.MULTILINE)
+        need(len(hits)==1,'POINTER_GEOMETRY_UNAVAILABLE');values.append(int(hits[0]))
+    x,y,width,height,border=values
+    visible=re.findall(r'^\s*Map State:\s*(\S+)\s*$',output,re.MULTILINE)
+    need(visible==['IsViewable'] and 0<=border<=256 and 0<=x+border<=8192 and 0<=y+border<=8192
+         and 0<width<=8192 and 0<height<=8192,'POINTER_GEOMETRY_UNAVAILABLE')
+    return x+border,y+border,width,height
 
 
 def is_folder_transient(parent, properties):
@@ -352,8 +374,14 @@ class Driver:
                     found.append(node)
         return found
 
-    def matches_window(self, node, window, *, allow_alert=False):
-        geometry = native(['getwindowgeometry', '--shell', window])
+    def matches_window(self, node, window, *, allow_alert=False, diagnostic=False):
+        try:geometry = native(['getwindowgeometry', '--shell', window])
+        except Stop as exc:
+            if diagnostic and str(exc)=='NATIVE_INPUT_UNAVAILABLE':raise Stop('MENU_NATIVE_GEOMETRY_UNAVAILABLE')
+            raise
+        except (OSError,UnicodeError,subprocess.SubprocessError):
+            if diagnostic:raise Stop('MENU_NATIVE_GEOMETRY_UNAVAILABLE')
+            raise
         fields = {}
         for line in geometry.splitlines():
             if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
@@ -362,17 +390,20 @@ class Driver:
              fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
         roles = {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG}
         if allow_alert: roles.add(self.ax.Role.ALERT)
+        geometry_unavailable=False
         for parent in self.ancestors(node):
             if (parent.get_role() not in roles or not self.shown(parent) or
                     not parent.get_state_set().contains(self.ax.StateType.ACTIVE)):
                 continue
             try:
                 rect = self.native_rect(parent)
-            except Stop:
+            except Stop as exc:
+                if diagnostic and str(exc)=='ACCESSIBILITY_GEOMETRY_UNAVAILABLE':geometry_unavailable=True
                 continue
             if (abs(rect.x - fields['X']) <= 2 and abs(rect.y - fields['Y']) <= 2 and
                     abs(rect.width - fields['WIDTH']) <= 2 and abs(rect.height - fields['HEIGHT']) <= 2):
                 return True
+        if diagnostic and geometry_unavailable:raise Stop('MENU_AX_GEOMETRY_UNAVAILABLE')
         return False
 
     def showing_bound_document(self, uri):
@@ -424,58 +455,71 @@ class Driver:
 
     def _menu_path(self, node):
         path=[]
-        while node is not None and len(path)<20:
-            if any(node==prior for prior in path):return None
-            path.append(node);node=node.get_parent()
+        try:
+            while node is not None and len(path)<20:
+                if any(node==prior for prior in path):return None
+                path.append(node);node=node.get_parent()
+        except Stop:raise
+        except Exception:return None
         return path if node is None else None
 
     def _menu_sample(self):
         window=self.bound_window();self.menu_binding=None
         base={'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'ZERO','primary':'NOT_SAMPLED',
               'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+        def stop_issue(code):
+            base.update(menu='MULTIPLE',primary='NOT_SAMPLED',sameWindow='NOT_SAMPLED',focus='NOT_SAMPLED',issue=code)
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            return base
         try:
-            candidates=[];ambiguous=False
+            candidates=[]
             for node in self.nodes(self.roots()):
-                if (node.get_role() not in (self.ax.Role.DIALOG,self.ax.Role.MENU,self.ax.Role.ALERT) or not self.shown(node)
-                        or self.document_ancestor(node) is not None):
+                if node.get_role() not in (self.ax.Role.DIALOG,self.ax.Role.MENU,self.ax.Role.ALERT) or not self.shown(node):
                     continue
+                path=self._menu_path(node)
+                if path is None:return stop_issue('MENU_PARENT_UNAVAILABLE')
+                if any(parent.get_role()==self.ax.Role.DOCUMENT_WEB for parent in path):continue
                 manage=self.matching({'Manage extensions','Manage Extensions'},{self.ax.Role.PUSH_BUTTON},root=node)
                 if not manage:continue
-                if (len(manage)!=1 or self.document_ancestor(manage[0]) is not None
-                        or not self.matches_window(manage[0],window,allow_alert=True)):
-                    ambiguous=True;continue
-                path=self._menu_path(node)
-                if path is None or any(node==prior[0] for prior in candidates):ambiguous=True;continue
+                if len(manage)!=1:
+                    return stop_issue('MANAGE_DISTINCT' if any(item!=manage[0] for item in manage[1:]) else 'MANAGE_DUPLICATE_NODE')
+                sentinel_path=self._menu_path(manage[0])
+                if sentinel_path is None:return stop_issue('MENU_PARENT_UNAVAILABLE')
+                if any(parent.get_role()==self.ax.Role.DOCUMENT_WEB for parent in sentinel_path):return stop_issue('MANAGE_DOCUMENT')
+                if not self.matches_window(manage[0],window,allow_alert=True,diagnostic=True):return stop_issue('MANAGE_WINDOW_UNMATCHED')
+                if any(node==prior[0] for prior in candidates):return stop_issue('MENU_DUPLICATE_NODE')
                 candidates.append((node,manage[0],path))
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
-            if not candidates and not ambiguous:return base
-            if (ambiguous or any(candidate[1]!=candidates[0][1] for candidate in candidates)
-                    or any(not (a[0] in b[2] or b[0] in a[2]) for i,a in enumerate(candidates) for b in candidates[i+1:])):
-                base['menu']='MULTIPLE';return base
+            if not candidates:return base
+            if any(candidate[1]!=candidates[0][1] for candidate in candidates):return stop_issue('MANAGE_DISTINCT')
+            if any(not (a[0] in b[2] or b[0] in a[2]) for i,a in enumerate(candidates) for b in candidates[i+1:]):
+                return stop_issue('MENU_NON_CHAIN')
             base['menu']='ONE'
             broad=min(candidates,key=lambda candidate:len(candidate[2]))
             primary=self.matching(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON},root=broad[0])
             base['primary']='ONE' if len(primary)==1 else ('MULTIPLE' if len(primary)>1 else 'ZERO')
+            if len(primary)>1:base['issue']='PRIMARY_MULTIPLE'
             if len(primary)==1:
                 path=self._menu_path(primary[0]); sentinel_path=self._menu_path(candidates[0][1])
-                if path is None or sentinel_path is None or self.document_ancestor(primary[0]) is not None:
-                    base['menu']='MULTIPLE';base['primary']='NOT_SAMPLED';return base
+                if path is None or sentinel_path is None:return stop_issue('PRIMARY_PARENT_UNAVAILABLE')
+                if any(parent.get_role()==self.ax.Role.DOCUMENT_WEB for parent in path):return stop_issue('PRIMARY_DOCUMENT')
                 eligible=[candidate for candidate in candidates if candidate[0] in path and candidate[0] in sentinel_path]
-                if not eligible:
-                    base['menu']='MULTIPLE';base['primary']='NOT_SAMPLED';return base
+                if not eligible:return stop_issue('PRIMARY_OUTSIDE_CHAIN')
                 narrow=max(eligible,key=lambda candidate:len(candidate[2]))
-                matches=self.matches_window(primary[0],window,allow_alert=True)
+                matches=self.matches_window(primary[0],window,allow_alert=True,diagnostic=True)
                 base['sameWindow']='MATCHED' if matches else 'NOT_MATCHED'
                 base['focus']='FOCUSED' if primary[0].get_state_set().contains(self.ax.StateType.FOCUSED) else 'NOT_FOCUSED'
                 if matches:self.menu_binding=(narrow[0],narrow[1],primary[0],window)
+                else:base['issue']='PRIMARY_WINDOW_UNMATCHED'
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             return base
         except Stop as exc:
-            if str(exc) not in ('NATIVE_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
+            if str(exc) not in ('NATIVE_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+                                'MENU_NATIVE_GEOMETRY_UNAVAILABLE','MENU_AX_GEOMETRY_UNAVAILABLE'):
                 raise
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             return {'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'UNAVAILABLE','primary':'NOT_SAMPLED',
-                    'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+                    'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED','issue':'GEOMETRY_UNAVAILABLE'}
 
     def focus_menu_action(self, binding, *, attempts=6):
         """Down is permitted only while the same owned menu and primary rebind."""
@@ -565,6 +609,96 @@ class Driver:
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
 
+    def open_unpinned_popup(self, facts):
+        facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
+        self.key('F10')
+        roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
+        names = {'Extensions'}
+        entry = self.focus(names, roles, step='shift+Tab', attempts=12)
+        was_menu = entry[0].get_name() == 'Extensions'
+        node,window=entry
+        need(was_menu and self.document_ancestor(node) is None and self.matches_window(node,window)
+             and any(parent.get_role()==self.ax.Role.TOOL_BAR and self.shown(parent) for parent in self.ancestors(node))
+             and self.selected(names,roles)==node and self.bound_window()==window,'NAMED_ACTION_BINDING_UNAVAILABLE')
+        self.activate_selected(entry, names, roles)
+        if was_menu:
+            facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
+            facts['menuSnapshot'] = self.menu_snapshot()
+            self.focus_menu_action(self.menu_binding)
+        facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
+        return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
+                                'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+
+    def pointer_click(self, node, container, window, recheck):
+        """One click only after stable same-node native and AT-SPI witnesses."""
+        def witnessed():
+            need(recheck() and self.bound_window()==window and self.shown(node),'POINTER_TARGET_CHANGED')
+            state=node.get_state_set()
+            need(state.contains(self.ax.StateType.ENABLED) and state.contains(self.ax.StateType.SENSITIVE), 'POINTER_TARGET_DISABLED')
+            rect=self.native_rect(node)
+            client_x,client_y,client_width,client_height=client_geometry(window)
+            need(client_x<=rect.x and client_y<=rect.y and rect.x+rect.width<=client_x+client_width
+                 and rect.y+rect.height<=client_y+client_height,'POINTER_TARGET_OUTSIDE_CLIENT')
+            x,y=rect.x+rect.width//2,rect.y+rect.height//2
+            try:
+                iface=container.get_component_iface()
+                hit=iface.get_accessible_at_point(x,y,self.ax.CoordType.SCREEN) if iface is not None else None
+            except Exception as exc:raise Stop('POINTER_HIT_TEST_UNAVAILABLE') from exc
+            if hit!=node and hit is not None:
+                safe_roles={role for name in ('LABEL','STATIC','IMAGE','ICON') if (role:=getattr(self.ax.Role,name,None)) is not None}
+                state=hit.get_state_set()
+                need(self.shown(hit) and hit.get_role() in safe_roles and not state.contains(self.ax.StateType.FOCUSABLE)
+                     and not state.contains(self.ax.StateType.EDITABLE) and any(parent==node for parent in self.ancestors(hit)),
+                     'POINTER_HIT_TEST_UNAVAILABLE')
+            else:need(hit==node,'POINTER_HIT_TEST_UNAVAILABLE')
+            need(recheck() and self.bound_window()==window,'POINTER_TARGET_CHANGED')
+            return rect.x,rect.y,rect.width,rect.height,x,y
+        before=witnessed()
+        native(['mousemove','--sync',str(before[4]),str(before[5])])
+        need(witnessed()==before,'POINTER_TARGET_CHANGED')
+        position=native(['getmouselocation','--shell']);coords={}
+        for line in position.splitlines():
+            if match:=re.fullmatch(r'(X|Y)=(-?[0-9]+)',line):coords[match[1]]=int(match[2])
+        need(coords=={'X':before[4],'Y':before[5]},'POINTER_POSITION_UNAVAILABLE')
+        need(witnessed()==before,'POINTER_TARGET_CHANGED')
+        native(['click','1'])
+
+    def pointer_open_popup(self, facts):
+        """Open the stock Extensions surface, then click a uniquely bound primary."""
+        self.key('F10')
+        roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
+        entry=self.focus({'Extensions'},roles,step='shift+Tab',attempts=12)
+        node,window=entry
+        need(self.document_ancestor(node) is None and self.matches_window(node,window)
+             and any(parent.get_role()==self.ax.Role.TOOL_BAR and self.shown(parent) for parent in self.ancestors(node))
+             and self.selected({'Extensions'},roles)==node and self.bound_window()==window,'POINTER_MENU_TRIGGER_UNAVAILABLE')
+        self.activate_selected(entry,{'Extensions'},roles)
+        facts['pointerMenuTrigger']='OWNED_EXTENSIONS_RETURN_DISPATCHED'
+        facts['menuSnapshot']=self.menu_snapshot()
+        binding=self.menu_binding
+        need(binding is not None and facts['menuSnapshot']['menu']=='ONE' and facts['menuSnapshot']['primary']=='ONE'
+             and facts['menuSnapshot']['sameWindow']=='MATCHED','POINTER_PRIMARY_UNAVAILABLE')
+        menu,sentinel,primary,window=binding
+        def same():
+            snapshot=self._menu_sample()
+            return (self.menu_binding==binding and snapshot['menu']=='ONE' and snapshot['primary']=='ONE'
+                    and snapshot['sameWindow']=='MATCHED')
+        self.pointer_click(primary,menu,window,same)
+        facts['pointerMenuPrimary']='OWNED_MENU_PRIMARY_CLICK_RETURNED'
+        bound=self.await_value(lambda:self.showing_bound_document(self.popup_uri),'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        facts['pointerPopup']='INSTALLED_POPUP_BOUND'
+        return bound
+
+    def pointer_read(self, bound):
+        document,window=bound
+        def unique():
+            if self.showing_bound_document(self.popup_uri)!=bound or self.bound_window()!=window:return None
+            found=self.matching({'Read this listing'},{self.ax.Role.PUSH_BUTTON},root=document)
+            return found[0] if len(found)==1 and self.document_ancestor(found[0])==document else None
+        node=unique()
+        need(node is not None,'POINTER_READ_UNAVAILABLE')
+        self.pointer_click(node,document,window,lambda:unique()==node)
+
     def listing_title(self):
         bound = self.showing_bound_document(LISTING)
         return bound is not None and self.matching({TITLE}, {self.ax.Role.HEADING}, root=bound[0])
@@ -639,6 +773,91 @@ def run(scope, ax, facts):
     facts['outcome'] = 'READ_PREVIEW_OBSERVED'
 
 
+def run_unpinned_keyboard(scope, ax, facts):
+    driver = Driver(scope, ax)
+    driver.await_owned_accessibility()
+    facts['browserAccessibility'] = 'OWNED_APPLICATION_OBSERVED'
+    facts['stage'] = 'LOAD_UNPACKED'
+    identifier = driver.install(facts)
+    driver.popup_uri = 'chrome-extension://' + identifier + '/popup.html'
+    # This fixture ID is scoped to the run; the outer receipt may omit it.
+    facts['installedExtensionId'] = identifier
+    facts['packageChannel'] = 'DEVELOPER_LOAD_UNPACKED'
+    facts['stage'] = 'OWNED_LISTING'
+    driver.goto(LISTING)
+    driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')
+    facts['stage'] = 'FIRST_TOOLBAR_OPEN'
+    first = driver.open_unpinned_popup(facts)
+    facts['toolbarStep'] = 'POPUP_READ_FOCUS'
+    driver.focus_read(first)
+    initial = driver.visible_text(first[0])
+    need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,
+         'INITIAL_POPUP_UNAVAILABLE')
+    facts['initialPreview'] = 'EMPTY_OBSERVED'
+    need(driver.showing_bound_document(driver.popup_uri) == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    driver.key('Escape', window=first[1])
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
+    active = driver.open_unpinned_popup(facts)
+    facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
+    facts['keyboardRoute'] = 'EXTENSIONS_MENU_TWICE'
+    facts['toolbarStep'] = 'POPUP_READ_FOCUS'
+    control = driver.focus_read(active)
+    facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
+    driver.activate_selected(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
+    facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
+    required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
+
+    def observed_preview():
+        if driver.showing_bound_document(driver.popup_uri) != active:
+            return None
+        displayed = driver.visible_text(active[0])
+        if required <= displayed and any(UTC_READ.fullmatch(item) for item in displayed):
+            return driver.showing_bound_document(driver.popup_uri) == active
+        return None
+
+    driver.await_value(observed_preview, 'PREVIEW_FIELDS_UNAVAILABLE', seconds=8)
+    facts['preview'] = 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    extent = driver.native_rect(active[0])
+    facts['popupNativeWidth'] = extent.width
+    facts['popupNativeHeight'] = extent.height
+    driver.key('Escape', window=active[1])
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'] = 'COMPLETE'
+    facts['outcome'] = 'MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
+
+
+def run_pointer(scope, ax, facts):
+    driver=Driver(scope,ax)
+    driver.await_owned_accessibility();facts['browserAccessibility']='OWNED_APPLICATION_OBSERVED'
+    facts['stage']='LOAD_UNPACKED'
+    identifier=driver.install(facts)
+    driver.popup_uri='chrome-extension://'+identifier+'/popup.html'
+    facts['installedExtensionId']=identifier;facts['packageChannel']='DEVELOPER_LOAD_UNPACKED'
+    facts['stage']='OWNED_LISTING';driver.goto(LISTING)
+    driver.await_value(driver.listing_title,'OWNED_LISTING_UNAVAILABLE')
+    facts['stage']='FIRST_TOOLBAR_OPEN';popup=driver.pointer_open_popup(facts)
+    facts['stage']='POINTER_READ_PREVIEW'
+    initial=driver.visible_text(popup[0])
+    need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,'INITIAL_POPUP_UNAVAILABLE')
+    facts['pointerInitial']='EMPTY_OBSERVED'
+    driver.pointer_read(popup);facts['pointerRead']='OWNED_READ_CLICK_RETURNED'
+    required={TITLE,EXCERPT,LISTING,'Odoo Recruitment · Job 1','Employer not identified on this listing.','Read at'}
+    def preview():
+        if driver.showing_bound_document(driver.popup_uri)!=popup:return None
+        displayed=driver.visible_text(popup[0])
+        return required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed) and driver.showing_bound_document(driver.popup_uri)==popup
+    driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=8)
+    facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    extent=driver.native_rect(popup[0]);facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
+    need(driver.showing_bound_document(driver.popup_uri)==popup,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    driver.key('Escape',window=popup[1]);driver.await_value(driver.listing_returned,'BROWSER_RETURN_UNAVAILABLE')
+    facts['pointerEscape']='LISTING_CONTEXT_OBSERVED'
+    facts['stage']='COMPLETE';facts['outcome']='POINTER_READ_PREVIEW_OBSERVED'
+
+
 def startup_surface(driver):
     """Read an already focused owned window without dispatching input."""
     try:
@@ -677,13 +896,13 @@ def main(argv):
     try:
         need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
         scope = checked_scope(argv[0])
-        run(scope, accessibility(), facts)
+        run_pointer(scope, accessibility(), facts)
     except Stop as exc:
         facts['reason'] = str(exc)
     except (Exception, KeyboardInterrupt):
         facts['reason'] = 'HOSTED_INTERACTION_UNAVAILABLE'
     print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
-    return 0 if facts['outcome'] == 'READ_PREVIEW_OBSERVED' else 1
+    return 0 if facts['outcome'] in ('READ_PREVIEW_OBSERVED','POINTER_READ_PREVIEW_OBSERVED','MENU_KEYBOARD_READ_PREVIEW_OBSERVED') else 1
 
 
 if __name__ == '__main__':

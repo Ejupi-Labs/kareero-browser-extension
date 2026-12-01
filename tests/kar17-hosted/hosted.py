@@ -36,17 +36,17 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '5445ecce4609b62c332ebecca0457be920bbc7e547404b1e02b89bcdcd82760e',
+    'browser-session.py': '1e8208e902226eccfcd91f7a747d93d53320cde26aec0ed63b2ce4373e0642f7',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '45b7270d75a153dc9d46f9960136b5c9f15a0524f7ea7f391c02967ad45ff700',
+    'chrome-journey.py': 'e6ab24268fe83beac498e4fa7c7948afe1ad3293df111323aa1b6df5bb60387a',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
 PUBLIC_STAGES = {'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
-                 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'}
+                 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE'}
 SESSION_REASONS = {'ACCOUNT_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DBUS_UNAVAILABLE', 'NETWORK_SCOPE_UNAVAILABLE',
                    'MANIFEST_UNAVAILABLE', 'HOST_ABSENCE_UNAVAILABLE', 'XAUTH_UNAVAILABLE', 'DISPLAY_UNAVAILABLE',
                    'RELAY_LISTENER_UNAVAILABLE', 'FIXTURE_READER_CLEANUP_UNCONFIRMED', 'FIXTURE_READER_DEADLINE',
@@ -65,6 +65,7 @@ DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCO
                   'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
                   'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
                   'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
+    'POINTER_TARGET_CHANGED','POINTER_POSITION_UNAVAILABLE','POINTER_TARGET_DISABLED','POINTER_GEOMETRY_UNAVAILABLE','POINTER_TARGET_OUTSIDE_CLIENT','POINTER_HIT_TEST_UNAVAILABLE','POINTER_MENU_TRIGGER_UNAVAILABLE','POINTER_PRIMARY_UNAVAILABLE','POINTER_READ_UNAVAILABLE',
                   'BROWSER_RETURN_UNAVAILABLE', 'PREVIEW_FIELDS_UNAVAILABLE', 'HOSTED_INTERACTION_UNAVAILABLE'}
 FIXTURE_REASONS = {'FIXTURE_SOURCE_MISMATCH', 'FIXTURE_PARENT_UNAVAILABLE', 'DOCKER_UNAVAILABLE',
                    'FIXTURE_IMAGE_UNAVAILABLE', 'FIXTURE_IMAGE_MISMATCH', 'FIXTURE_INITIAL_INVENTORY_UNAVAILABLE',
@@ -77,6 +78,8 @@ FIXTURE_REASONS = {'FIXTURE_SOURCE_MISMATCH', 'FIXTURE_PARENT_UNAVAILABLE', 'DOC
                    'FIXTURE_GATEWAY_ENDPOINT_MISMATCH', 'FIXTURE_GATEWAY_ROUTE_UNAVAILABLE',
                    'FIXTURE_SCOPE_MISMATCH', 'FIXTURE_INVENTORY_UNAVAILABLE', 'FIXTURE_INVENTORY_MISMATCH'}
 
+
+POINTER_FACTS = {'pointerMenuTrigger': 'OWNED_EXTENSIONS_RETURN_DISPATCHED', 'pointerMenuPrimary': 'OWNED_MENU_PRIMARY_CLICK_RETURNED', 'pointerPopup': 'INSTALLED_POPUP_BOUND', 'pointerInitial': 'EMPTY_OBSERVED', 'pointerRead': 'OWNED_READ_CLICK_RETURNED', 'pointerPreview': 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED', 'pointerEscape': 'LISTING_CONTEXT_OBSERVED'}
 
 class Stop(Exception):
     def __init__(self, stage, *, unknown=False):
@@ -419,18 +422,26 @@ def renderer_observation(code, result):
 
 def project_menu_snapshot(value):
     keys={'phase','menu','primary','sameWindow','focus'}
-    if type(value) is not dict or set(value)!=keys or value.get('phase')!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':
-        return None
-    if value.get('menu') not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):
-        return None
-    if value['menu']!='ONE':
-        return dict(value) if all(value.get(k)=='NOT_SAMPLED' for k in ('primary','sameWindow','focus')) else None
-    if value.get('primary') not in ('ONE','ZERO','MULTIPLE'):
-        return None
-    if value['primary']!='ONE':
-        return dict(value) if value.get('sameWindow')=='NOT_SAMPLED' and value.get('focus')=='NOT_SAMPLED' else None
-    if value.get('sameWindow') not in ('MATCHED','NOT_MATCHED') or value.get('focus') not in ('FOCUSED','NOT_FOCUSED'):
-        return None
+    if type(value) is not dict or set(value) not in (keys, keys | {'issue'}):return None
+    if any(type(v) is not str for v in value.values()):return None
+    if value['phase']!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':return None
+    menu,primary,window,focus=value['menu'],value['primary'],value['sameWindow'],value['focus']
+    if menu not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):return None
+    if menu!='ONE':
+        if any(value[k]!='NOT_SAMPLED' for k in ('primary','sameWindow','focus')):return None
+    elif primary not in ('ONE','ZERO','MULTIPLE'):return None
+    elif primary!='ONE':
+        if window!='NOT_SAMPLED' or focus!='NOT_SAMPLED':return None
+    elif window not in ('MATCHED','NOT_MATCHED') or focus not in ('FOCUSED','NOT_FOCUSED'):return None
+    if 'issue' in value:
+        issue=value['issue']
+        multiple={'MANAGE_DISTINCT','MANAGE_DUPLICATE_NODE','MANAGE_DOCUMENT','MANAGE_WINDOW_UNMATCHED',
+                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_NON_CHAIN',
+                  'PRIMARY_PARENT_UNAVAILABLE','PRIMARY_DOCUMENT','PRIMARY_OUTSIDE_CHAIN'}
+        if not ((menu=='MULTIPLE' and issue in multiple) or
+                (menu=='UNAVAILABLE' and issue=='GEOMETRY_UNAVAILABLE') or
+                (menu=='ONE' and primary=='MULTIPLE' and issue=='PRIMARY_MULTIPLE') or
+                (menu=='ONE' and primary=='ONE' and window=='NOT_MATCHED' and issue=='PRIMARY_WINDOW_UNMATCHED')):return None
     return dict(value)
 
 
@@ -463,23 +474,31 @@ def public_session(data):
                           ('preview', 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'), ('secondEscape', 'LISTING_CONTEXT_OBSERVED')):
         if journey.get(key) == expected:
             output[key] = expected
+    pointer_keys=list(POINTER_FACTS)
+    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
+        for index,key in enumerate(pointer_keys):
+            if stage=='FIRST_TOOLBAR_OPEN' and index>=3:break
+            if journey.get(key)!=POINTER_FACTS[key]:break
+            output[key]=POINTER_FACTS[key]
     pin_before=journey.get('toolbarPinBefore')
     pin_action=journey.get('toolbarPinAction')
     pin_after=journey.get('toolbarPinAfter')
     if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED'):
         output['toolbarPinBefore']=pin_before
-        if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':
-            output['toolbarPinAction']=pin_action
+        if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':output['toolbarPinAction']=pin_action
         if pin_after=='CHECKED' and (pin_before=='CHECKED' or pin_action=='NATIVE_DISPATCH_RETURNED'):
             output['toolbarPinAfter']='CHECKED'
             if journey.get('toolbarSetup')=='DETAILS_PIN_OBSERVED':output['toolbarSetup']='DETAILS_PIN_OBSERVED'
+    if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+            and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
+        output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
     snapshot = project_menu_snapshot(journey.get('menuSnapshot'))
-    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE') and snapshot is not None:
+    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE') and snapshot is not None:
         output['menuSnapshot'] = snapshot
     if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('installIdObservation') == 'PROFILE_PATH_ID_OBSERVED':
         output['installIdObservation'] = 'PROFILE_PATH_ID_OBSERVED'
     toolbar_step = journey.get('toolbarStep')
-    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
+    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'POINTER_READ_PREVIEW', 'COMPLETE')
             and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',
                                  'POPUP_DOCUMENT_BINDING', 'POPUP_READ_FOCUS')):
         output['toolbarStep'] = toolbar_step
@@ -510,6 +529,17 @@ def public_session(data):
     if (data.get('outcome') == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome') == 'READ_PREVIEW_OBSERVED'
             and stage == 'COMPLETE' and required <= output.keys()):
         output['outcome'] = 'OBSERVED_PENDING_OUTER_CUSTODY'
+    menu_required=required-{'toolbarSetup'}
+    if (data.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome')=='MENU_KEYBOARD_READ_PREVIEW_OBSERVED'
+            and stage=='COMPLETE' and menu_required<=output.keys() and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
+            and not any(k in journey for k in POINTER_FACTS)):
+        output['outcome']='MENU_KEYBOARD_OBSERVED_PENDING_OUTER_CUSTODY'
+        output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    pointer_required=(required-{'toolbarSetup','initialPreview','firstEscape','keyboardOpen','readFocus','readEnter','preview','secondEscape'}) | set(POINTER_FACTS)
+    if (data.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED'
+            and stage=='COMPLETE' and pointer_required<=output.keys()
+            and not any(k in journey for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
+        output['outcome']='POINTER_OBSERVED_PENDING_OUTER_CUSTODY'
     return output
 
 
@@ -729,7 +759,7 @@ def main(args):
             need(receipt_error is None, receipt_error or 'SESSION_RECEIPT_MALFORMED')
             projected = public_session(session)
             facts['session'] = projected
-            need((proc.returncode == 0) == (projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY'),
+            need((proc.returncode == 0) == (projected['outcome'] in ('OBSERVED_PENDING_OUTER_CUSTODY','POINTER_OBSERVED_PENDING_OUTER_CUSTODY','MENU_KEYBOARD_OBSERVED_PENDING_OUTER_CUSTODY')),
                  'SESSION_RECEIPT_UNAVAILABLE')
         need(cgroup_empty(cgroup, cgroup_identity) and uid_empty(uid), 'BROWSER_FAMILY_UNAVAILABLE', unknown=True)
         browser_closed = True
@@ -738,7 +768,7 @@ def main(args):
         facts['extensionCustody'] = 'EXACT_PACKAGE_BEFORE_AFTER'
         if deferred_gateway_failure is not None:
             raise Stop(deferred_gateway_failure)
-        need(projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY', 'CHROME_JOURNEY_INCOMPLETE')
+        need(projected['outcome'] in ('OBSERVED_PENDING_OUTER_CUSTODY','POINTER_OBSERVED_PENDING_OUTER_CUSTODY','MENU_KEYBOARD_OBSERVED_PENDING_OUTER_CUSTODY'), 'CHROME_JOURNEY_INCOMPLETE')
         need(scope_joined and scope_rechecked, 'SCOPE_PROBE_UNAVAILABLE')
         need(relay.poll() is None and (scope / 'ingress.sock').lstat().st_ino == relay_identity[1], 'HOST_RELAY_UNAVAILABLE')
         need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
@@ -847,13 +877,13 @@ def main(args):
             and facts.get('hostForwarding') == 'UNCHANGED'
             and facts.get('relayCleanup') == 'JOINED' and facts.get('scopeCleanup') == 'CLOSED'
             and facts.get('accountCleanup') == 'REMOVED' and facts.get('workCleanup') == 'CLOSED'):
-        facts['outcome'] = 'CHROME_READ_PREVIEW_OBSERVED'
+        facts['outcome'] = {'POINTER_OBSERVED_PENDING_OUTER_CUSTODY':'CHROME_POINTER_READ_PREVIEW_OBSERVED', 'MENU_KEYBOARD_OBSERVED_PENDING_OUTER_CUSTODY':'CHROME_MENU_KEYBOARD_READ_PREVIEW_OBSERVED', 'OBSERVED_PENDING_OUTER_CUSTODY':'CHROME_READ_PREVIEW_OBSERVED'}[facts['session']['outcome']]
         for key in ('popupNativeWidth', 'popupNativeHeight'):
             value = (session.get('journey') or {}).get(key)
             if type(value) is int and 0 < value <= 8192:
                 facts.setdefault('session', {})[key] = value
     print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
-    return 0 if facts['outcome'] == 'CHROME_READ_PREVIEW_OBSERVED' else 1
+    return 0 if facts['outcome'] in ('CHROME_READ_PREVIEW_OBSERVED','CHROME_POINTER_READ_PREVIEW_OBSERVED','CHROME_MENU_KEYBOARD_READ_PREVIEW_OBSERVED') else 1
 
 
 if __name__ == '__main__':
