@@ -2,12 +2,14 @@
 # Executed only by the reviewed outer owner via sudo + unshare --mount --net.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+printf '%s\n' 'KAR17_STAGE:NAMESPACE_VALIDATE'
 [[ "$#" == 2 && "$(id -u)" == 0 ]] || exit 20
 scope=$1
 account=$2
 [[ "$scope" =~ ^/run/kar17-hosted-[0-9a-f]{32}$ ]] || exit 21
 [[ "$account" =~ ^kar17[a-f0-9]{16}$ ]] || exit 21
 [[ -d "$scope" && ! -L "$scope" && -d /mnt && ! -L /mnt ]] || exit 21
+printf '%s\n' 'KAR17_STAGE:ACCOUNT_BIND'
 uid=$(id -u "$account")
 gid=$(id -g "$account")
 hostuid=$(stat -c '%u' "$scope")
@@ -17,24 +19,33 @@ hostuid=$(stat -c '%u' "$scope")
 [[ "$(id -G "$account")" == "$gid" ]] || exit 22
 
 # /mnt is a temporary mount point only inside this private mount namespace.
+printf '%s\n' 'KAR17_STAGE:MOUNT_PRIVATE'
 mount --make-rprivate /
+printf '%s\n' 'KAR17_STAGE:RUN_MOUNT'
 mount --bind "$scope" /mnt
 mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
 mkdir -p "$scope"
 mount --bind /mnt "$scope"
 umount /mnt
+printf '%s\n' 'KAR17_STAGE:TEMP_MASKS'
 for target in /tmp /dev/shm; do
     mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs "$target"
 done
 for target in /var /home /root /mnt; do
     mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs "$target"
 done
+printf '%s\n' 'KAR17_STAGE:PROC_MOUNT'
 mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /proc
+printf '%s\n' 'KAR17_STAGE:LOOPBACK'
 ip link set lo up
+printf '%s\n' 'KAR17_STAGE:FORWARDING'
 [[ "$(cat /proc/sys/net/ipv4/ip_forward)" == 0 ]] || exit 23
 
 # Environment is explicit and contains no runner credentials or host proxies.
+printf '%s\n' 'KAR17_STAGE:WORKDIR'
+cd "$scope/browser-home"
+printf '%s\n' 'KAR17_STAGE:ACCOUNT_DROP'
 exec runuser -u "$account" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     HOME="$scope/browser-home" KAR17_SCOPE_DIR="$scope" \
     KAR17_HOST_UID="$hostuid" KAR17_BROWSER_UID="$uid" KAR17_BROWSER_GID="$gid" \
-    /usr/bin/dbus-run-session -- /usr/bin/python3 -B "$scope/browser-session.py"
+    /bin/bash -c 'printf "%s\n" "KAR17_STAGE:DBUS_START"; exec /usr/bin/dbus-run-session -- /usr/bin/python3 -B "$KAR17_SCOPE_DIR/browser-session.py"'

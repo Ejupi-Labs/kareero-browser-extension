@@ -34,14 +34,14 @@ MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0
 PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
-    'browser-namespace.sh': '0a1b8976cea6c5c5018d7f2a43232e2a135b7984d3cf4fe83303780994da77a6',
-    'browser-session.py': '92988f9bd5f2570b80f4c6025a1696244d09655d7a7c02a81c437e10df1d4f46',
+    'browser-namespace.sh': '69d4d385e28022e7660bfa3a016ee6235117eae1cbc9c862b4a1233d263bc39a',
+    'browser-session.py': 'd905d3b5f45954a63968ad924119ea04b890734c53ee772b3b8952165c8a56b4',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
     'scope-probe.py': '830027c9e8699a61d6a9a54fa41d9ae68d0dd9b577fe6cd254d003906b3b4998',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
-    'cgroup-launch.sh': 'eb9d3c675da7315561e12872447fa645abdfb279a2003603868660b5d908ca3c',
+    'cgroup-launch.sh': 'ef5f8468081ed0d2e8699e9968c2fc38a8e6b5d56e79cc763a208f280ec11ccc',
 }
 PUBLIC_STAGES = {'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
                  'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'}
@@ -316,6 +316,45 @@ def write_attestation(scope, gid):
          and bound.st_gid == gid and bound.st_nlink == 1, 'ATTESTATION_UNAVAILABLE')
 
 
+WRAPPER_STAGES = ('CGROUP_VALIDATE', 'CGROUP_JOIN', 'NAMESPACE_CREATE', 'NAMESPACE_VALIDATE',
+                  'ACCOUNT_BIND', 'MOUNT_PRIVATE', 'RUN_MOUNT', 'TEMP_MASKS', 'PROC_MOUNT',
+                  'LOOPBACK', 'FORWARDING', 'WORKDIR', 'ACCOUNT_DROP', 'DBUS_START', 'PYTHON_START')
+
+
+def wrapper_exit(code):
+    if code == 0: return 'EXIT_ZERO'
+    if code == 1: return 'EXIT_ONE'
+    if code in (20, 21, 22, 23): return 'EXIT_GUARD'
+    if code in (124, 137): return 'EXIT_TIMEOUT_OR_KILLED'
+    if code < 0: return 'EXIT_SIGNALLED'
+    return 'EXIT_OTHER'
+
+
+def parse_wrapper_output(raw):
+    if len(raw) > 65536:
+        return 'NOT_OBSERVED', 'SESSION_RECEIPT_OVERSIZE', None
+    lines = raw.splitlines()
+    count = 0
+    for line in lines:
+        if count < len(WRAPPER_STAGES) and line == ('KAR17_STAGE:' + WRAPPER_STAGES[count]).encode('ascii'):
+            count += 1
+            continue
+        break
+    stage = WRAPPER_STAGES[count - 1] if count else 'NOT_OBSERVED'
+    rest = lines[count:]
+    if not rest:
+        return stage, 'SESSION_RECEIPT_MISSING', None
+    if count != len(WRAPPER_STAGES) or len(rest) != 1:
+        return stage, 'SESSION_RECEIPT_MALFORMED', None
+    try:
+        data = json.loads(rest[0])
+    except (ValueError, UnicodeError):
+        return stage, 'SESSION_RECEIPT_MALFORMED', None
+    if type(data) is not dict or data.get('schema') != 'kar17-chrome-session-v1':
+        return stage, 'SESSION_RECEIPT_MALFORMED', None
+    return stage, None, data
+
+
 def public_session(data):
     if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
@@ -501,6 +540,7 @@ def main(args):
         with tempfile.TemporaryFile(dir=work) as output:
             proc = subprocess.Popen(['/usr/bin/sudo', '-n', '/bin/bash', str(scope / 'cgroup-launch.sh'), token, str(scope), account],
                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, close_fds=True)
+            facts['browserCleanup'] = 'ATTEMPTED_UNCONFIRMED'
             deadline = time.monotonic() + 220
             while proc.poll() is None:
                 if time.monotonic() >= deadline:
@@ -530,12 +570,11 @@ def main(args):
                             scope_joined = True
                 time.sleep(.25)
             session_terminal = True
-            need(output.tell() <= 65536, 'SESSION_RECEIPT_UNAVAILABLE')
+            facts['wrapperExit'] = wrapper_exit(proc.returncode)
             output.seek(0)
-            try:
-                session = json.loads(output.read(65537))
-            except (ValueError, UnicodeError):
-                raise Stop('SESSION_RECEIPT_UNAVAILABLE')
+            stage, receipt_error, session = parse_wrapper_output(output.read(65537))
+            facts['wrapperStage'] = stage
+            need(receipt_error is None, receipt_error or 'SESSION_RECEIPT_MALFORMED')
             projected = public_session(session)
             facts['session'] = projected
             need((proc.returncode == 0) == (projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY'),

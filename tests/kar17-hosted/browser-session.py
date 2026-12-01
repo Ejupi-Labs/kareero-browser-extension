@@ -264,6 +264,7 @@ def stop_owned(child, pidfd):
 
 
 def main():
+    print('KAR17_STAGE:PYTHON_START', flush=True)
     facts = {'schema': 'kar17-chrome-session-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
              'cleanup': 'UNKNOWN', 'outerFamily': 'UNMEASURED'}
     children = {}
