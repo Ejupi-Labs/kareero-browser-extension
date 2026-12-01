@@ -589,6 +589,7 @@ class Driver:
         """Strict alternate proof; returns private AX bindings or None."""
         self.source_card_step = None
         step = 'ANCHOR_LOOKUP'
+        allowed_wrapper_ids = []
         def proof(condition): need(condition, 'TEMPORARY_CARD_UNAVAILABLE')
         def attrs(node):
             value = node.get_attributes()
@@ -608,7 +609,9 @@ class Driver:
                 proof(self.shown(entry))
                 a=attrs(entry)
                 if entry != ancestor:
-                    proof(not a.get('id') and entry.get_role() != self.ax.Role.DOCUMENT_WEB)
+                    node_id=a.get('id')
+                    proof((not node_id or any(entry == node and node_id == expected for node,expected in allowed_wrapper_ids))
+                          and entry.get_role() != self.ax.Role.DOCUMENT_WEB)
                 result.append(entry)
                 if entry == ancestor:return tuple(result)
                 parent=entry.get_parent(); proof(parent is not None)
@@ -659,16 +662,40 @@ class Driver:
                   and tag(items[0],'li',('debug-target-item__list-item',)))
             item=items[0]; chain(item,anchor)
             step = 'BODY'
-            item_children=children(item)
-            cards=[n for n in item_children if self.shown(n) and tag(n,'moz-card')]
-            direct_bodies=[n for n in item_children if self.shown(n) and tag(n,'div',('debug-target-item','qa-debug-target-item'))]
-            proof((len(cards) == 1 and not direct_bodies) or (not cards and len(direct_bodies) == 1))
-            card=cards[0] if cards else item
-            if cards:
-                chain(card,anchor)
-                bodies=[n for n in children(card) if self.shown(n) and tag(n,'div',('debug-target-item','qa-debug-target-item'))]
-                proof(len(bodies) == 1); body=bodies[0]
-            else: body=direct_bodies[0]
+            # Gecko may flatten any of the default moz-card shadow wrappers.
+            # Admit only an ordered, unique subsequence of source structures.
+            wrapper_specs=(('moz-card',None,None), ('article',None,'moz-card'),
+                           ('div','moz-card-details',None), ('div','content',None),
+                           ('slot',None,None))
+            cursor=item; wrappers=[]; last_rank=-1
+            while True:
+                count=cursor.get_child_count();proof(0 <= count <= 512)
+                candidates=[]
+                for i in range(count):
+                    node=cursor.get_child_at_index(i);proof(node is not None)
+                    a=attrs(node); name=a.get('tag'); node_id=a.get('id') or ''; classes=a.get('class') or ''
+                    proof(type(node_id) is str and type(classes) is str)
+                    tokens=set(classes.split())
+                    if tokens.intersection({'debug-target-item','qa-debug-target-item'}):
+                        candidates.append((node,5))
+                    elif name == 'moz-card': candidates.append((node,0))
+                    elif name == 'article' or 'moz-card' in tokens: candidates.append((node,1))
+                    elif node_id == 'moz-card-details': candidates.append((node,2))
+                    elif node_id == 'content': candidates.append((node,3))
+                    elif name == 'slot': candidates.append((node,4))
+                proof(len(candidates) == 1); node,rank=candidates[0]
+                proof(self.shown(node) and node.get_parent() == cursor and rank > last_rank)
+                if rank == 5:
+                    proof(tag(node,'div',('debug-target-item','qa-debug-target-item')) and not attrs(node).get('id'))
+                    body=node; break
+                expected_tag,expected_id,expected_class=wrapper_specs[rank]; a=attrs(node)
+                proof(a.get('tag') == expected_tag and (a.get('id') or None) == expected_id
+                      and (not expected_class or expected_class in (a.get('class') or '').split())
+                      and not node.get_name())
+                if rank == 0: proof(a.get('type') in (None,'','default'))
+                if rank == 4: proof(not a.get('name'))
+                if expected_id: allowed_wrapper_ids.append((node,expected_id))
+                wrappers.append(node); last_rank=rank; cursor=node
             chain(body,anchor)
             step = 'NAME'
             body_nodes=[n for n in self.nodes(body) if self.shown(n)]
@@ -717,7 +744,7 @@ class Driver:
                        'temporary':True}
             step = 'IDENTITY'
             select_card([candidate],self.scope['xpiPath'])
-            return candidate,(anchor,listing,item,card,body,title,*title_children,remove,action_sections[0],detail,dl,*bindings)
+            return candidate,(anchor,listing,item,*wrappers,body,title,*title_children,remove,action_sections[0],detail,dl,*bindings)
         except Stop as exc:
             if str(exc) != 'TEMPORARY_CARD_UNAVAILABLE': raise
             self.source_card_step = step
