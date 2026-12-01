@@ -226,6 +226,21 @@ def transient_for(window, parent):
         return False
 
 
+def chooser_atom_property(window, property_name):
+    if property_name not in ('_NET_WM_WINDOW_TYPE', '_NET_WM_STATE'): return None
+    try:
+        child = subprocess.run([XPROP, '-id', window, property_name], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, check=False, timeout=2)
+        if child.returncode != 0 or len(child.stdout) > 1024: return None
+        value = child.stdout.decode('ascii', 'strict').strip()
+        match = re.fullmatch(re.escape(property_name) + r'\(ATOM\) = (_[A-Z0-9_]+(?:, _[A-Z0-9_]+)*)', value)
+        if not match: return None
+        atoms = match[1].split(', ')
+        return frozenset(atoms) if len(atoms) == len(set(atoms)) and len(atoms) <= 16 else None
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+
+
 def select_card(cards, expected_path):
     """Input is a bounded private list of same-card AX observations."""
     matches = []
@@ -610,29 +625,57 @@ class Driver:
             if str(exc) not in names: raise
             raise Stop('DEBUG_' + phase + '_' + names[str(exc)]) from exc
 
+    def chooser_foreground(self, parent_window):
+        need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+        need(process_start(self.pid, self.scope['binaryPath'], self.scope['profileDir']) == self.start,
+             'FIREFOX_IDENTITY_CHANGED')
+        try:
+            active = native(['getactivewindow'])
+            focused = native(['getwindowfocus'])
+        except Stop as exc: raise Stop('CHOOSER_FOREGROUND_UNAVAILABLE') from exc
+        need(active.isascii() and active.isdecimal() and int(active) > 0 and active == focused
+             and active != parent_window, 'CHOOSER_FOREGROUND_UNAVAILABLE')
+        try: pid = native(['getwindowpid', active])
+        except Stop as exc: raise Stop('CHOOSER_PID_UNAVAILABLE') from exc
+        need(pid == str(self.pid), 'CHOOSER_PID_UNAVAILABLE')
+        return active
+
     def owned_chooser(self, parent_window, parent_title):
         roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
-        try: window = self.bound_window()
-        except Stop as exc:
-            if str(exc) not in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): raise
-            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
+        window = self.chooser_foreground(parent_window)
+        try: title = native(['getwindowname', window])
+        except Stop as exc: raise Stop('CHOOSER_NATIVE_TITLE_UNAVAILABLE') from exc
+        need(title in chooser_names(parent_title), 'CHOOSER_NATIVE_TITLE_UNAVAILABLE')
+        types = chooser_atom_property(window, '_NET_WM_WINDOW_TYPE')
+        need(types == frozenset({'_NET_WM_WINDOW_TYPE_DIALOG'}), 'CHOOSER_NATIVE_TYPE_UNAVAILABLE')
+        states = chooser_atom_property(window, '_NET_WM_STATE')
+        need(states is not None and '_NET_WM_STATE_MODAL' in states, 'CHOOSER_NATIVE_MODAL_UNAVAILABLE')
+        need(transient_for(window, parent_window), 'CHOOSER_TRANSIENT_UNAVAILABLE')
         found = self.matching(chooser_names(parent_title), roles)
-        if not found: return None
-        need(len(found) == 1 and window != parent_window, 'CHOOSER_OWNERSHIP_UNAVAILABLE')
+        need(len(found) == 1 and found[0].get_name() == title, 'CHOOSER_AX_DIALOG_UNAVAILABLE')
         dialog = found[0]
+        need(dialog.get_process_id() == self.pid, 'CHOOSER_PID_UNAVAILABLE')
+        need(dialog.get_state_set().contains(self.ax.StateType.MODAL), 'CHOOSER_AX_MODAL_UNAVAILABLE')
         try: matches = self.matches_window(dialog, window)
         except Stop as exc:
             if str(exc) != 'NATIVE_GEOMETRY_UNAVAILABLE': raise
-            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
-        try: current_window = self.bound_window()
-        except Stop as exc:
-            if str(exc) not in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): raise
-            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
-        need(dialog.get_process_id() == self.pid and matches
-             and dialog.get_state_set().contains(self.ax.StateType.MODAL)
-             and transient_for(window, parent_window) and current_window == window,
-             'CHOOSER_OWNERSHIP_UNAVAILABLE')
+            raise Stop('CHOOSER_GEOMETRY_UNAVAILABLE') from exc
+        need(matches, 'CHOOSER_GEOMETRY_UNAVAILABLE')
+        need(self.chooser_foreground(parent_window) == window, 'CHOOSER_FOREGROUND_UNAVAILABLE')
         return dialog, window
+
+    def wait_owned_chooser(self, parent_window, parent_title, seconds=5):
+        retryable = {'CHOOSER_FOREGROUND_UNAVAILABLE', 'CHOOSER_PID_UNAVAILABLE',
+                     'CHOOSER_NATIVE_TITLE_UNAVAILABLE', 'CHOOSER_NATIVE_TYPE_UNAVAILABLE',
+                     'CHOOSER_NATIVE_MODAL_UNAVAILABLE', 'CHOOSER_TRANSIENT_UNAVAILABLE',
+                     'CHOOSER_AX_DIALOG_UNAVAILABLE', 'CHOOSER_AX_MODAL_UNAVAILABLE',
+                     'CHOOSER_GEOMETRY_UNAVAILABLE'}
+        end = time.monotonic() + seconds
+        while True:
+            try: return self.owned_chooser(parent_window, parent_title)
+            except Stop as exc:
+                if str(exc) not in retryable or time.monotonic() >= end: raise
+                time.sleep(.15)
 
     def chooser_location(self, dialog, window, parent_window, parent_title, names, expected=None):
         try:
@@ -654,7 +697,11 @@ class Driver:
             if self.selected(names, roles) != selected or self.bound_window() != window: return None
             return selected
         except Stop as exc:
-            if str(exc) in ('CHOOSER_OWNERSHIP_UNAVAILABLE', 'FOREGROUND_FIREFOX_UNAVAILABLE',
+            if str(exc) in ('CHOOSER_FOREGROUND_UNAVAILABLE', 'CHOOSER_PID_UNAVAILABLE',
+                            'CHOOSER_NATIVE_TITLE_UNAVAILABLE', 'CHOOSER_NATIVE_TYPE_UNAVAILABLE',
+                            'CHOOSER_NATIVE_MODAL_UNAVAILABLE', 'CHOOSER_TRANSIENT_UNAVAILABLE',
+                            'CHOOSER_AX_DIALOG_UNAVAILABLE', 'CHOOSER_AX_MODAL_UNAVAILABLE',
+                            'CHOOSER_GEOMETRY_UNAVAILABLE', 'FOREGROUND_FIREFOX_UNAVAILABLE',
                             'FOREGROUND_FIREFOX_CHANGED', 'ADDRESS_GEOMETRY_UNAVAILABLE',
                             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
                 return None
@@ -676,7 +723,8 @@ class Driver:
         need(bool(parent_title) and len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title)
              and self.bound_window() == parent_window, 'CHOOSER_PARENT_TITLE_UNAVAILABLE')
         self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
-        dialog, window = self.await_value(lambda: self.owned_chooser(parent_window, parent_title), 'CHOOSER_NOT_OBSERVED')
+        dialog, window = self.wait_owned_chooser(parent_window, parent_title)
+        need(self.owned_chooser(parent_window, parent_title) == (dialog, window), 'CHOOSER_FOREGROUND_UNAVAILABLE')
         self.key('ctrl+l', window=window)
         location_names = {'Location', 'Location:'}
         location = self.await_value(lambda: self.chooser_location(dialog, window, parent_window, parent_title, location_names),
@@ -776,6 +824,9 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TOOLBAR_BINDING_UNAVAILABLE',
     'NATIVE_CHOOSER_UNAVAILABLE','CHOOSER_PARENT_TITLE_UNAVAILABLE','CHOOSER_NOT_OBSERVED',
     'CHOOSER_OWNERSHIP_UNAVAILABLE','CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE',
+    'CHOOSER_FOREGROUND_UNAVAILABLE','CHOOSER_PID_UNAVAILABLE','CHOOSER_NATIVE_TITLE_UNAVAILABLE',
+    'CHOOSER_NATIVE_TYPE_UNAVAILABLE','CHOOSER_NATIVE_MODAL_UNAVAILABLE','CHOOSER_TRANSIENT_UNAVAILABLE',
+    'CHOOSER_AX_DIALOG_UNAVAILABLE','CHOOSER_AX_MODAL_UNAVAILABLE','CHOOSER_GEOMETRY_UNAVAILABLE',
     'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
