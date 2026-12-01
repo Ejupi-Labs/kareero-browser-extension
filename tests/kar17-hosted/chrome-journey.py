@@ -14,6 +14,7 @@ CHROME = '/opt/google/chrome/chrome'
 XDO = '/usr/bin/xdotool'
 XPROP = '/usr/bin/xprop'
 FOLDER_TITLE = 'Select the extension directory.'
+PREF_COMMIT_WAIT_SECONDS = 20  # Chromium's default delayed commit interval is 10 seconds.
 EXTENSION = 'Kareero Listing Preview'
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
@@ -223,6 +224,14 @@ class Driver:
         self.type_text(url)
         self.key('Return')
 
+    def parent_returned(self, parent):
+        try:
+            return self.bound_window() == parent
+        except Stop as exc:
+            if str(exc) != 'FOREGROUND_CHROME_UNAVAILABLE':
+                raise
+            return False
+
     def installed_id(self):
         identifiers = set()
         for filename in ('Preferences', 'Secure Preferences'):
@@ -256,7 +265,11 @@ class Driver:
         self.type_text(self.scope['extensionDir'], window=chooser)
         need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
         self.key('Return', window=chooser)
-        return self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=8)
+        self.await_value(lambda: self.parent_returned(parent), 'FOLDER_PARENT_RETURN_UNAVAILABLE', seconds=6)
+        facts['nativeFolderResult'] = 'CHROME_PARENT_FOREGROUND_OBSERVED'
+        identifier = self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=PREF_COMMIT_WAIT_SECONDS)
+        need(self.bound_window() == parent, 'FOREGROUND_CHROME_CHANGED')
+        return identifier
 
     def ancestors(self, node):
         for _ in range(20):

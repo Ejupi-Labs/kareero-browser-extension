@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'a43f20670a408fdca271ad5f8cdcfcb753477da901e0dd3dc173d64e3af73cb5',
+    'browser-session.py': '5b1b85c8823b0f4267762cd52e7d0e4972d3af647e29b44311f9aa994d2b5215',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '502f140bfaa416cb8c09b2d1894abca4d0c6b3bd0fcacccba9a4d5e4f2f6ee9c',
+    'chrome-journey.py': 'ed623802172e63f041f417485c5159f2cb85649a4b723dec5582c05f429be096',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -61,7 +61,7 @@ DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCO
                   'CHROME_ACCESSIBILITY_UNAVAILABLE', 'CHROME_ACCESSIBILITY_AMBIGUOUS', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
                   'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
                   'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
-                  'FOLDER_CHOOSER_BINDING_CHANGED', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
+                  'FOLDER_CHOOSER_BINDING_CHANGED', 'FOLDER_PARENT_RETURN_UNAVAILABLE', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
                   'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
                   'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
                   'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
@@ -439,6 +439,7 @@ def public_session(data):
             output[key] = expected
     for key, expected in (('browserAccessibility', 'OWNED_APPLICATION_OBSERVED'),
                           ('nativeFolderChooser', 'SAME_CHROME_X11_TRANSIENT_OBSERVED'),
+                          ('nativeFolderResult', 'CHROME_PARENT_FOREGROUND_OBSERVED'),
                           ('packageChannel', 'DEVELOPER_LOAD_UNPACKED'), ('initialPreview', 'EMPTY_OBSERVED'),
                           ('firstEscape', 'LISTING_CONTEXT_OBSERVED'), ('keyboardOpen', 'NAMED_ACTION_AND_POPUP_OBSERVED'),
                           ('readFocus', 'NAMED_FOCUS_OBSERVED'), ('readEnter', 'NATIVE_DISPATCH_RETURNED'),
@@ -465,7 +466,7 @@ def public_session(data):
         output['startupLog'] = data['startupLog']
     required = {'network', 'dockerSocket', 'fixture', 'hostAbsent', 'nativeMessaging', 'outerBinding', 'renderer', 'rendererAfter',
                 'accessibility', 'accessibilityActivation', 'browserAccessibility', 'cleanup', 'packageChannel',
-                'nativeFolderChooser', 'initialPreview', 'firstEscape', 'keyboardOpen',
+                'nativeFolderChooser', 'nativeFolderResult', 'initialPreview', 'firstEscape', 'keyboardOpen',
                 'readFocus', 'readEnter', 'preview', 'secondEscape'}
     if (data.get('outcome') == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome') == 'READ_PREVIEW_OBSERVED'
             and stage == 'COMPLETE' and required <= output.keys()):
