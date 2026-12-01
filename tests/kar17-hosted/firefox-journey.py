@@ -407,9 +407,12 @@ class Driver:
             need(time.monotonic() < end, reason)
             time.sleep(.15)
 
-    def focus(self, names, roles, step='Tab', attempts=24, document=None, document_uri=None, debug_phase=None):
+    def focus(self, names, roles, step='Tab', attempts=24, document=None, document_uri=None, debug_phase=None, required_window=None):
         for i in range(attempts + 1):
             window = self.bound_window()
+            if required_window is not None:need(window==required_window,'FOREGROUND_FIREFOX_CHANGED')
+            if document is not None and document_uri is None:
+                need(self.popup()==(document,window),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             if debug_phase is not None:
                 observed = self.debugging_checked(debug_phase)
                 need(observed == (document_uri, (document, window)), 'DEBUG_' + debug_phase + '_REPLACED')
@@ -418,6 +421,8 @@ class Driver:
                     and (document is None or self.document_ancestor(node) == document)):
                 return node, window
             if i < attempts:
+                if document is not None and document_uri is None:
+                    need(self.popup()==(document,window),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
                 if debug_phase is not None:
                     need(self.debugging_checked(debug_phase) == (document_uri, (document, window)),
                          'DEBUG_' + debug_phase + '_REPLACED')
@@ -439,7 +444,7 @@ class Driver:
                         item.y + item.height <= p.y + p.height <= f.y + f.height)(self.rect(panel)) for panel in panels)
         except Stop: return False
 
-    def activate(self, captured, names, roles, document=None, document_uri=None, chrome=False, panel=False, debug_phase=None):
+    def activate(self, captured, names, roles, document=None, document_uri=None, chrome=False, panel=False, debug_phase=None, source_check=False):
         previous, window = captured
         need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
         matches = self.matching(names, roles)
@@ -450,6 +455,7 @@ class Driver:
             need(self.document_ancestor(current) is None, 'TOOLBAR_BINDING_UNAVAILABLE')
         if panel:
             need(self.chrome_panel(current), 'TOOLBAR_BINDING_UNAVAILABLE')
+        if source_check:self.chrome_source(current,panel)
         if document is not None:
             if document_uri in DEBUGGING_URLS:
                 observation = self.debugging_checked(debug_phase)
@@ -460,6 +466,50 @@ class Driver:
             need(binding == (document, window) and self.document_ancestor(current) == document,
                  'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         self.key('Return', window=window)
+
+    def observe_chrome_focus(self, captured, names, roles, *, panel=False):
+        previous,window=captured
+        need(self.bound_window()==window, 'FOREGROUND_FIREFOX_CHANGED')
+        matches=self.matching(names,roles);current=self.selected(names,roles)
+        need(len(matches)==1 and current is not None and current==previous and current==matches[0]
+             and self.matches_window(current,window), 'NAMED_ACTION_BINDING_UNAVAILABLE')
+        need(self.document_ancestor(current) is None,'TOOLBAR_BINDING_UNAVAILABLE')
+        if panel:need(self.chrome_panel(current),'TOOLBAR_BINDING_UNAVAILABLE')
+        self.chrome_source(current,panel)
+        need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+
+    def chrome_source(self, current, panel):
+        try:
+            a=current.get_attributes()
+            need(type(a) is dict,'TOOLBAR_SOURCE_MARKER_UNAVAILABLE')
+            if panel:
+                classes=a.get('class') or ''
+                need(a.get('id')=='listing-preview_kareero_org-BAP' and type(classes) is str
+                     and {'unified-extensions-item-action-button','webextension-browser-action'}.issubset(set(classes.split()))
+                     and 'unified-extensions-item-menu-button' not in classes.split(),'TOOLBAR_SOURCE_MARKER_UNAVAILABLE')
+            else:
+                need(a.get('id')=='unified-extensions-button','TOOLBAR_SOURCE_MARKER_UNAVAILABLE')
+                toolbars=[]
+                for ancestor in self.ancestors(current):
+                    if hasattr(self.ax.Role,'TOOL_BAR') and ancestor.get_role()==self.ax.Role.TOOL_BAR and self.shown(ancestor):
+                        attrs=ancestor.get_attributes()
+                        if type(attrs) is dict and attrs.get('id')=='nav-bar':toolbars.append(ancestor)
+                need(len(toolbars)==1,'TOOLBAR_SOURCE_MARKER_UNAVAILABLE')
+        except Stop:raise
+        except Exception:raise Stop('TOOLBAR_SOURCE_MARKER_UNAVAILABLE') from None
+
+    def assert_popup_focus(self, bound):
+        need(self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        document,window=bound
+        focused=[n for n in self.nodes(document) if self.shown(n) and
+                 n.get_state_set().contains(self.ax.StateType.FOCUSED)]
+        need(len(focused)==1 and self.document_ancestor(focused[0])==document
+             and self.matches_window(focused[0],window) and self.bound_window()==window
+             and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+
+    def mark_popup_progress(self, value):
+        callback=getattr(self,'popup_progress',None)
+        if callback is not None:callback(value)
 
     def address_bar(self):
         window = self.bound_window()
@@ -1799,19 +1849,26 @@ class Driver:
         need(not self.documents(self.popup_uri), 'POPUP_PREEXISTING_UNAVAILABLE')
         self.key('ctrl+l')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
-        extensions = self.focus({'Extensions'}, roles)
-        self.activate(extensions, {'Extensions'}, roles, chrome=True)
+        extensions = self.focus({'Extensions'}, roles, required_window=self.expected_window)
+        self.observe_chrome_focus(extensions, {'Extensions'}, roles)
+        self.mark_popup_progress('EXTENSIONS_FOCUSED')
+        self.activate(extensions, {'Extensions'}, roles, chrome=True, source_check=True)
+        self.mark_popup_progress('EXTENSIONS_ACTIVATION_RETURNED')
         action = None
-        for step in ('Tab', 'Right', 'Down'):
-            try: action = self.focus({identity.EXTENSION_NAME}, roles, step=step, attempts=8); break
+        for step in ('Tab', 'Down', 'Up'):
+            try: action = self.focus({identity.EXTENSION_NAME}, roles, step=step, attempts=8, required_window=self.expected_window); break
             except Stop as exc:
                 if str(exc) != 'NAMED_KEY_FOCUS_UNAVAILABLE': raise
         need(action is not None and primary_action(action[0].get_name()), 'PRIMARY_ACTION_UNAVAILABLE')
-        self.activate(action, {identity.EXTENSION_NAME}, roles, chrome=True, panel=True)
+        self.observe_chrome_focus(action, {identity.EXTENSION_NAME}, roles, panel=True)
+        self.mark_popup_progress('PRIMARY_FOCUSED')
+        self.activate(action, {identity.EXTENSION_NAME}, roles, chrome=True, panel=True, source_check=True)
+        self.mark_popup_progress('PRIMARY_ACTIVATION_RETURNED')
         observed=self.await_value(self.popup, 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
         need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_profile_uuid()==self.expected_uuid and self.popup()==observed, 'PROFILE_UUID_UNAVAILABLE')
         need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        self.mark_popup_progress('POPUP_ORIGIN_BOUND')
         return observed
 
     def listing_returned(self):
@@ -1826,8 +1883,12 @@ class Driver:
         return node, window
 
 
-def run(scope, ax, facts, driver_type=Driver):
+def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
+    need(variant in ('keyboard','pointer'),'EXPLICIT_LINUX_SCOPE_REQUIRED')
+    facts['inputVariant']=variant.upper()
     driver = driver_type(scope, ax)
+    driver.popup_phase='FIRST'
+    driver.popup_progress=lambda value: facts.__setitem__('firstPopupProgress' if driver.popup_phase=='FIRST' else 'reopenPopupProgress',value)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
     driver.chooser_progress = lambda value: facts.__setitem__('chooserProgress', value)
     driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
@@ -1849,19 +1910,25 @@ def run(scope, ax, facts, driver_type=Driver):
     driver.goto(LISTING)
     driver.await_value(lambda: driver.listing_returned(), 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
-    first = driver.open_popup(); driver.read_focus(first)
+    # No pointer input without a separately qualified topmost X11 hit witness.
+    if variant=='pointer':raise Stop('POINTER_HIT_UNAVAILABLE')
+    first = driver.open_popup()
     if 'installEvidence' in facts: facts['installEvidence']['popupOrigin']='NAMED_POPUP_MATCH'
+    driver.read_focus(first); driver.popup_progress('READ_FOCUSED')
     names = driver.text(first[0])
     need('Listing preview' in names and TITLE not in names and EXCERPT not in names, 'INITIAL_POPUP_UNAVAILABLE')
     facts['initialPreview'] = 'EMPTY_OBSERVED'
     need(driver.popup() == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-    driver.key('Escape', window=first[1]); driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    driver.assert_popup_focus(first)
+    driver.key('Escape', window=first[1]);driver.popup_progress('ESCAPE_DISPATCHED')
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
     facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
+    driver.popup_phase='REOPEN'
     active = driver.open_popup(); facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
-    control = driver.read_focus(active); facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
+    control = driver.read_focus(active); driver.popup_progress('READ_FOCUSED'); facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
     driver.activate(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
-    facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
+    driver.popup_progress('READ_ACTIVATION_RETURNED'); facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
     required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
     def preview():
         if driver.popup() != active: return None
@@ -1873,7 +1940,9 @@ def run(scope, ax, facts, driver_type=Driver):
         rect = driver.rect(active[0]); facts['popupNativeWidth'], facts['popupNativeHeight'] = rect.width, rect.height
     except Exception: pass
     need(driver.popup() == active, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-    driver.key('Escape', window=active[1]); driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    driver.assert_popup_focus(active)
+    driver.key('Escape', window=active[1]);driver.popup_progress('ESCAPE_DISPATCHED')
+    driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
     facts['stage'], facts['outcome'] = 'COMPLETE', 'READ_PREVIEW_OBSERVED'
 
@@ -1889,7 +1958,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'DEBUGGING_DOCUMENT_UNAVAILABLE',
     'DEBUG_INITIAL_MISSING','DEBUG_INITIAL_DUPLICATE','DEBUG_INITIAL_AX_UNAVAILABLE','DEBUG_INITIAL_FRAME_MISMATCH','DEBUG_INITIAL_REPLACED',
     'DEBUG_SELECTED_MISSING','DEBUG_SELECTED_DUPLICATE','DEBUG_SELECTED_AX_UNAVAILABLE','DEBUG_SELECTED_FRAME_MISMATCH','DEBUG_SELECTED_REPLACED',
-    'TOOLBAR_BINDING_UNAVAILABLE',
+    'TOOLBAR_BINDING_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
     'NATIVE_CHOOSER_UNAVAILABLE','CHOOSER_PARENT_TITLE_UNAVAILABLE','CHOOSER_NOT_OBSERVED',
     'CHOOSER_OWNERSHIP_UNAVAILABLE','CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE',
     'CHOOSER_FOREGROUND_UNAVAILABLE','CHOOSER_PID_UNAVAILABLE','CHOOSER_NATIVE_TITLE_UNAVAILABLE',
@@ -1909,7 +1978,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
-    'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
+    'POINTER_HIT_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
 
@@ -1919,7 +1988,10 @@ def main(argv):
              'compact':'NOT_MEASURED','cssViewport':'NOT_MEASURED','paintedFocus':'NOT_MEASURED',
              'unsupported':'NOT_RUN','denial':'NOT_RUN'}
     try:
-        need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
+        need(sys.platform == 'linux' and (len(argv)==1 or
+             (len(argv)==3 and argv[1]=='--variant' and argv[2] in ('keyboard','pointer'))),
+             'EXPLICIT_LINUX_SCOPE_REQUIRED')
+        variant='keyboard' if len(argv)==1 else argv[2]
         need(identity is not None, 'DEPENDENCY_UNAVAILABLE')
         scope = checked_scope(argv[0])
         import gi
@@ -1927,7 +1999,7 @@ def main(argv):
         from gi.repository import Atspi
         need(Atspi.init() in (0, 1), 'ACCESSIBILITY_BUS_UNAVAILABLE')
         Atspi.set_timeout(700, 1200)
-        run(scope, Atspi, facts)
+        run(scope, Atspi, facts, variant=variant)
     except Stop as exc:
         facts['reason'] = str(exc) if str(exc) in REASONS else 'HOSTED_INTERACTION_UNAVAILABLE'
     except (Exception, KeyboardInterrupt):

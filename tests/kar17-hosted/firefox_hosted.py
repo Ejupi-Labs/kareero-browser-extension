@@ -51,7 +51,7 @@ DRIVER_REASONS={'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNA
     'CHOOSER_CTRL_L_CALL_UNAVAILABLE','CHOOSER_LOCATION_WAIT_CALL_UNAVAILABLE','CHOOSER_LOCATION_RECHECK_CALL_UNAVAILABLE','CHOOSER_SELECT_ALL_CALL_UNAVAILABLE','CHOOSER_SELECTION_CHECK_CALL_UNAVAILABLE','CHOOSER_TYPE_CALL_UNAVAILABLE','CHOOSER_READBACK_CALL_UNAVAILABLE',
     'TEMPORARY_CARD_RECHECK_UNAVAILABLE',
     'CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
- 'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE',
+ 'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
  'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
  'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
  'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
@@ -152,6 +152,42 @@ def project_card_diagnostic(value):
     return result
 
 
+POPUP_STEPS=('EXTENSIONS_FOCUSED','EXTENSIONS_ACTIVATION_RETURNED','PRIMARY_FOCUSED','PRIMARY_ACTIVATION_RETURNED','POPUP_ORIGIN_BOUND','READ_FOCUSED','READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED')
+
+
+def popup_progress_valid(value,stage,origin):
+    first=value.get('firstPopupProgress');reopen=value.get('reopenPopupProgress')
+    later=any(k in value for k in tuple(FACTS)[1:])
+    reason=value.get('reason')
+    if any(k in value and value[k] is None for k in ('firstPopupProgress','reopenPopupProgress')):return False
+    if value.get('inputVariant')!='KEYBOARD':return first is None and reopen is None and not later and origin!='NAMED_POPUP_MATCH'
+    if first is not None and (type(first) is not str or first not in POPUP_STEPS or first=='READ_ACTIVATION_RETURNED'):return False
+    if reopen is not None and (type(reopen) is not str or reopen not in POPUP_STEPS):return False
+    if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and (first is not None or reopen is not None or origin=='NAMED_POPUP_MATCH'):return False
+    if first is not None and stage not in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'):return False
+    first_bound=first in ('POPUP_ORIGIN_BOUND','READ_FOCUSED','ESCAPE_DISPATCHED')
+    if (origin=='NAMED_POPUP_MATCH')!=first_bound:return False
+    if value.get('initialPreview')==FACTS['initialPreview'] and first not in ('READ_FOCUSED','ESCAPE_DISPATCHED'):return False
+    if first=='ESCAPE_DISPATCHED' and value.get('initialPreview')!=FACTS['initialPreview']:return False
+    if value.get('firstEscape')==FACTS['firstEscape'] and first!='ESCAPE_DISPATCHED':return False
+    if stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and (first!='ESCAPE_DISPATCHED' or value.get('firstEscape')!=FACTS['firstEscape']):return False
+    if reopen is not None and (stage not in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') or first!='ESCAPE_DISPATCHED' or value.get('firstEscape')!=FACTS['firstEscape']):return False
+    after_popup=reopen in ('POPUP_ORIGIN_BOUND','READ_FOCUSED','READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED')
+    if value.get('keyboardOpen')==FACTS['keyboardOpen'] and not after_popup:return False
+    if reopen in ('READ_FOCUSED','READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED') and value.get('keyboardOpen')!=FACTS['keyboardOpen']:return False
+    if value.get('readFocus')==FACTS['readFocus'] and reopen not in ('READ_FOCUSED','READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED'):return False
+    if reopen in ('READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED') and value.get('readFocus')!=FACTS['readFocus']:return False
+    if value.get('readEnter')==FACTS['readEnter'] and reopen not in ('READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED'):return False
+    if value.get('preview')==FACTS['preview'] and (reopen not in ('READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED') or value.get('readEnter')!=FACTS['readEnter']):return False
+    if reopen=='ESCAPE_DISPATCHED' and value.get('preview')!=FACTS['preview']:return False
+    if value.get('secondEscape')==FACTS['secondEscape'] and reopen!='ESCAPE_DISPATCHED':return False
+    if stage=='COMPLETE' and (reopen!='ESCAPE_DISPATCHED' or value.get('secondEscape')!=FACTS['secondEscape']):return False
+    if reason=='INITIAL_POPUP_UNAVAILABLE' and (stage!='FIRST_TOOLBAR_OPEN' or first!='READ_FOCUSED'):return False
+    if reason=='PREVIEW_FIELDS_UNAVAILABLE' and (stage!='KEYBOARD_REOPEN_AND_READ' or reopen!='READ_ACTIVATION_RETURNED' or value.get('readEnter')!=FACTS['readEnter']):return False
+    if reason=='TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE' and not ((stage=='FIRST_TOOLBAR_OPEN' and first=='PRIMARY_ACTIVATION_RETURNED') or (stage=='KEYBOARD_REOPEN_AND_READ' and reopen=='PRIMARY_ACTIVATION_RETURNED')):return False
+    return True
+
+
 def project_install_evidence(value,stage):
     evidence=value.get('installEvidence')
     keys={'view','before','after','popupOrigin'}
@@ -175,7 +211,8 @@ def project_install_evidence(value,stage):
         return dict(evidence)
     if value.get('packageChannel')!=FACTS['packageChannel'] or stage not in STAGES-{'PREFLIGHT'}:return None
     if stage!='COMPLETE' and value.get('outcome')!='INCOMPLETE':return None
-    if stage=='COMPLETE' and value.get('outcome')!='READ_PREVIEW_OBSERVED':return None
+    if stage=='COMPLETE' and (value.get('outcome')!='READ_PREVIEW_OBSERVED' or 'reason' in value):return None
+    if not popup_progress_valid(value,stage,origin):return None
     if stage!='TEMPORARY_INSTALL' and origin=='UNAVAILABLE':return None
     if origin=='NAMED_POPUP_MATCH' and stage not in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'):return None
     if any(k in value for k in tuple(FACTS)[1:]) and origin!='NAMED_POPUP_MATCH':return None
@@ -221,6 +258,10 @@ def project_session(value):
     if evidence is not None:
         out['installEvidence']=evidence
         if driver.get('temporaryItem') in ('DIAGNOSTIC_REBOUND','UNAVAILABLE'):out['temporaryItem']=driver['temporaryItem']
+        if evidence['after']=='ACTIVE_MATCH' and driver.get('inputVariant')=='KEYBOARD':
+            out['inputVariant']='KEYBOARD'
+            for key in ('firstPopupProgress','reopenPopupProgress'):
+                if key in driver:out[key]=driver[key]
     progress=qualified_install_progress(driver,out['stage'])
     if progress is not None:out['installProgress']=progress
     chooser=driver.get('chooserProgress')
@@ -298,8 +339,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': 'e056c4b7b84919b5c08e17f9b3eed2b77f9437fe5c5adae27c3ed43595cf3b8a',
-    'firefox-journey.py': '3a5bd7ff1b6273f79835982af954db62b7a3a5636fa76ff3ffc15665c24695c1',
+    'firefox_session.py': '1335eaa460f876d159952a03278bf64e7e3ae555a3f5c5836e3e5895dd70b110',
+    'firefox-journey.py': '8d63cd8b72397c84359d36a6598fa0311badd4e1f0f3a03fdd2cbd2fa2335d6e',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
