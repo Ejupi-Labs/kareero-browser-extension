@@ -585,6 +585,147 @@ class Driver:
                               'uuid':uuid, 'manifestUrl':manifest, 'temporary':True})
         return cards
 
+    def source_anchored_card(self, document):
+        """Strict alternate proof; returns private AX bindings or None."""
+        self.source_card_step = None
+        step = 'ANCHOR'
+        def proof(condition): need(condition, 'TEMPORARY_CARD_UNAVAILABLE')
+        def attrs(node):
+            value = node.get_attributes()
+            proof(type(value) is dict)
+            return value
+        def tag(node, name, classes=()):
+            a = attrs(node); tokens = a.get('class') or ''
+            return a.get('tag') == name and type(tokens) is str and set(classes).issubset(set(tokens.split()))
+        def children(node):
+            count=node.get_child_count();proof(0 <= count <= 512)
+            result=[node.get_child_at_index(i) for i in range(count)]
+            proof(all(n is not None and n.get_parent() == node for n in result))
+            return result
+        def chain(node, ancestor):
+            result=[]
+            for entry in self.ancestors(node):
+                proof(self.shown(entry))
+                a=attrs(entry)
+                if entry != ancestor: proof(not a.get('id'))
+                result.append(entry)
+                if entry == ancestor:return tuple(result)
+            proof(False)
+        try:
+            nodes=list(self.nodes(document))
+            anchors=[n for n in nodes if attrs(n).get('id') == 'debug-target-pane-temporaryExtension']
+            proof(len(anchors) == 1); anchor=anchors[0]
+            proof(self.shown(document) and document.get_role() == self.ax.Role.DOCUMENT_WEB)
+            proof(self.shown(anchor) and anchor != document and tag(anchor,'div',('debug-target-pane__collapsable','qa-debug-target-pane__collapsable')))
+            reached=False
+            for entry in self.ancestors(anchor):
+                if entry == document:
+                    reached=True; break
+                proof(self.shown(entry) and entry.get_role() != self.ax.Role.DOCUMENT_WEB)
+                if entry != anchor: proof(not attrs(entry).get('id'))
+                parent=entry.get_parent(); proof(parent is not None and entry in children(parent))
+            proof(reached)
+            step = 'LIST'
+            # No nested pane, document or additional list can be used as part
+            # of this branch. Other IDs outside witness chains are ignored.
+            branch=list(self.nodes(anchor))
+            for n in branch: children(n)
+            proof(not any(n != anchor and (str(attrs(n).get('id') or '').startswith('debug-target-pane-')
+                           or n.get_role() == self.ax.Role.DOCUMENT_WEB) for n in branch))
+            direct=children(anchor)
+            source_lists=[n for n in direct if self.shown(n) and tag(n,'ul',('debug-target-list','qa-debug-target-list'))
+                          and n.get_role() == self.ax.Role.LIST]
+            proof(len(source_lists) == 1); listing=source_lists[0]
+            proof(not any(n != listing and (n.get_role() == self.ax.Role.LIST or attrs(n).get('tag') == 'ul') for n in branch))
+            chain(listing,anchor)
+            step = 'ITEM'
+            items=children(listing)
+            proof(len(items) == 1 and self.shown(items[0]) and items[0].get_role() == self.ax.Role.LIST_ITEM
+                  and tag(items[0],'li',('debug-target-item__list-item',)))
+            item=items[0]; chain(item,anchor)
+            step = 'BODY'
+            item_children=children(item)
+            cards=[n for n in item_children if self.shown(n) and tag(n,'moz-card')]
+            direct_bodies=[n for n in item_children if self.shown(n) and tag(n,'div',('debug-target-item','qa-debug-target-item'))]
+            proof((len(cards) == 1 and not direct_bodies) or (not cards and len(direct_bodies) == 1))
+            card=cards[0] if cards else item
+            if cards:
+                chain(card,anchor)
+                bodies=[n for n in children(card) if self.shown(n) and tag(n,'div',('debug-target-item','qa-debug-target-item'))]
+                proof(len(bodies) == 1); body=bodies[0]
+            else: body=direct_bodies[0]
+            chain(body,anchor)
+            step = 'NAME'
+            body_nodes=[n for n in self.nodes(body) if self.shown(n)]
+            title_marks=[n for n in body_nodes if tag(n,'span',('debug-target-item__name',))]
+            proof(len(title_marks) == 1 and title_marks[0].get_parent() == body)
+            title=title_marks[0]; chain(title,anchor)
+            title_children=[n for n in children(title) if self.shown(n) and n.get_name() == identity.EXTENSION_NAME]
+            named=[n for n in body_nodes if n.get_name() == identity.EXTENSION_NAME]
+            proof((title.get_name() == identity.EXTENSION_NAME or len(title_children) == 1) and
+                  len(title_children) <= 1 and all(n == title or n in title_children for n in named))
+            if title_children:
+                static_roles={getattr(self.ax.Role, name) for name in ('STATIC','TEXT') if hasattr(self.ax.Role,name)}
+                proof(title_children[0].get_role() in static_roles)
+                chain(title_children[0],anchor)
+            step = 'REMOVE'
+            removes=[n for n in body_nodes if n.get_role() == self.ax.Role.PUSH_BUTTON and n.get_name() == 'Remove']
+            remove_marks=[n for n in body_nodes if tag(n,'button',('qa-temporary-extension-remove-button',))]
+            proof(len(removes) == 1 and remove_marks == removes)
+            remove=removes[0]; chain(remove,anchor)
+            action_sections=[n for n in self.ancestors(remove) if n != remove and n != body and
+                             tag(n,'section',('debug-target-item__additional_actions',))]
+            proof(len(action_sections) == 1 and action_sections[0].get_parent() == body)
+            step = 'DETAIL'
+            detail=[n for n in children(body) if self.shown(n) and tag(n,'section',('debug-target-item__detail',))]
+            proof(len(detail) == 1); detail=detail[0]; chain(detail,anchor)
+            dls=[n for n in children(detail) if self.shown(n) and tag(n,'dl')]
+            proof(len(dls) == 1); dl=dls[0]; chain(dl,anchor)
+            labels={'extensionId':'Extension ID','location':'Location','uuid':'Internal UUID','manifestUrl':'Manifest URL'}
+            values={}; bindings=[]
+            for key, label in labels.items():
+                step = {'extensionId':'FIELD_ID','location':'FIELD_LOCATION','uuid':'FIELD_UUID','manifestUrl':'FIELD_MANIFEST'}[key]
+                terms=[n for n in body_nodes if n.get_name() == label]
+                proof(len(terms) == 1); term=terms[0]
+                proof(tag(term,'dt',('fieldpair__title',)))
+                pair=term.get_parent(); proof(pair is not None and pair.get_parent() == dl and tag(pair,'div',('fieldpair',)))
+                direct_pair=children(pair)
+                descriptions=[n for n in direct_pair if self.shown(n) and tag(n,'dd',('fieldpair__description',))]
+                proof(len(direct_pair) == 2 and term in direct_pair and len(descriptions) == 1)
+                desc=descriptions[0]
+                leaves=[n for n in self.nodes(desc) if self.shown(n) and n.get_child_count() == 0 and n.get_name()]
+                proof(len(leaves) == 1 and len(leaves[0].get_name()) <= 4096)
+                leaf=leaves[0]; chain(term,anchor); chain(leaf,anchor)
+                values[key]=leaf.get_name(); bindings.extend((pair,term,desc,leaf))
+            candidate={'name':identity.EXTENSION_NAME,'extensionId':values['extensionId'],
+                       'location':values['location'],'uuid':values['uuid'],'manifestUrl':values['manifestUrl'],
+                       'temporary':True}
+            step = 'IDENTITY'
+            select_card([candidate],self.scope['xpiPath'])
+            return candidate,(anchor,listing,item,card,body,title,*title_children,remove,action_sections[0],detail,dl,*bindings)
+        except Stop as exc:
+            if str(exc) != 'TEMPORARY_CARD_UNAVAILABLE': raise
+            self.source_card_step = step
+            return None
+        except Exception:
+            self.source_card_step = step
+            return None
+
+    def recheck_source_anchored_card(self):
+        expected = getattr(self, 'source_anchored_binding', None)
+        if expected is None: return
+        parent, chooser, uri, document, original, value = expected
+        try:
+            self.original_debug_observation(parent,chooser,uri,document)
+            observed=self.source_anchored_card(document)
+            need(observed is not None and observed[1] == original and
+                 select_card([observed[0]], self.scope['xpiPath']) == value, 'TEMPORARY_CARD_RECHECK_UNAVAILABLE')
+            self.original_debug_observation(parent,chooser,uri,document)
+            need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
+        except Stop as exc:
+            if str(exc) in ('XPI_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','JOURNEY_DEADLINE'): raise
+            raise Stop('TEMPORARY_CARD_RECHECK_UNAVAILABLE') from exc
+
     def temporary_card_diagnostic(self, document):
         # All values are fixed enums; raw labels, paths, IDs and error details
         # are used only for local comparisons and are never returned.
@@ -1154,6 +1295,25 @@ class Driver:
                     last_issue = str(exc)
                     return None
                 return value
+            self.source_card_step = None
+            equivalent = self.source_anchored_card(observed)
+            failed_step = self.source_card_step
+            if equivalent is not None:
+                value = select_card([equivalent[0]], self.scope['xpiPath'])
+                try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+                except Stop as exc:
+                    if str(exc) not in pending: raise
+                    last_issue = str(exc)
+                    return None
+                again = self.source_anchored_card(observed)
+                if again is None or again != equivalent: return None
+                try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+                except Stop as exc:
+                    if str(exc) not in pending: raise
+                    last_issue = str(exc)
+                    return None
+                self.source_anchored_binding = (parent_window, chooser_window, uri, document, equivalent[1], value)
+                return value
             diagnostic = None
             try: diagnostic = self.temporary_card_diagnostic(observed)
             except Stop as exc:
@@ -1165,6 +1325,7 @@ class Driver:
                     if str(exc) not in pending: raise
                     last_issue = str(exc)
                     return None
+                if failed_step is not None: diagnostic['sourceCardStep'] = failed_step
                 callback = getattr(self, 'card_diagnostic', None)
                 if callback is not None: callback(diagnostic)
             return None
@@ -1269,7 +1430,11 @@ def run(scope, ax, facts, driver_type=Driver):
     driver.chooser_progress = lambda value: facts.__setitem__('chooserProgress', value)
     driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
     facts['stage'] = 'TEMPORARY_INSTALL'
-    uuid = driver.install(); driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
+    uuid = driver.install()
+    if 'cardDiagnostic' in facts: facts['cardDiagnostic'].pop('sourceCardStep', None)
+    recheck = getattr(driver, 'recheck_source_anchored_card', None)
+    if recheck is not None: recheck()
+    driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
     facts['packageChannel'] = 'ABOUT_DEBUGGING_TEMPORARY_XPI'
     facts['stage'] = 'OWNED_LISTING'
     driver.goto(LISTING)
@@ -1331,7 +1496,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
     'CHOOSER_LOC_BEFORE_TEXT','CHOOSER_LOC_BEFORE_COUNT','CHOOSER_LOC_BEFORE_NONEMPTY','CHOOSER_LOC_BEFORE_SELECTION',
     'CHOOSER_LOC_AFTER_TEXT','CHOOSER_LOC_AFTER_COUNT','CHOOSER_LOC_AFTER_READ',
-    'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
+    'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
