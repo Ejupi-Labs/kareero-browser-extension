@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Owned Firefox action-popup verification; no browser is launched here."""
 import json
+import ctypes
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -111,6 +112,78 @@ def stable_profile_uuid(profile):
             return profile_uuid_from_bytes(raw)
         finally:os.close(directory)
     except (OSError,ValueError,TypeError):raise Stop('PROFILE_UUID_UNAVAILABLE') from None
+
+
+class NativePointer:
+    """Strict root-to-owned-client leaf proof on the existing X display."""
+    def __init__(self, display, window):
+        self.display_name=display;self.window=int(window);self.display=None;self.lib=None;self.error=False;self.handler_installed=False
+
+    def __enter__(self):
+        try:
+            lib=ctypes.CDLL('libX11.so.6');P=ctypes.c_void_p;W=ctypes.c_ulong;I=ctypes.c_int
+            lib.XOpenDisplay.argtypes=[ctypes.c_char_p];lib.XOpenDisplay.restype=P
+            lib.XDefaultRootWindow.argtypes=[P];lib.XDefaultRootWindow.restype=W
+            lib.XTranslateCoordinates.argtypes=[P,W,W,I,I,ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(W)];lib.XTranslateCoordinates.restype=I
+            lib.XQueryPointer.argtypes=[P,W,ctypes.POINTER(W),ctypes.POINTER(W),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(ctypes.c_uint)];lib.XQueryPointer.restype=I
+            lib.XSync.argtypes=[P,I];lib.XSync.restype=I
+            lib.XCloseDisplay.argtypes=[P];lib.XCloseDisplay.restype=I
+            lib.XSetErrorHandler.argtypes=[P];lib.XSetErrorHandler.restype=P
+            display=lib.XOpenDisplay(self.display_name.encode('ascii'))
+            need(bool(display),'POINTER_NATIVE_UNAVAILABLE')
+            self.lib=lib;self.display=display
+            handler_type=ctypes.CFUNCTYPE(I,P,P)
+            def on_error(_display,_event):self.error=True;return 0
+            self.handler=handler_type(on_error);self.old_handler=lib.XSetErrorHandler(ctypes.cast(self.handler,P));self.handler_installed=True
+            self.root=lib.XDefaultRootWindow(display)
+            need(bool(self.root),'POINTER_NATIVE_UNAVAILABLE')
+            return self
+        except Stop:
+            if self.display:self.__exit__(None,None,None)
+            raise
+        except Exception:
+            if self.display:self.__exit__(None,None,None)
+            raise Stop('POINTER_NATIVE_UNAVAILABLE') from None
+
+    def __exit__(self, *_):
+        if self.display:
+            try:
+                self.lib.XSync(self.display,0)
+            finally:
+                try:
+                    if self.handler_installed:self.lib.XSetErrorHandler(self.old_handler)
+                finally:
+                    self.lib.XCloseDisplay(self.display);self.display=None
+
+    def path(self,x,y):
+        I,W=ctypes.c_int,ctypes.c_ulong;path=[];dest=self.root
+        for _ in range(16):
+            dx,dy,child=I(),I(),W();self.error=False
+            ok=self.lib.XTranslateCoordinates(self.display,self.root,dest,x,y,ctypes.byref(dx),ctypes.byref(dy),ctypes.byref(child))
+            self.lib.XSync(self.display,0)
+            need(bool(ok) and not self.error,'POINTER_NATIVE_UNAVAILABLE')
+            if child.value==0:break
+            need(child.value not in path and child.value != self.root,'POINTER_HIT_UNAVAILABLE')
+            path.append(child.value);dest=child.value
+        else:raise Stop('POINTER_HIT_UNAVAILABLE')
+        need(bool(path) and path[-1]==self.window,'POINTER_HIT_UNAVAILABLE')
+        return tuple(path)
+
+    def pointer(self):
+        I,W=ctypes.c_int,ctypes.c_ulong;root,child=W(),W();rx,ry,wx,wy=I(),I(),I(),I();mask=ctypes.c_uint();self.error=False
+        ok=self.lib.XQueryPointer(self.display,self.root,ctypes.byref(root),ctypes.byref(child),ctypes.byref(rx),ctypes.byref(ry),ctypes.byref(wx),ctypes.byref(wy),ctypes.byref(mask))
+        self.lib.XSync(self.display,0)
+        need(bool(ok) and not self.error and root.value==self.root,'POINTER_NATIVE_UNAVAILABLE')
+        need((mask.value & 0x1fff)==0,'POINTER_HIT_UNAVAILABLE')
+        return rx.value,ry.value,child.value
+
+    def before_move(self,x,y):
+        px,py,_=self.pointer() # Reject held buttons/modifiers before any pointer input.
+        return self.path(x,y),(px,py)
+
+    def after_move(self,x,y,path):
+        px,py,child=self.pointer()
+        need((px,py)==(x,y) and bool(path) and child==path[0] and self.path(x,y)==path,'POINTER_HIT_UNAVAILABLE')
 
 
 def checked_xpi(path):
@@ -1842,6 +1915,111 @@ class Driver:
         self.expected_uuid=value;self.expected_window=original_window
         return value
 
+    def bind_pointer_listing(self):
+        listing=self.document(LISTING)
+        need(listing is not None and listing[1]==self.expected_window and
+             self.bound_window()==self.expected_window and
+             len(self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0]))==1,
+             'OWNED_LISTING_UNAVAILABLE')
+        self.pointer_listing=listing
+        self.assert_pointer_listing()
+
+    def assert_pointer_listing(self):
+        listing=getattr(self,'pointer_listing',None)
+        need(listing is not None and listing[1]==self.expected_window and
+             self.bound_window()==self.expected_window and self.document(LISTING)==listing and
+             len(self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0]))==1 and
+             self.document(LISTING)==listing and self.bound_window()==self.expected_window, 'OWNED_LISTING_UNAVAILABLE')
+
+    def pointer_target(self, kind, bound=None):
+        try:
+            self.assert_pointer_listing()
+            result=self._pointer_target(kind,bound)
+            self.assert_pointer_listing()
+            return result
+        except Stop:raise
+        except Exception:raise Stop('POINTER_AX_UNAVAILABLE') from None
+
+    def _pointer_target(self, kind, bound=None):
+        """Find one visible owned target and its native-accessible hit."""
+        window=self.bound_window();need(window==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        if kind in ('EXTENSIONS','PRIMARY'):
+            roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
+            names={'Extensions'} if kind=='EXTENSIONS' else {identity.EXTENSION_NAME}
+            found=self.matching(names,roles)
+            need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
+            need(self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
+            if kind=='PRIMARY':need(primary_action(node.get_name()) and self.chrome_panel(node),'POINTER_TARGET_UNAVAILABLE')
+            self.chrome_source(node,kind=='PRIMARY')
+        elif kind=='READ':
+            need(bound is not None and bound[1]==window and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            found=self.matching({'Read this listing'},{self.ax.Role.PUSH_BUTTON},root=bound[0])
+            need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
+            need(self.document_ancestor(node)==bound[0] and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
+        else:raise Stop('POINTER_TARGET_UNAVAILABLE')
+        need(hasattr(self.ax,'StateType') and hasattr(self.ax.StateType,'SENSITIVE') and hasattr(self.ax.StateType,'ENABLED'),'POINTER_AX_UNAVAILABLE')
+        state=node.get_state_set()
+        need(state is not None and state.contains(self.ax.StateType.SENSITIVE) and state.contains(self.ax.StateType.ENABLED),'POINTER_TARGET_UNAVAILABLE')
+        r=self.rect(node);box=(r.x,r.y,r.width,r.height);client=address_client_geometry(window)
+        x,y,w,h=box;cx,cy,cw,ch=client
+        need(w>=4 and h>=4 and cx<=x and cy<=y and x+w<=cx+cw and y+h<=cy+ch,'POINTER_HIT_UNAVAILABLE')
+        point=(x+w//2,y+h//2)
+        path=[];frame=None
+        for entry in self.ancestors(node):
+            need(self.shown(entry),'POINTER_AX_UNAVAILABLE');path.append(entry)
+            if entry.get_role()==self.ax.Role.FRAME:
+                frame=entry;break
+            parent=entry.get_parent();need(parent is not None,'POINTER_AX_UNAVAILABLE')
+            count=parent.get_child_count();need(type(count) is int and 0<=count<=512 and sum(1 for i in range(count) if parent.get_child_at_index(i)==entry)==1,'POINTER_AX_UNAVAILABLE')
+        need(frame is not None and self.matches_window(frame,window) and hasattr(self.ax,'Component'),'POINTER_AX_UNAVAILABLE')
+        current=frame;current_index=len(path)-1
+        while current != node:
+            interface=current.get_component_iface();need(interface is not None,'POINTER_AX_UNAVAILABLE')
+            try:hit=self.ax.Component.get_accessible_at_point(interface,point[0],point[1],self.ax.CoordType.SCREEN)
+            except Exception:raise Stop('POINTER_AX_UNAVAILABLE') from None
+            need(hit is not None and hit in path,'POINTER_AX_UNAVAILABLE')
+            index=path.index(hit);need(index<current_index,'POINTER_AX_UNAVAILABLE')
+            current=hit;current_index=index
+        need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+        return (node,window,box,client,tuple(path),point)
+
+    def pointer_click(self, kind, bound=None):
+        snapshot=self.pointer_target(kind,bound);node,window,box,client,ancestors,(x,y)=snapshot
+        need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        with NativePointer(self.scope['display'],window) as native_pointer:
+            path,position=native_pointer.before_move(x,y)
+            need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+            self.mark_pointer_progress(kind+'_BOUND')
+            if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
+            native_pointer.after_move(x,y,path)
+            need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+            need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+            need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+            need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+            self.assert_pointer_listing()
+            native_pointer.after_move(x,y,path)
+            native(['click','1'])
+        self.mark_pointer_progress(kind+'_CLICK_RETURNED')
+
+    def mark_pointer_progress(self, value):
+        callback=getattr(self,'pointer_progress',None)
+        if callback is not None:callback(value)
+
+    def pointer_open_popup(self):
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        need(not self.documents(self.popup_uri),'POPUP_PREEXISTING_UNAVAILABLE')
+        self.pointer_click('EXTENSIONS')
+        self.pointer_click('PRIMARY')
+        observed=self.await_value(self.popup,'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        need(self.bound_profile_uuid()==self.expected_uuid and self.popup()==observed,'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        self.mark_pointer_progress('POPUP_ORIGIN_BOUND')
+        return observed
+
     def open_popup(self):
         need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_profile_uuid()==self.expected_uuid, 'PROFILE_UUID_UNAVAILABLE')
@@ -1887,6 +2065,7 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     need(variant in ('keyboard','pointer'),'EXPLICIT_LINUX_SCOPE_REQUIRED')
     facts['inputVariant']=variant.upper()
     driver = driver_type(scope, ax)
+    driver.pointer_progress=lambda value: facts.__setitem__('pointerProgress',value)
     driver.popup_phase='FIRST'
     driver.popup_progress=lambda value: facts.__setitem__('firstPopupProgress' if driver.popup_phase=='FIRST' else 'reopenPopupProgress',value)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
@@ -1910,8 +2089,25 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     driver.goto(LISTING)
     driver.await_value(lambda: driver.listing_returned(), 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
-    # No pointer input without a separately qualified topmost X11 hit witness.
-    if variant=='pointer':raise Stop('POINTER_HIT_UNAVAILABLE')
+    if variant=='pointer':
+        driver.bind_pointer_listing()
+        active=driver.pointer_open_popup()
+        if 'installEvidence' in facts:facts['installEvidence']['popupOrigin']='NAMED_POPUP_MATCH'
+        names=driver.text(active[0])
+        need('Listing preview' in names and TITLE not in names and EXCERPT not in names,'INITIAL_POPUP_UNAVAILABLE')
+        need(driver.popup()==active,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        facts['pointerInitialPreview']='EMPTY_OBSERVED';driver.pointer_progress('INITIAL_EMPTY_OBSERVED')
+        facts['stage']='POINTER_READ'
+        driver.pointer_click('READ',active)
+        required={TITLE,EXCERPT,LISTING,'Odoo Recruitment · Job 1','Employer not identified on this listing.','Read at'}
+        def pointer_preview():
+            if driver.popup()!=active:return None
+            values=driver.text(active[0])
+            return required.issubset(values) and any(UTC_READ.fullmatch(item) for item in values) and driver.popup()==active
+        driver.await_value(pointer_preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=8)
+        facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED';driver.pointer_progress('PREVIEW_OBSERVED')
+        # The pointer journey does not establish the separate keyboard journey.
+        raise Stop('POINTER_PREVIEW_ONLY')
     first = driver.open_popup()
     if 'installEvidence' in facts: facts['installEvidence']['popupOrigin']='NAMED_POPUP_MATCH'
     driver.read_focus(first); driver.popup_progress('READ_FOCUSED')
@@ -1978,7 +2174,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
-    'POINTER_HIT_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
+    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
 

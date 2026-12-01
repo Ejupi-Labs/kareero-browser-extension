@@ -1,4 +1,5 @@
 """Draft owned Firefox session. Outer cgroup and package custody remain mandatory."""
+import ctypes
 import hashlib
 import json
 import os
@@ -36,7 +37,7 @@ import firefox_identity as identity
 
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 DISPLAY = ':83'
-STAGES = {'PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'}
+STAGES = {'PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','POINTER_READ','KEYBOARD_REOPEN_AND_READ','COMPLETE'}
 FACTS = {'packageChannel':'ABOUT_DEBUGGING_TEMPORARY_XPI','initialPreview':'EMPTY_OBSERVED',
          'firstEscape':'LISTING_CONTEXT_OBSERVED','keyboardOpen':'NAMED_ACTION_AND_POPUP_OBSERVED',
          'readFocus':'NAMED_FOCUS_OBSERVED','readEnter':'NATIVE_DISPATCH_RETURNED',
@@ -56,6 +57,7 @@ REASONS = {'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILA
     'TEMPORARY_CARD_RECHECK_UNAVAILABLE',
     'CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
     'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
+    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
     'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
@@ -208,6 +210,37 @@ def project_card_diagnostic(value):
 
 
 POPUP_STEPS=('EXTENSIONS_FOCUSED','EXTENSIONS_ACTIVATION_RETURNED','PRIMARY_FOCUSED','PRIMARY_ACTIVATION_RETURNED','POPUP_ORIGIN_BOUND','READ_FOCUSED','READ_ACTIVATION_RETURNED','ESCAPE_DISPATCHED')
+POINTER_STEPS=('EXTENSIONS_BOUND','EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','PRIMARY_CLICK_RETURNED','POPUP_ORIGIN_BOUND','INITIAL_EMPTY_OBSERVED','READ_BOUND','READ_CLICK_RETURNED','PREVIEW_OBSERVED')
+
+
+def pointer_progress_valid(value,stage,origin):
+    if value.get('inputVariant')!='POINTER' or value.get('outcome')!='INCOMPLETE':return False
+    if any(k in value for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
+    progress=value.get('pointerProgress')
+    if 'pointerProgress' in value and (type(progress) is not str or progress not in POINTER_STEPS):return False
+    n=0 if progress is None else POINTER_STEPS.index(progress)+1
+    if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and n!=0:return False
+    if stage=='FIRST_TOOLBAR_OPEN' and n>6:return False
+    if stage=='POINTER_READ' and n<6:return False
+    if stage not in ('TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','POINTER_READ'):return False
+    if (origin=='NAMED_POPUP_MATCH')!=(n>=5):return False
+    if (value.get('pointerInitialPreview')=='EMPTY_OBSERVED')!=(n>=6):return False
+    if (value.get('pointerPreview')=='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED')!=(n==9):return False
+    if ('pointerInitialPreview' in value and value['pointerInitialPreview']!='EMPTY_OBSERVED') or ('pointerPreview' in value and value['pointerPreview']!='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'):return False
+    if (value.get('reason')=='POINTER_PREVIEW_ONLY')!=(n==9):return False
+    if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ') and value.get('reason')=='NAMED_KEY_FOCUS_UNAVAILABLE':return False
+    if value.get('reason')=='INITIAL_POPUP_UNAVAILABLE' and (stage!='FIRST_TOOLBAR_OPEN' or progress!='POPUP_ORIGIN_BOUND'):return False
+    if value.get('reason')=='PREVIEW_FIELDS_UNAVAILABLE' and (stage!='POINTER_READ' or progress!='READ_CLICK_RETURNED'):return False
+    if value.get('reason')=='TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE' and (stage!='FIRST_TOOLBAR_OPEN' or progress!='PRIMARY_CLICK_RETURNED'):return False
+    return True
+
+
+def pointer_preview_qualified(value):
+    if type(value) is not dict or value.get('stage')!='POINTER_READ':return False
+    evidence=project_install_evidence(value,value.get('stage'))
+    return (evidence is not None and evidence['after']=='ACTIVE_MATCH' and evidence['popupOrigin']=='NAMED_POPUP_MATCH'
+            and value.get('stage')=='POINTER_READ' and pointer_progress_valid(value,'POINTER_READ','NAMED_POPUP_MATCH')
+            and value.get('pointerProgress')=='PREVIEW_OBSERVED')
 
 
 def popup_progress_valid(value,stage,origin):
@@ -215,6 +248,8 @@ def popup_progress_valid(value,stage,origin):
     later=any(k in value for k in tuple(FACTS)[1:])
     reason=value.get('reason')
     if any(k in value and value[k] is None for k in ('firstPopupProgress','reopenPopupProgress')):return False
+    if value.get('inputVariant')=='POINTER':return pointer_progress_valid(value,stage,origin)
+    if any(k in value for k in ('pointerProgress','pointerInitialPreview','pointerPreview')):return False
     if value.get('inputVariant')!='KEYBOARD':return first is None and reopen is None and not later and origin!='NAMED_POPUP_MATCH'
     if first is not None and (type(first) is not str or first not in POPUP_STEPS or first=='READ_ACTIVATION_RETURNED'):return False
     if reopen is not None and (type(reopen) is not str or reopen not in POPUP_STEPS):return False
@@ -269,7 +304,7 @@ def project_install_evidence(value,stage):
     if stage=='COMPLETE' and (value.get('outcome')!='READ_PREVIEW_OBSERVED' or 'reason' in value):return None
     if not popup_progress_valid(value,stage,origin):return None
     if stage!='TEMPORARY_INSTALL' and origin=='UNAVAILABLE':return None
-    if origin=='NAMED_POPUP_MATCH' and stage not in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'):return None
+    if origin=='NAMED_POPUP_MATCH' and stage not in ('FIRST_TOOLBAR_OPEN','POINTER_READ','KEYBOARD_REOPEN_AND_READ','COMPLETE'):return None
     if any(k in value for k in tuple(FACTS)[1:]) and origin!='NAMED_POPUP_MATCH':return None
     missing=False
     for key,expected in FACTS.items():
@@ -304,6 +339,10 @@ def project_driver(value):
             result['inputVariant']='KEYBOARD'
             for key in ('firstPopupProgress','reopenPopupProgress'):
                 if key in value:result[key]=value[key]
+        if evidence['after']=='ACTIVE_MATCH' and value.get('inputVariant')=='POINTER':
+            result['inputVariant']='POINTER'
+            for key in ('pointerProgress','pointerInitialPreview','pointerPreview'):
+                if key in value:result[key]=value[key]
     progress=qualified_install_progress(value,value['stage'])
     if progress is not None:result['installProgress']=progress
     if evidence is not None and evidence['after']=='ACTIVE_MATCH':
@@ -313,7 +352,7 @@ def project_driver(value):
         result['outcome']='READ_PREVIEW_OBSERVED'
     else:
         reason=value.get('reason')
-        result['reason']=reason if type(reason) is str and reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+        result['reason']=reason if type(reason) is str and reason in REASONS and (reason!='POINTER_PREVIEW_ONLY' or pointer_preview_qualified(value)) else 'DRIVER_RECEIPT_UNAVAILABLE'
     chooser=value.get('chooserProgress')
     if (value.get('outcome')=='INCOMPLETE' and value['stage']=='TEMPORARY_INSTALL'
             and progress=='CHOOSER_BOUND' and type(chooser) is str and chooser in ('CTRL_L_ENTERED','CTRL_L_DISPATCHED','LOCATION_WAIT_ENTERED','LOCATION_BOUND','LOCATION_RECHECK_ENTERED','LOCATION_RECHECK_BOUND','SELECT_ALL_ENTERED','SELECT_ALL_DISPATCHED','SELECTION_CHECK_1_ENTERED','SELECTION_CHECK_1_BOUND','SELECTION_CHECK_2_ENTERED','SELECTION_CHECK_2_BOUND','TYPE_ENTERED','TYPE_DISPATCHED','READBACK_ENTERED','READBACK_BOUND')):
@@ -361,7 +400,7 @@ SESSION_REASONS = {'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILA
     'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
     'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
     'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
-    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE',
+    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE',
     'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
 
 
@@ -382,11 +421,27 @@ def settle_driver_timeout(child, pidfd):
     raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN')
 
 
+def pointer_library_available():
+    try:ctypes.CDLL('libX11.so.6');return True
+    except OSError:return False
+
+
+def pointer_driver_receipt(code,raw,projected):
+    if code!=1 or type(raw) is not dict or raw.get('schema')!='kar17-firefox-journey-v1' or raw.get('outcome')!='INCOMPLETE' or projected.get('outcome')!='INCOMPLETE':return False
+    if any(k in raw for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
+    variant=raw.get('inputVariant')
+    return variant=='POINTER' or (variant is None and raw.get('stage')=='PREFLIGHT' and not any(k in raw for k in ('pointerProgress','pointerInitialPreview','pointerPreview')))
+
+
+def driver_argv(path,scope):
+    return ['/usr/bin/python3','-B',str(scope/'firefox-code'/'firefox-journey.py'),str(path),'--variant','pointer']
+
+
 def run_driver(path, scope, home, env):
     with tempfile.TemporaryFile(dir=home) as output:
         def limit_output():
             resource.setrlimit(resource.RLIMIT_FSIZE,(16384,16384))
-        child=subprocess.Popen(['/usr/bin/python3','-B',str(scope/'firefox-code'/'firefox-journey.py'),str(path)],env=env,
+        child=subprocess.Popen(driver_argv(path,scope),env=env,
              stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,close_fds=True,preexec_fn=limit_output)
         try:
             pidfd=os.pidfd_open(child.pid)
@@ -432,6 +487,8 @@ def main():
              and not (set(os.getgroups())-{gid}), 'ACCOUNT_UNAVAILABLE')
         need(re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}',str(scope)) is not None,'SCOPE_UNAVAILABLE')
         home=scope/'browser-home'
+        need(pointer_library_available(),'POINTER_LIBRARY_UNAVAILABLE')
+        facts['pointerLibrary']='LIBX11_LOADED'
         need(owned_bus(home,uid),'DBUS_PATH_UNAVAILABLE')
         facts['dbus']='OWNED_PATH_SOCKET'
         env=dict(os.environ)
@@ -482,8 +539,8 @@ def main():
             need(time.monotonic()<deadline,'OUTER_SCOPE_ATTESTATION_UNAVAILABLE');time.sleep(.1)
         facts.update(outerBinding='OWNER_SCOPE_VERIFIED',content='HOST_CONTENT_SECCOMP_2');facts['stage']='JOURNEY'
         driver_code,driver_output=run_driver(path,scope,home,env)
-        projected=project_driver(json.loads(driver_output,object_pairs_hook=unique_pairs))
-        if (driver_code==0)!=(projected['outcome']=='READ_PREVIEW_OBSERVED'):
+        raw=json.loads(driver_output,object_pairs_hook=unique_pairs);projected=project_driver(raw)
+        if not pointer_driver_receipt(driver_code,raw,projected):
             projected={'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
         facts['journey']=projected
         request=home/'post-attestation-request';fd=os.open(request,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
@@ -494,8 +551,8 @@ def main():
             need(time.monotonic()<deadline,'FIREFOX_RECHECK_UNAVAILABLE');time.sleep(.1)
         facts['contentAfter']='HOST_CONTENT_SECCOMP_2'
         need(xpi_binding(xpi,uid)==xpi_before,'XPI_RECHECK_UNAVAILABLE')
-        need(projected['outcome']=='READ_PREVIEW_OBSERVED','JOURNEY_INCOMPLETE')
-        facts.update(stage='HANDOFF',outcome='JOURNEY_OBSERVED_CLEANUP_PENDING')
+        need(pointer_preview_qualified(projected),'JOURNEY_INCOMPLETE')
+        facts.update(stage='HANDOFF',outcome='POINTER_PREVIEW_CLEANUP_PENDING')
     except common.Stop as exc:
         reason=str(exc)
         facts['reason']=reason if reason in SESSION_REASONS else 'SESSION_UNAVAILABLE'
@@ -513,7 +570,7 @@ def main():
         write_receipt(scope,uid,facts)
     except (OSError,ValueError,TypeError,common.Stop):
         return 1
-    return 0 if facts['outcome']=='JOURNEY_OBSERVED_CLEANUP_PENDING' and facts['cleanup']=='DIRECT_CHILDREN_JOINED' else 1
+    return 0 if facts['outcome']=='POINTER_PREVIEW_CLEANUP_PENDING' and facts['cleanup']=='DIRECT_CHILDREN_JOINED' else 1
 
 
 if __name__=='__main__':sys.exit(main())
