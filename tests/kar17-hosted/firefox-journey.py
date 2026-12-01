@@ -17,6 +17,7 @@ except Exception:
 SCOPE_KEYS = frozenset({'firefoxPid', 'profileDir', 'xpiPath', 'display', 'xauthority', 'binaryPath'})
 XDO = '/usr/bin/xdotool'
 XPROP = '/usr/bin/xprop'
+XWININFO = '/usr/bin/xwininfo'
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
@@ -163,6 +164,34 @@ def address_geometry(client, frame, target, toolbar, extents=None):
         a,b,c,d=inner; e,f,g,h=outer
         return e <= a and f <= b and a+c <= e+g and b+d <= f+h
     return inside(target, toolbar) and inside(toolbar, client)
+
+
+def address_client_geometry(window):
+    """Parse bounded C-locale client geometry without retaining the window title."""
+    need(type(window) is str and window.isascii() and window.isdecimal() and int(window) > 0,
+         'ADDRESS_GEOMETRY_UNAVAILABLE')
+    try:
+        child = subprocess.run([XWININFO, '-id', window], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, check=False, timeout=2,
+                               env={**os.environ, 'LC_ALL':'C'})
+        need(child.returncode == 0 and len(child.stdout) <= 8192, 'ADDRESS_GEOMETRY_UNAVAILABLE')
+        output = child.stdout.decode('utf-8', 'strict')
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        raise Stop('ADDRESS_GEOMETRY_UNAVAILABLE') from exc
+    ids = re.findall(r'^xwininfo: Window id: (0x[0-9a-fA-F]{1,16})(?=\s|$)', output, re.MULTILINE)
+    need(len(ids) == 1 and int(ids[0], 16) == int(window), 'ADDRESS_GEOMETRY_UNAVAILABLE')
+    values = []
+    for key in ('Absolute upper-left X', 'Absolute upper-left Y', 'Width', 'Height', 'Border width'):
+        hits = re.findall(r'^\s*' + re.escape(key) + r':\s*(-?[0-9]{1,6})\s*$', output, re.MULTILINE)
+        need(len(hits) == 1, 'ADDRESS_GEOMETRY_UNAVAILABLE')
+        values.append(int(hits[0]))
+    x, y, width, height, border = values
+    visibility = re.findall(r'^\s*Map State:\s*(\S+)\s*$', output, re.MULTILINE)
+    # xwininfo's absolute corner includes the client border; dimensions do not.
+    need(len(visibility) == 1 and visibility[0] == 'IsViewable' and 0 <= border <= 256
+         and 0 <= x + border <= 8192 and 0 <= y + border <= 8192
+         and 0 < width <= 8192 and 0 < height <= 8192, 'ADDRESS_GEOMETRY_UNAVAILABLE')
+    return (x + border, y + border, width, height)
 
 
 def frame_extents(window):
@@ -382,18 +411,10 @@ class Driver:
                   and n.get_state_set().contains(self.ax.StateType.ACTIVE)]
         need(len(toolbars) == 1 and len(frames) == 1 and chain.index(toolbars[0]) < chain.index(frames[0]),
              'ADDRESS_FRAME_UNAVAILABLE')
-        fields = {}
-        for line in native(['getwindowgeometry', '--shell', window]).splitlines():
-            match = re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line)
-            if match:
-                need(match[1] not in fields, 'ADDRESS_GEOMETRY_UNAVAILABLE')
-                fields[match[1]] = int(match[2])
-        need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
-             and fields['WINDOW'] == int(window), 'ADDRESS_GEOMETRY_UNAVAILABLE')
+        client = address_client_geometry(window)
         def box(n):
             r=self.rect(n)
             return (r.x,r.y,r.width,r.height)
-        client=(fields['X'], fields['Y'], fields['WIDTH'], fields['HEIGHT'])
         try: frame, target, toolbar = box(frames[0]), box(node), box(toolbars[0])
         except Stop as exc: raise Stop('ADDRESS_GEOMETRY_UNAVAILABLE') from exc
         exact = address_geometry(client, frame, target, toolbar)

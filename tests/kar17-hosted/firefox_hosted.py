@@ -133,7 +133,7 @@ PINS={
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
     'firefox_session.py': 'cb1c5dc11c1382063023c4647e6acc79109c2c443fa7cc3b2cf7101d6c199ec6',
-    'firefox-journey.py': '04c13de48270a86c6d8c00f61d270319826af3df462eff691ba42b3449375a4c',
+    'firefox-journey.py': '5e1fc7469029b4611d2a720914206c210fbdf96b06bf4531fb2b2b3c5b93796e',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
