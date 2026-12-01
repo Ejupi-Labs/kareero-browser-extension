@@ -12,6 +12,8 @@ import time
 
 CHROME = '/opt/google/chrome/chrome'
 XDO = '/usr/bin/xdotool'
+XPROP = '/usr/bin/xprop'
+FOLDER_TITLE = 'Select the extension directory.'
 EXTENSION = 'Kareero Listing Preview'
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
@@ -63,11 +65,19 @@ def checked_scope(path):
     return scope
 
 
-def native(args, *, seconds=2):
-    child = subprocess.run([XDO, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+def native(args, *, seconds=2, executable=XDO):
+    child = subprocess.run([executable, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            check=False, timeout=seconds)
     need(child.returncode == 0 and len(child.stdout) <= 1024, 'NATIVE_INPUT_UNAVAILABLE')
     return child.stdout.decode('utf-8', 'strict').strip()
+
+
+def is_folder_transient(parent, properties):
+    lines = properties.splitlines()
+    if len(lines) != 2 or lines[1] != '_NET_WM_WINDOW_TYPE = _NET_WM_WINDOW_TYPE_DIALOG':
+        return False
+    transient = re.fullmatch(r'WM_TRANSIENT_FOR: window id # (0x[0-9a-fA-F]{1,8})', lines[0])
+    return transient is not None and int(transient[1], 16) == int(parent)
 
 
 def process_start(pid, profile):
@@ -105,8 +115,9 @@ class Driver:
         need(window is None or actual == window, 'FOREGROUND_CHROME_CHANGED')
         native(['key', '--clearmodifiers', key])
 
-    def type_text(self, text):
-        self.bound_window()
+    def type_text(self, text, *, window=None):
+        actual = self.bound_window()
+        need(window is None or actual == window, 'FOREGROUND_CHROME_CHANGED')
         native(['type', '--clearmodifiers', '--', text], seconds=5)
 
     def shown(self, node):
@@ -185,9 +196,25 @@ class Driver:
     def click_install(self, names, roles):
         found = self.await_value(lambda: self.matching(names, roles), 'INSTALL_CONTROL_UNAVAILABLE')
         need(len(found) == 1, 'INSTALL_CONTROL_AMBIGUOUS')
-        self.bound_window()
+        window = self.bound_window()
         rect = self.native_rect(found[0])
+        need(self.bound_window() == window, 'FOREGROUND_CHROME_CHANGED')
         native(['mousemove', '--sync', str(rect.x + rect.width // 2), str(rect.y + rect.height // 2), 'click', '1'])
+        return window
+
+    def owned_folder_chooser(self, parent):
+        try:
+            window = self.bound_window()
+            if window == parent or native(['getwindowname', window]) != FOLDER_TITLE:
+                return None
+            properties = native(['-notype', '-id', window, 'WM_TRANSIENT_FOR', '_NET_WM_WINDOW_TYPE'],
+                                executable=XPROP)
+            if is_folder_transient(parent, properties) and self.bound_window() == window:
+                return window
+        except Stop as exc:
+            if str(exc) != 'FOREGROUND_CHROME_UNAVAILABLE':
+                raise
+        return None
 
     def goto(self, url):
         self.key('ctrl+l')
@@ -210,8 +237,9 @@ class Driver:
         need(len(identifiers) <= 1, 'INSTALLED_ID_AMBIGUOUS')
         return next(iter(identifiers), None)
 
-    def install(self):
+    def install(self, facts):
         self.goto('chrome://extensions/')
+        need(self.installed_id() is None, 'PREEXISTING_EXTENSION_UNAVAILABLE')
         toggle_roles = {self.ax.Role.TOGGLE_BUTTON, self.ax.Role.CHECK_BOX}
         if switch := getattr(self.ax.Role, 'SWITCH', None):
             toggle_roles.add(switch)
@@ -220,15 +248,14 @@ class Driver:
         need(len(toggle) == 1, 'INSTALL_CONTROL_AMBIGUOUS')
         if not toggle[0].get_state_set().contains(self.ax.StateType.CHECKED):
             self.click_install({'Developer mode'}, toggle_roles)
-        self.click_install({'Load unpacked'}, {self.ax.Role.PUSH_BUTTON})
-        self.await_value(lambda: self.matching({'Select the extension directory.', 'Select the extension directory',
-                                                'Select Folder'}, {self.ax.Role.FILE_CHOOSER, self.ax.Role.DIALOG}),
-                         'FOLDER_CHOOSER_UNAVAILABLE')
-        self.key('ctrl+l')
-        self.await_value(lambda: self.selected({'Location', 'Location:', ''}, {self.ax.Role.ENTRY, self.ax.Role.TEXT}),
-                         'FOLDER_LOCATION_FOCUS_UNAVAILABLE')
-        self.type_text(self.scope['extensionDir'])
-        self.key('Return')
+        parent = self.click_install({'Load unpacked'}, {self.ax.Role.PUSH_BUTTON})
+        chooser = self.await_value(lambda: self.owned_folder_chooser(parent), 'FOLDER_CHOOSER_UNAVAILABLE', seconds=8)
+        facts['nativeFolderChooser'] = 'SAME_CHROME_X11_TRANSIENT_OBSERVED'
+        self.key('ctrl+l', window=chooser)
+        need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
+        self.type_text(self.scope['extensionDir'], window=chooser)
+        need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
+        self.key('Return', window=chooser)
         return self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=8)
 
     def ancestors(self, node):
@@ -332,7 +359,7 @@ def run(scope, ax, facts):
     driver.await_owned_accessibility()
     facts['browserAccessibility'] = 'OWNED_APPLICATION_OBSERVED'
     facts['stage'] = 'LOAD_UNPACKED'
-    identifier = driver.install()
+    identifier = driver.install(facts)
     driver.popup_uri = 'chrome-extension://' + identifier + '/popup.html'
     # This fixture ID is scoped to the run; the outer receipt may omit it.
     facts['installedExtensionId'] = identifier
