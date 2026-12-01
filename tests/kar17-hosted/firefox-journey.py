@@ -322,23 +322,11 @@ class Driver:
                 continue
             try: r = self.rect(parent)
             except Stop: continue
-            if role == self.ax.Role.DIALOG:
-                # Preserve the existing native chooser's geometry contract.
-                geometry = native(['getwindowgeometry', '--shell', window]); fields = {}
-                for line in geometry.splitlines():
-                    if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
-                        fields[match[1]] = int(match[2])
-                need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
-                     and fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
-                if all(abs(a - b) <= 2 for a, b in ((r.x, fields['X']), (r.y, fields['Y']),
-                                                      (r.width, fields['WIDTH']), (r.height, fields['HEIGHT']))):
-                    return True
-            else:
-                try: client = address_client_geometry(window)
-                except Stop as exc: raise Stop('NATIVE_GEOMETRY_UNAVAILABLE') from exc
-                frame = (r.x, r.y, r.width, r.height)
-                if address_geometry(client, frame, client, client): return True
-                if address_geometry(client, frame, client, client, frame_extents(window)): return True
+            try: client = address_client_geometry(window)
+            except Stop as exc: raise Stop('NATIVE_GEOMETRY_UNAVAILABLE') from exc
+            frame = (r.x, r.y, r.width, r.height)
+            if address_geometry(client, frame, client, client): return True
+            if address_geometry(client, frame, client, client, frame_extents(window)): return True
         return False
 
     def matching(self, names, roles, root=None):
@@ -622,6 +610,56 @@ class Driver:
             if str(exc) not in names: raise
             raise Stop('DEBUG_' + phase + '_' + names[str(exc)]) from exc
 
+    def owned_chooser(self, parent_window, parent_title):
+        roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
+        try: window = self.bound_window()
+        except Stop as exc:
+            if str(exc) not in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): raise
+            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
+        found = self.matching(chooser_names(parent_title), roles)
+        if not found: return None
+        need(len(found) == 1 and window != parent_window, 'CHOOSER_OWNERSHIP_UNAVAILABLE')
+        dialog = found[0]
+        try: matches = self.matches_window(dialog, window)
+        except Stop as exc:
+            if str(exc) != 'NATIVE_GEOMETRY_UNAVAILABLE': raise
+            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
+        try: current_window = self.bound_window()
+        except Stop as exc:
+            if str(exc) not in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): raise
+            raise Stop('CHOOSER_OWNERSHIP_UNAVAILABLE') from exc
+        need(dialog.get_process_id() == self.pid and matches
+             and dialog.get_state_set().contains(self.ax.StateType.MODAL)
+             and transient_for(window, parent_window) and current_window == window,
+             'CHOOSER_OWNERSHIP_UNAVAILABLE')
+        return dialog, window
+
+    def chooser_location(self, dialog, window, parent_window, parent_title, names, expected=None):
+        try:
+            if self.owned_chooser(parent_window, parent_title) != (dialog, window): return None
+            roles = {self.ax.Role.ENTRY, self.ax.Role.TEXT}
+            selected = self.selected(names, roles)
+            if selected is None or (expected is not None and selected != expected): return None
+            if selected.get_process_id() != self.pid or not picker_location_owned(
+                    selected, selected, dialog, self.ancestors(selected), window, self.bound_window(),
+                    transient_for(window, parent_window)):
+                return None
+            item, body = self.rect(selected), self.rect(dialog)
+            client = address_client_geometry(window)
+            def contains(outer, inner):
+                x,y,w,h=outer
+                return x <= inner.x and y <= inner.y and inner.x+inner.width <= x+w and inner.y+inner.height <= y+h
+            if not contains((body.x,body.y,body.width,body.height), item) or not contains(client, item): return None
+            if self.owned_chooser(parent_window, parent_title) != (dialog, window): return None
+            if self.selected(names, roles) != selected or self.bound_window() != window: return None
+            return selected
+        except Stop as exc:
+            if str(exc) in ('CHOOSER_OWNERSHIP_UNAVAILABLE', 'FOREGROUND_FIREFOX_UNAVAILABLE',
+                            'FOREGROUND_FIREFOX_CHANGED', 'ADDRESS_GEOMETRY_UNAVAILABLE',
+                            'ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
+                return None
+            raise
+
     def install(self):
         self.goto('about:debugging')
         debug_uri, debug = self.await_value(lambda: self.debugging_checked('INITIAL'), 'DEBUG_INITIAL_MISSING')
@@ -633,28 +671,22 @@ class Driver:
         button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         parent_window = button[1]
         need(self.bound_window() == parent_window, 'FOREGROUND_FIREFOX_CHANGED')
-        parent_title = native(['getwindowname', parent_window])
-        need(bool(parent_title) and len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title),
-             'NATIVE_CHOOSER_UNAVAILABLE')
+        try: parent_title = native(['getwindowname', parent_window])
+        except Stop as exc: raise Stop('CHOOSER_PARENT_TITLE_UNAVAILABLE') from exc
+        need(bool(parent_title) and len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title)
+             and self.bound_window() == parent_window, 'CHOOSER_PARENT_TITLE_UNAVAILABLE')
         self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
-        chooser_roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
-        def chooser():
-            w = self.bound_window()
-            names = chooser_names(parent_title)
-            found = self.matching(names, chooser_roles)
-            if len(found) != 1 or w == parent_window or not self.matches_window(found[0], w): return None
-            if not found[0].get_state_set().contains(self.ax.StateType.MODAL): return None
-            if not transient_for(w, parent_window): return None
-            return (found[0], w)
-        dialog, window = self.await_value(chooser, 'NATIVE_CHOOSER_UNAVAILABLE')
+        dialog, window = self.await_value(lambda: self.owned_chooser(parent_window, parent_title), 'CHOOSER_NOT_OBSERVED')
         self.key('ctrl+l', window=window)
-        location_names, location_roles = {'Location', 'Location:'}, {self.ax.Role.ENTRY, self.ax.Role.TEXT}
-        location = self.focus(location_names, location_roles)
-        need(location[1] == window and picker_location_owned(location[0], self.selected(location_names, location_roles), dialog,
-             self.ancestors(location[0]), window, self.bound_window(), transient_for(window, parent_window)), 'NATIVE_CHOOSER_UNAVAILABLE')
+        location_names = {'Location', 'Location:'}
+        location = self.await_value(lambda: self.chooser_location(dialog, window, parent_window, parent_title, location_names),
+                                    'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
+        need(self.chooser_location(dialog, window, parent_window, parent_title, location_names, location) == location,
+             'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
         self.type_text(self.scope['xpiPath'], window)
-        need(picker_location_owned(location[0], self.selected(location_names | {self.scope['xpiPath']}, location_roles), dialog,
-             self.ancestors(location[0]), window, self.bound_window(), transient_for(window, parent_window)), 'NATIVE_CHOOSER_UNAVAILABLE')
+        need(self.chooser_location(dialog, window, parent_window, parent_title,
+                                   location_names | {self.scope['xpiPath']}, location) == location,
+             'CHOOSER_LOCATION_AFTER_UNAVAILABLE')
         self.key('Return', window=window)
         def card():
             observed = self.debugging_checked('SELECTED')
@@ -742,7 +774,9 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'DEBUG_INITIAL_MISSING','DEBUG_INITIAL_DUPLICATE','DEBUG_INITIAL_AX_UNAVAILABLE','DEBUG_INITIAL_FRAME_MISMATCH','DEBUG_INITIAL_REPLACED',
     'DEBUG_SELECTED_MISSING','DEBUG_SELECTED_DUPLICATE','DEBUG_SELECTED_AX_UNAVAILABLE','DEBUG_SELECTED_FRAME_MISMATCH','DEBUG_SELECTED_REPLACED',
     'TOOLBAR_BINDING_UNAVAILABLE',
-    'NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
+    'NATIVE_CHOOSER_UNAVAILABLE','CHOOSER_PARENT_TITLE_UNAVAILABLE','CHOOSER_NOT_OBSERVED',
+    'CHOOSER_OWNERSHIP_UNAVAILABLE','CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE',
+    'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
