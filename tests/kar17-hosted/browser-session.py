@@ -192,6 +192,23 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+def project_excerpt_observation(value):
+    if type(value) is not dict or set(value)!={'heading','paragraph','geometry','content'} or any(type(v) is not str for v in value.values()):return None
+    if value['heading'] not in ('UNOBSERVED','OBSERVED','AMBIGUOUS','UNAVAILABLE'):return None
+    if value['paragraph'] not in ('UNOBSERVED','AMBIGUOUS','NOT_SHOWING','SHOWING','UNAVAILABLE'):return None
+    if value['geometry'] not in ('NOT_SAMPLED','CLIPPED','CONTAINED'):return None
+    if value['content'] not in ('NOT_SAMPLED','UNAVAILABLE','EXACT_MATCH','EMPTY_FALLBACK','EMPTY','MISMATCH'):return None
+    if value['paragraph']!='SHOWING' and (value['geometry']!='NOT_SAMPLED' or value['content']!='NOT_SAMPLED'):return None
+    if value['geometry']!='CONTAINED' and value['content']!='NOT_SAMPLED':return None
+    return dict(value)
+
+
+def exact_excerpt_evidence(value):
+    proof=project_excerpt_observation(value.get('excerptMatchObservation'))
+    return (value.get('previewReady')=='READY_OBSERVED' and value.get('excerptEvidence')=='PARAGRAPH_EXACT_MATCH' and proof is not None
+            and proof['paragraph']=='SHOWING' and proof['geometry']=='CONTAINED' and proof['content']=='EXACT_MATCH')
+
+
 def project_preview_observation(value):
     fields = {'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     if type(value) is not dict or set(value) != fields | {'binding','status'} or any(type(v) is not str for v in value.values()):return None
@@ -293,6 +310,7 @@ def public_driver(result):
     elif (result.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED' and stage=='COMPLETE'
           and all(output.get(k)==v for k,v in POINTER_FACTS.items())
           and all(output.get(k)==allowed[k] for k in ('browserAccessibility','nativeFolderChooser','nativeFolderResult','packageChannel'))
+          and exact_excerpt_evidence(result)
           and scroll_evidence_ok(result)
           and not any(k in result for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
         output['outcome']='POINTER_READ_PREVIEW_OBSERVED'
@@ -311,6 +329,19 @@ def public_driver(result):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED':
+        if result.get('previewReady')=='READY_OBSERVED':output['previewReady']='READY_OBSERVED'
+        excerpt=project_excerpt_observation(result.get('excerptObservation'))
+        if excerpt is not None:output['excerptObservation']=excerpt
+        if exact_excerpt_evidence(result):
+            output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
+            output['excerptMatchObservation']=project_excerpt_observation(result.get('excerptMatchObservation'))
+        attempt=result.get('previewScrollAttempt');phase=result.get('previewScrollPhase')
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','POST_OBSERVATION'):
+            output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
+        for key in ('excerptBeforeScroll','excerptAfterScroll'):
+            item=project_excerpt_observation(result.get(key))
+            if item is not None and type(attempt) is int and 1<=attempt<=4:output[key]=item
     preview_observation=project_preview_observation(result.get('previewObservation'))
     if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED' and preview_observation is not None:
         output['previewObservation']=preview_observation

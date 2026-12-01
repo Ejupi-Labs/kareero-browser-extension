@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'fa97f607b85314a9ca2fabfb7d5412db4ed6c0e174e7b2fe6a144d196d04798e',
+    'browser-session.py': 'cb2290d84d32f296f695bb3b4ef11c864e0efe5c01246af1b71f6a9d8f3f3fd9',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '660c28b4984262c517c61f142a0d22f2b90baf9aa22214374749f4f9648034df',
+    'chrome-journey.py': '391379aaa12d91664034e16603a68b34483956b4654ffcd4a36f9ea6717e3179',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -420,6 +420,23 @@ def renderer_observation(code, result):
     return {}
 
 
+def project_excerpt_observation(value):
+    if type(value) is not dict or set(value)!={'heading','paragraph','geometry','content'} or any(type(v) is not str for v in value.values()):return None
+    if value['heading'] not in ('UNOBSERVED','OBSERVED','AMBIGUOUS','UNAVAILABLE'):return None
+    if value['paragraph'] not in ('UNOBSERVED','AMBIGUOUS','NOT_SHOWING','SHOWING','UNAVAILABLE'):return None
+    if value['geometry'] not in ('NOT_SAMPLED','CLIPPED','CONTAINED'):return None
+    if value['content'] not in ('NOT_SAMPLED','UNAVAILABLE','EXACT_MATCH','EMPTY_FALLBACK','EMPTY','MISMATCH'):return None
+    if value['paragraph']!='SHOWING' and (value['geometry']!='NOT_SAMPLED' or value['content']!='NOT_SAMPLED'):return None
+    if value['geometry']!='CONTAINED' and value['content']!='NOT_SAMPLED':return None
+    return dict(value)
+
+
+def exact_excerpt_evidence(value):
+    proof=project_excerpt_observation(value.get('excerptMatchObservation'))
+    return (value.get('previewReady')=='READY_OBSERVED' and value.get('excerptEvidence')=='PARAGRAPH_EXACT_MATCH' and proof is not None
+            and proof['paragraph']=='SHOWING' and proof['geometry']=='CONTAINED' and proof['content']=='EXACT_MATCH')
+
+
 def project_preview_observation(value):
     fields = {'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     if type(value) is not dict or set(value) != fields | {'binding','status'} or any(type(v) is not str for v in value.values()):return None
@@ -532,6 +549,19 @@ def public_session(data):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED':
+        if journey.get('previewReady')=='READY_OBSERVED':output['previewReady']='READY_OBSERVED'
+        excerpt=project_excerpt_observation(journey.get('excerptObservation'))
+        if excerpt is not None:output['excerptObservation']=excerpt
+        if exact_excerpt_evidence(journey):
+            output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
+            output['excerptMatchObservation']=project_excerpt_observation(journey.get('excerptMatchObservation'))
+        attempt=journey.get('previewScrollAttempt');phase=journey.get('previewScrollPhase')
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','POST_OBSERVATION'):
+            output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
+        for key in ('excerptBeforeScroll','excerptAfterScroll'):
+            item=project_excerpt_observation(journey.get(key))
+            if item is not None and type(attempt) is int and 1<=attempt<=4:output[key]=item
     preview_observation=project_preview_observation(journey.get('previewObservation'))
     if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED' and preview_observation is not None:
         output['previewObservation']=preview_observation
@@ -604,6 +634,7 @@ def public_session(data):
     pointer_required=(required-{'toolbarSetup','initialPreview','firstEscape','keyboardOpen','readFocus','readEnter','preview','secondEscape'}) | set(POINTER_FACTS)
     if (data.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED'
             and stage=='COMPLETE' and pointer_required<=output.keys()
+            and exact_excerpt_evidence(journey)
             and scroll_evidence_ok(journey)
             and not any(k in journey for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
         output['outcome']='POINTER_OBSERVED_PENDING_OUTER_CUSTODY'

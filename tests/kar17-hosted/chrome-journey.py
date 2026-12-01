@@ -902,29 +902,138 @@ class Driver:
         need(node is not None,'POINTER_READ_UNAVAILABLE')
         self.pointer_click(node,document,window,lambda:unique()==node)
 
-    def scroll_owned_popup(self, bound, ready):
+    def visible_excerpt(self, bound):
+        """Classify only the exact shown excerpt in the bound native popup."""
+        document, window = bound
+        observation = {'heading':'UNOBSERVED', 'paragraph':'UNOBSERVED',
+                       'geometry':'NOT_SAMPLED', 'content':'NOT_SAMPLED'}
+        try:
+            need(self.pointer_popup_document() == bound and self.bound_window() == window, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            viewport = self.native_rect(document)
+            cx,cy,cw,ch = client_geometry(window)
+            def contained(rect, outer):
+                x,y,w,h=outer
+                return (x <= rect.x and y <= rect.y and rect.x+rect.width <= x+w
+                        and rect.y+rect.height <= y+h)
+            need(contained(viewport,(cx,cy,cw,ch)), 'PREVIEW_SCROLL_UNAVAILABLE')
+            outer=(viewport.x,viewport.y,viewport.width,viewport.height)
+            def excerpt_rect(node):
+                component=node.get_component_iface()
+                need(component is not None, 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+                rect=component.get_extents(self.ax.CoordType.SCREEN)
+                need(-8192<=rect.x<=8192 and -8192<=rect.y<=8192 and 0<rect.width<=8192
+                     and 0<rect.height<=8192, 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+                return rect
+            nodes=list(self.nodes(document))
+            headings=[];paragraphs=[]
+            for node in nodes:
+                if self.shown(node) and node.get_role()==self.ax.Role.HEADING and node.get_name()=='Listing excerpt':
+                    if contained(excerpt_rect(node),outer) and not any(node==prior for prior in headings):headings.append(node)
+                attrs=node.get_attributes()
+                if (type(attrs) is dict and attrs.get('id')=='excerpt' and attrs.get('tag')=='p'
+                        and node.get_role()==self.ax.Role.PARAGRAPH and not any(node==prior for prior in paragraphs)):paragraphs.append(node)
+            observation['heading']='OBSERVED' if len(headings)==1 else 'AMBIGUOUS' if len(headings)>1 else 'UNOBSERVED'
+            if not paragraphs:return observation
+            if len(paragraphs)!=1:
+                observation['paragraph']='AMBIGUOUS';return observation
+            paragraph=paragraphs[0]
+            if not self.shown(paragraph):
+                observation['paragraph']='NOT_SHOWING';return observation
+            observation['paragraph']='SHOWING'
+            rect=excerpt_rect(paragraph)
+            if not contained(rect,outer):
+                observation['geometry']='CLIPPED';return observation
+            # Every showing ancestor must contain the entire paragraph: a child
+            # rectangle alone cannot prove text is inside an intermediate clip.
+            parent=paragraph.get_parent(); chain=[]
+            while parent is not None and parent!=document:
+                need(len(chain)<64 and self.shown(parent), 'PREVIEW_SCROLL_UNAVAILABLE')
+                parent_rect=excerpt_rect(parent)
+                if not contained(rect,(parent_rect.x,parent_rect.y,parent_rect.width,parent_rect.height)):
+                    observation['geometry']='CLIPPED';return observation
+                chain.append((parent,(parent_rect.x,parent_rect.y,parent_rect.width,parent_rect.height)))
+                parent=parent.get_parent()
+            need(parent==document,'PREVIEW_SCROLL_UNAVAILABLE')
+            observation['geometry']='CONTAINED'
+            value=None
+            try:
+                count=self.ax.Text.get_character_count(paragraph)
+                if type(count) is int and 0 <= count <= 1000:
+                    candidate='' if count==0 else self.ax.Text.get_text(paragraph,0,count)
+                    if isinstance(candidate,str) and len(candidate)==count:value=candidate
+            except Exception:pass
+            if not isinstance(value,str):
+                leaves=[]; seen=[]; supported={getattr(self.ax.Role,k) for k in ('STATIC','TEXT','LABEL') if hasattr(self.ax.Role,k)}
+                for node in self.nodes(paragraph):
+                    if node==paragraph or node.get_child_count()!=0:continue
+                    if not self.shown(node) or node.get_role() not in supported:
+                        leaves=[];break
+                    if any(node==prior for prior in seen):
+                        leaves=[];break
+                    seen.append(node)
+                    if not contained(excerpt_rect(node),outer) or not contained(excerpt_rect(node),(rect.x,rect.y,rect.width,rect.height)):
+                        leaves=[];break
+                    name=node.get_name()
+                    if not isinstance(name,str) or len(name)>1000:
+                        leaves=[];break
+                    leaves.append(name)
+                if leaves and sum(map(len,leaves))<=1000:value=''.join(leaves)
+            if value is None:observation['content']='UNAVAILABLE'
+            elif value==EXCERPT:observation['content']='EXACT_MATCH'
+            elif value=='No excerpt was available on this listing.':observation['content']='EMPTY_FALLBACK'
+            elif value=='':observation['content']='EMPTY'
+            else:observation['content']='MISMATCH'
+            again=excerpt_rect(paragraph); viewport_after=self.native_rect(document)
+            same_chain=True; current=paragraph.get_parent()
+            for previous,extent in chain:
+                if current!=previous or not self.shown(current):same_chain=False;break
+                current_rect=excerpt_rect(current)
+                if (current_rect.x,current_rect.y,current_rect.width,current_rect.height)!=extent:same_chain=False;break
+                current=current.get_parent()
+            attrs_after=paragraph.get_attributes()
+            need(self.shown(paragraph) and paragraph.get_role()==self.ax.Role.PARAGRAPH and type(attrs_after) is dict
+                 and attrs_after.get('id')=='excerpt' and attrs_after.get('tag')=='p' and same_chain and current==document
+                 and (viewport.x,viewport.y,viewport.width,viewport.height)==(viewport_after.x,viewport_after.y,viewport_after.width,viewport_after.height)
+                 and client_geometry(window)==(cx,cy,cw,ch)
+                 and (rect.x,rect.y,rect.width,rect.height)==(again.x,again.y,again.width,again.height)
+                 and self.pointer_popup_document()==bound and self.bound_window()==window, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            return observation
+        except Stop as exc:
+            if str(exc) not in ('PREVIEW_SCROLL_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','POINTER_GEOMETRY_UNAVAILABLE'):raise
+            return {'heading':'UNAVAILABLE','paragraph':'UNAVAILABLE','geometry':'NOT_SAMPLED','content':'NOT_SAMPLED'}
+        except Exception:return {'heading':'UNAVAILABLE','paragraph':'UNAVAILABLE','geometry':'NOT_SAMPLED','content':'NOT_SAMPLED'}
+
+    def scroll_owned_popup(self, bound, ready, facts):
         """One wheel step in the same bound popup after a positive component hit."""
         document, window = bound
         def witness():
+            facts['previewScrollPhase']='TARGET_BINDING'
             need(self.pointer_popup_document() == bound and self.bound_window() == window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
+            facts['previewScrollPhase']='GEOMETRY'
             rect = self.native_rect(document)
             x, y, w, h = rect.x, rect.y, rect.width, rect.height
             cx, cy, cw, ch = client_geometry(window)
             need(cx <= x and cy <= y and x+w <= cx+cw and y+h <= cy+ch and w >= 8 and h >= 8, 'PREVIEW_SCROLL_UNAVAILABLE')
             px, py = x+w//2, y+h//2
+            facts['previewScrollPhase']='HIT_TEST'
             component = document.get_component_iface()
             hit = component.get_accessible_at_point(px, py, self.ax.CoordType.SCREEN) if component else None
             need(hit is not None and (hit == document or self.document_ancestor(hit) == document), 'PREVIEW_SCROLL_UNAVAILABLE')
             need(self.pointer_popup_document() == bound and self.bound_window() == window, 'PREVIEW_SCROLL_UNAVAILABLE')
             return (x,y,w,h,px,py,hit)
         before = witness()
+        facts['previewScrollPhase']='MOVE_ATTEMPTED'
         native(['mousemove','--sync',str(before[4]),str(before[5])])
+        facts['previewScrollPhase']='MOVE_RETURNED'
         need(witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
+        facts['previewScrollPhase']='POINTER_POSITION'
         position = native(['getmouselocation','--shell']); coords = {}
         for line in position.splitlines():
             if match := re.fullmatch(r'(X|Y)=(-?[0-9]+)',line): coords[match[1]] = int(match[2])
         need(coords == {'X': before[4], 'Y': before[5]} and witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
+        facts['previewScrollPhase']='DISPATCH_ATTEMPTED'
         native(['click','5'])
+        facts['previewScrollPhase']='DISPATCH_RETURNED'
 
     def listing_title(self):
         bound = self.showing_bound_document(LISTING)
@@ -1088,47 +1197,64 @@ def run_pointer(scope, ax, facts):
             if observed_popup is not None:raise Stop('POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             return None
         displayed=driver.visible_text(popup[0])
+        excerpt_observation=driver.visible_excerpt(popup)
         observed_popup=driver.pointer_popup_document()
         if observed_popup!=popup:
             facts['previewObservation']=unavailable_preview_observation()
             if observed_popup is not None:raise Stop('POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             return None
+        facts['excerptObservation']=excerpt_observation
         facts['previewObservation']=preview_observation(displayed)
+        facts['previewObservation']['excerpt']='OBSERVED' if excerpt_observation['content']=='EXACT_MATCH' else 'NOT_OBSERVED'
         status = facts['previewObservation']['status']
         if status in ('INACCESSIBLE','UNSUPPORTED','UNVERIFIABLE','CHANGED','UNAVAILABLE','TIMEOUT','MULTIPLE') or (preview_state['ready'] and status == 'READING'):
             raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
-        if status == 'READY':preview_state['ready'] = True
+        if status == 'READY':
+            preview_state['ready'] = True;facts['previewReady']='READY_OBSERVED'
+        if preview_state['ready'] and excerpt_observation['content']=='EXACT_MATCH':
+            facts['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
+            facts['excerptMatchObservation']=excerpt_observation.copy()
+        if preview_state['ready'] and excerpt_observation['content'] in ('EMPTY_FALLBACK','EMPTY','MISMATCH'):
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
         if preview_state['ready'] and status in ('READY','NONE_OBSERVED'):
             accumulated.update(key for key in (*PREVIEW_FIELDS,'timestamp') if facts['previewObservation'][key]=='OBSERVED')
             if preview_state['scrolls']:
                 facts['previewCumulative'] = {key: 'OBSERVED' if key in accumulated else 'NOT_OBSERVED' for key in (*PREVIEW_FIELDS,'timestamp')}
-        return ((required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed)) or
-                (preview_state['scrolls'] > 0 and len(accumulated)==len(PREVIEW_FIELDS)+1))
+        return (preview_state['ready'] and (((required-{EXCERPT})<=displayed and excerpt_observation['content']=='EXACT_MATCH' and any(UTC_READ.fullmatch(item) for item in displayed)) or
+                (preview_state['scrolls'] > 0 and len(accumulated)==len(PREVIEW_FIELDS)+1)))
     try:
         driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=11)
     except Stop as exc:
-        if str(exc) != 'PREVIEW_FIELDS_UNAVAILABLE' or facts.get('previewObservation',{}).get('status') != 'READY':raise
+        if (str(exc) != 'PREVIEW_FIELDS_UNAVAILABLE' or facts.get('previewObservation',{}).get('status') != 'READY'
+                or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
         facts['previewBeforeScroll'] = facts['previewObservation'].copy()
-        for _ in range(2):
+        facts['excerptBeforeScroll'] = facts['excerptObservation'].copy()
+        for index in range(4):
+            facts['previewScrollAttempt']=index+1
             def ready():
                 if driver.pointer_popup_document() != popup:return False
                 observed = preview_observation(driver.visible_text(popup[0]))
                 return preview_state['ready'] and observed['status'] in ('READY','NONE_OBSERVED') and driver.pointer_popup_document() == popup
             try:
-                driver.scroll_owned_popup(popup, ready)
+                driver.scroll_owned_popup(popup, ready, facts)
             except Stop as scroll_error:
                 if str(scroll_error) != 'PREVIEW_SCROLL_UNAVAILABLE':raise
-                facts['previewScroll'] = 'BOUND_STEP_UNAVAILABLE';raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
+                if preview_state['scrolls']==0:facts['previewScroll'] = 'BOUND_STEP_UNAVAILABLE'
+                raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
             facts['previewScroll'] = 'NATIVE_STEP_RETURNED'
             preview_state['scrolls'] += 1
+            facts['previewScrollPhase']='POST_OBSERVATION'
             try:
                 driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=1)
                 facts['previewAfterScroll'] = facts['previewObservation'].copy()
+                facts['excerptAfterScroll'] = facts['excerptObservation'].copy()
                 break
             except Stop as poll_error:
                 if str(poll_error) != 'PREVIEW_FIELDS_UNAVAILABLE':raise
                 facts['previewAfterScroll'] = facts['previewObservation'].copy()
-                if facts['previewObservation'].get('status') not in ('READY','NONE_OBSERVED'):raise
+                facts['excerptAfterScroll'] = facts['excerptObservation'].copy()
+                if (facts['previewObservation'].get('status') not in ('READY','NONE_OBSERVED')
+                        or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
         else:raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
     facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
     extent=driver.native_rect(popup[0]);facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
