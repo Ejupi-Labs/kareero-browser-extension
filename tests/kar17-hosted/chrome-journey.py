@@ -161,6 +161,76 @@ def process_start(pid, profile):
     return fields[19]
 
 
+class MenuFocusEvents:
+    """Bounded private AT-SPI focus stream; it never attributes an event to a key."""
+    LIMIT = 128
+
+    def __init__(self, ax, application, primary, pid, context):
+        self.ax, self.application, self.primary, self.pid, self.context = ax, application, primary, pid, context
+        self.armed = False
+        self.target = False
+        self.failure = None
+        self.count = 0
+        self.listener = None
+        try:
+            self.listener = ax.EventListener.new(self.on_event, None)
+            if not self.listener or not self.listener.register_with_app('object:state-changed:focused', None, application):
+                self.failure = 'LISTENER_UNAVAILABLE'
+        except Exception:
+            self.failure = 'LISTENER_UNAVAILABLE'
+
+    def on_event(self, event, *_args):
+        self.count += 1
+        if self.count > self.LIMIT:
+            self.failure = 'OVERRUN'; return
+        if not self.armed or self.failure:
+            return
+        try:
+            if (event.type != 'object:state-changed:focused' or event.source is None
+                    or event.source.get_process_id() != self.pid or event.detail1 not in (0, 1)):
+                self.failure = 'FOREIGN_OR_UNKNOWN'; return
+            if event.source == self.primary:
+                if event.detail1 == 1:
+                    self.target = True
+                elif self.target:
+                    self.failure = 'CONFLICT'
+            elif self.target and event.detail1 == 1:
+                self.failure = 'CONFLICT'
+        except Exception:
+            self.failure = 'FOREIGN_OR_UNKNOWN'
+
+    def drain(self):
+        if not self.listener or self.failure:
+            return False
+        try:
+            for _ in range(self.LIMIT + 1):
+                if not self.context.pending():
+                    return not self.failure
+                self.context.iteration(False)
+            self.failure = 'OVERRUN'
+        except Exception:
+            self.failure = 'LISTENER_UNAVAILABLE'
+        return False
+
+    def arm(self):
+        if not self.drain(): return False
+        self.count = 0
+        self.armed = True
+        return True
+
+    def close(self):
+        if not self.listener:
+            return True
+        try:
+            ok = self.listener.deregister('object:state-changed:focused')
+        except Exception:
+            ok = False
+        self.listener = None
+        if not ok:
+            self.failure = 'CLEANUP_UNCONFIRMED'
+        return bool(ok)
+
+
 class Driver:
     def __init__(self, scope, atspi):
         self.scope = scope
@@ -686,7 +756,60 @@ class Driver:
             raise
         except Exception:return 'UNAVAILABLE'
 
+    def listing_competing_focus(self, binding):
+        """Accept only the primary plus focus nodes on the captured listing path."""
+        menu, _sentinel, primary, window = binding
+        listing = getattr(self, 'keyboard_listing', None)
+        if type(listing) is not tuple or len(listing) != 3 or listing[1] != window:
+            return False
+        try:
+            if self.bound_window() != window: return False
+            focused = [node for node in self.nodes(self.roots()) if self.shown(node)
+                       and node.get_state_set().contains(self.ax.StateType.FOCUSED)]
+            if not any(node == primary for node in focused): return False
+            others = [node for node in focused if node != primary]
+            if not others: return False
+            primary_path = self._menu_path(primary)
+            if primary_path is None or menu not in primary_path or self.document_ancestor(primary) is not None:
+                return False
+            for node in focused:
+                if node == primary:
+                    path = self._menu_path(node)
+                    if path is None or len(path) != len(primary_path) or any(a != b for a,b in zip(path,primary_path)):
+                        return False
+            if not self.matches_window(primary, window, allow_alert=True, diagnostic=True): return False
+            for node in others:
+                path = self._menu_path(node)
+                if path is None or self.document_ancestor(node) != listing[0]: return False
+                indices = [i for i, ancestor in enumerate(path) if ancestor == listing[0]]
+                if len(indices) != 1: return False
+                for child, parent in zip(path[:indices[0]], path[1:indices[0] + 1]):
+                    count = parent.get_child_count()
+                    if not 0 <= count <= 512: return False
+                    if sum(parent.get_child_at_index(i) == child for i in range(count)) != 1: return False
+            return self.bound_window() == window
+        except Stop: raise
+        except Exception: return False
+
     def focus_menu_action(self, binding, *, attempts=6, facts=None, visit='FIRST'):
+        facts = {} if facts is None else facts
+        witness = None
+        if binding is not None and getattr(self, 'application', None) is not None:
+            try:
+                from gi.repository import GLib
+                witness = MenuFocusEvents(self.ax, self.application, binding[2], self.pid,
+                                          GLib.MainContext.default())
+                if witness.failure: facts['keyboardFocusEvent'] = witness.failure
+            except Exception:
+                facts['keyboardFocusEvent'] = 'LISTENER_UNAVAILABLE'
+        try:
+            return self._focus_menu_action(binding, attempts=attempts, facts=facts, visit=visit, witness=witness)
+        finally:
+            if witness is not None and not witness.close():
+                facts['keyboardFocusEvent'] = 'CLEANUP_UNCONFIRMED'
+                raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+
+    def _focus_menu_action(self, binding, *, attempts=6, facts=None, visit='FIRST', witness=None):
         """Resample unavailable bindings without repeating any dispatched input."""
         facts={} if facts is None else facts
         returned=0;deadline=min(self.expires,time.monotonic()+8)
@@ -740,6 +863,27 @@ class Driver:
                     mark('FOCUS','CHANGED');raise
             except Exception:pass
             mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+        def focused_match():
+            if witness is not None and witness.armed and not witness.drain():
+                facts['keyboardFocusEvent'] = witness.failure or 'LISTENER_UNAVAILABLE'
+                return 'CONFLICT'
+            match = self.menu_focused_identity(binding)
+            if match != 'CONFLICT' or witness is None or not witness.armed:
+                if witness is not None and witness.target and match != 'CONFLICT':
+                    facts['keyboardFocusEvent'] = 'TARGET_OBSERVED'
+                return match
+            if not witness.drain():
+                facts['keyboardFocusEvent'] = witness.failure or 'LISTENER_UNAVAILABLE'
+                return match
+            if not witness.target:
+                facts['keyboardFocusEvent'] = 'ARMED_NO_TARGET'
+                return 'PENDING_EVENT' if self.listing_competing_focus(binding) else match
+            if not self.listing_competing_focus(binding):
+                facts['keyboardFocusEvent'] = 'COMPETING_FOCUS_UNQUALIFIED'
+                return match
+            facts['keyboardFocusEvent'] = 'LISTING_EVENT_QUALIFIED'
+            self.keyboard_focus_conflict = None
+            return 'LISTING_EVENT'
         while True:
             snapshot=sample()
             mark('LISTING','CHECKING')
@@ -756,9 +900,9 @@ class Driver:
             mark('FOCUS','CHECKING')
             if snapshot['focus']=='FOCUSED':
                 while True:
-                    mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
+                    mark('FOCUS','CHECKING');match=focused_match();facts['keyboardFocusMatch']=match
                     if match=='CONFLICT':stop_conflict()
-                    if match in ('ONE','ALIASES'):
+                    if match in ('ONE','ALIASES','LISTING_EVENT'):
                         mark('LISTING','CHECKING')
                         try:listing=self.keyboard_listing_sample(window)
                         except Stop as exc:
@@ -768,17 +912,48 @@ class Driver:
                         if listing=='MATCHED':
                             again=sample()
                             if again['focus']!='FOCUSED':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
-                            mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
+                            mark('FOCUS','CHECKING');match=focused_match();facts['keyboardFocusMatch']=match
                             if match=='CONFLICT':stop_conflict()
-                            if match in ('ONE','ALIASES') and time.monotonic()<deadline:
+                            if match in ('ONE','ALIASES','LISTING_EVENT') and time.monotonic()<deadline:
+                                def event_guard():
+                                    if (not witness.drain() or not witness.target
+                                            or self.keyboard_listing_sample(window) != 'MATCHED'
+                                            or sample().get('focus') != 'FOCUSED'
+                                            or focused_match() != 'LISTING_EVENT' or not witness.drain()):
+                                        facts['keyboardFocusEvent']=witness.failure or 'COMPETING_FOCUS_UNQUALIFIED'
+                                        mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                                    if time.monotonic() >= deadline:
+                                        mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                                    if self.bound_window() != window:
+                                        mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
+                                    if time.monotonic() >= deadline:
+                                        mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
                                 if self.bound_window()!=window:mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
-                                mark('ACTION','ENTERED');self.key('Return',window=window);mark('ACTION','RETURNED')
+                                mark('ACTION','ENTERED')
+                                if match=='LISTING_EVENT': self.key('Return',window=window,pre_dispatch=event_guard)
+                                else: self.key('Return',window=window)
+                                mark('ACTION','RETURNED')
                                 return
                     if time.monotonic()>=deadline:mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
                     time.sleep(.1);again=sample()
                     if again['focus']!='FOCUSED':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             if snapshot['focus']!='NOT_FOCUSED':mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             mark('FOCUS','NOT_FOCUSED')
+            if witness is not None and not witness.armed and not witness.failure:
+                if (witness.drain() and self.keyboard_listing_sample(window)=='MATCHED'
+                        and sample().get('focus')=='NOT_FOCUSED' and witness.arm()):
+                    facts['keyboardFocusEvent']='ARMED_NO_TARGET'
+                else:
+                    facts['keyboardFocusEvent']=witness.failure or 'PREARM_UNAVAILABLE'
+            if witness is not None and witness.armed:
+                if not witness.drain():
+                    facts['keyboardFocusEvent']=witness.failure or 'LISTENER_UNAVAILABLE'
+                    mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if witness.target:
+                    facts['keyboardFocusEvent']='TARGET_OBSERVED'
+                    if time.monotonic()>=deadline:
+                        mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                    time.sleep(.1);continue
             if returned>=attempts:raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
             if time.monotonic()>=deadline:mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             mark('DOWN','ENTERED');self.key('Down',window=window);returned+=1;mark('DOWN','RETURNED');time.sleep(.10)
@@ -854,6 +1029,7 @@ class Driver:
         facts.pop('keyboardTraversal',None)
         facts.pop('keyboardFocusMatch',None)
         facts.pop('keyboardFocusConflict',None)
+        facts.pop('keyboardFocusEvent',None)
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}

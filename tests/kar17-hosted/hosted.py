@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '392f9b42fd7b0da04ec23d0909cce6c696f0d6a08d5349549d1bb08829944525',
+    'browser-session.py': '39606aa1f7538e2870e5c7e2264cfd6fbc7fe789ea9b03f98ac0d047490317af',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '5f087f33e661bc8b80610635fd870d82c0fb996f746a33131c4634e49e0d38f0',
+    'chrome-journey.py': '5e12dc26dc01968cf25b449be513346e86a880fcde355d85ddabc5049638f6b2',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -440,6 +440,13 @@ def project_keyboard_progress(value,stage):
             (12,'preview','SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'),(14,'secondEscape','LISTING_CONTEXT_OBSERVED'))
     if any((value.get(k)==v)!=(n>=minimum) for minimum,k,v in checks):return None
     if any(k in value for k in (*POINTER_FACTS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
+    event=value.get('keyboardFocusEvent');match=value.get('keyboardFocusMatch')
+    if event is not None and (type(event) is not str or event not in ('LISTENER_UNAVAILABLE','PREARM_UNAVAILABLE','ARMED_NO_TARGET','TARGET_OBSERVED','COMPETING_FOCUS_UNQUALIFIED','LISTING_EVENT_QUALIFIED','FOREIGN_OR_UNKNOWN','OVERRUN','CONFLICT','CLEANUP_UNCONFIRMED')):return None
+    if (match=='LISTING_EVENT') != (event=='LISTING_EVENT_QUALIFIED'):return None
+    if match=='PENDING_EVENT' and event!='ARMED_NO_TARGET':return None
+    if match in ('LISTING_EVENT','PENDING_EVENT'):
+        traversal=project_keyboard_traversal(value.get('keyboardTraversal'),progress)
+        if traversal is None or project_keyboard_focus(match,traversal,event) is None:return None
     return list(progress)
 
 
@@ -460,12 +467,14 @@ def project_keyboard_traversal(value,progress):
     return dict(value)
 
 
-def project_keyboard_focus(value,traversal):
-    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT') or traversal is None:return None
+def project_keyboard_focus(value,traversal,event=None):
+    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT','LISTING_EVENT','PENDING_EVENT') or traversal is None:return None
+    if value=='LISTING_EVENT' and event!='LISTING_EVENT_QUALIFIED':return None
+    if value=='PENDING_EVENT' and event!='ARMED_NO_TARGET':return None
     phase=traversal['phase'];result=traversal['result']
     if value=='CONFLICT' and (phase,result)!=('FOCUS','CHANGED'):return None
-    if value in ('ZERO','UNAVAILABLE') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
-    if value in ('ONE','ALIASES') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
+    if value in ('ZERO','UNAVAILABLE','PENDING_EVENT') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
+    if value in ('ONE','ALIASES','LISTING_EVENT') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
     return value
 
 
@@ -629,7 +638,12 @@ def public_session(data):
         traversal=project_keyboard_traversal(journey.get('keyboardTraversal'),keyboard_progress)
         if traversal is not None:
             output['keyboardTraversal']=traversal
-            focus=project_keyboard_focus(journey.get('keyboardFocusMatch'),traversal)
+            event=journey.get('keyboardFocusEvent')
+            focus=project_keyboard_focus(journey.get('keyboardFocusMatch'),traversal,event)
+            if type(event) is str and event in ('LISTENER_UNAVAILABLE','PREARM_UNAVAILABLE','ARMED_NO_TARGET','TARGET_OBSERVED',
+                    'COMPETING_FOCUS_UNQUALIFIED','LISTING_EVENT_QUALIFIED','FOREIGN_OR_UNKNOWN',
+                    'OVERRUN','CONFLICT','CLEANUP_UNCONFIRMED'):
+                if event!='LISTING_EVENT_QUALIFIED' or focus=='LISTING_EVENT': output['keyboardFocusEvent']=event
             if focus is not None:
                 output['keyboardFocusMatch']=focus
                 issue=journey.get('keyboardFocusConflict')

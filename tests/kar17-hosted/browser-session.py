@@ -212,6 +212,13 @@ def project_keyboard_progress(value,stage):
             (12,'preview','SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'),(14,'secondEscape','LISTING_CONTEXT_OBSERVED'))
     if any((value.get(k)==v)!=(n>=minimum) for minimum,k,v in checks):return None
     if any(k in value for k in (*POINTER_FACTS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
+    event=value.get('keyboardFocusEvent');match=value.get('keyboardFocusMatch')
+    if event is not None and (type(event) is not str or event not in ('LISTENER_UNAVAILABLE','PREARM_UNAVAILABLE','ARMED_NO_TARGET','TARGET_OBSERVED','COMPETING_FOCUS_UNQUALIFIED','LISTING_EVENT_QUALIFIED','FOREIGN_OR_UNKNOWN','OVERRUN','CONFLICT','CLEANUP_UNCONFIRMED')):return None
+    if (match=='LISTING_EVENT') != (event=='LISTING_EVENT_QUALIFIED'):return None
+    if match=='PENDING_EVENT' and event!='ARMED_NO_TARGET':return None
+    if match in ('LISTING_EVENT','PENDING_EVENT'):
+        traversal=project_keyboard_traversal(value.get('keyboardTraversal'),progress)
+        if traversal is None or project_keyboard_focus(match,traversal,event) is None:return None
     return list(progress)
 
 
@@ -232,12 +239,14 @@ def project_keyboard_traversal(value,progress):
     return dict(value)
 
 
-def project_keyboard_focus(value,traversal):
-    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT') or traversal is None:return None
+def project_keyboard_focus(value,traversal,event=None):
+    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT','LISTING_EVENT','PENDING_EVENT') or traversal is None:return None
+    if value=='LISTING_EVENT' and event!='LISTING_EVENT_QUALIFIED':return None
+    if value=='PENDING_EVENT' and event!='ARMED_NO_TARGET':return None
     phase=traversal['phase'];result=traversal['result']
     if value=='CONFLICT' and (phase,result)!=('FOCUS','CHANGED'):return None
-    if value in ('ZERO','UNAVAILABLE') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
-    if value in ('ONE','ALIASES') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
+    if value in ('ZERO','UNAVAILABLE','PENDING_EVENT') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
+    if value in ('ONE','ALIASES','LISTING_EVENT') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
     return value
 
 
@@ -390,7 +399,12 @@ def public_driver(result):
         traversal=project_keyboard_traversal(result.get('keyboardTraversal'),keyboard_progress)
         if traversal is not None:
             output['keyboardTraversal']=traversal
-            focus=project_keyboard_focus(result.get('keyboardFocusMatch'),traversal)
+            event=result.get('keyboardFocusEvent')
+            focus=project_keyboard_focus(result.get('keyboardFocusMatch'),traversal,event)
+            if type(event) is str and event in ('LISTENER_UNAVAILABLE','PREARM_UNAVAILABLE','ARMED_NO_TARGET','TARGET_OBSERVED',
+                    'COMPETING_FOCUS_UNQUALIFIED','LISTING_EVENT_QUALIFIED','FOREIGN_OR_UNKNOWN',
+                    'OVERRUN','CONFLICT','CLEANUP_UNCONFIRMED'):
+                if event!='LISTING_EVENT_QUALIFIED' or focus=='LISTING_EVENT': output['keyboardFocusEvent']=event
             if focus is not None:
                 output['keyboardFocusMatch']=focus
                 issue=result.get('keyboardFocusConflict')
