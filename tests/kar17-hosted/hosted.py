@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'b4afc1db36fa156a4095d3fb0ebd55970bbd476b4137385286f900ba1cc48973',
+    'browser-session.py': 'f3161eab33e73a39237d801ab4b60f0201afcc2917f5b0e9df4a18039a2422af',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '2e4af70144a4db8d14125e75c3c7d2dfef01594db01749dbdfbae38847f30344',
+    'chrome-journey.py': 'fa5c4ce7ae18addafd1f631c0d781ca6bc01cf5bf9b0745725a6700008ecb343',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -446,6 +446,11 @@ def public_session(data):
                           ('preview', 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'), ('secondEscape', 'LISTING_CONTEXT_OBSERVED')):
         if journey.get(key) == expected:
             output[key] = expected
+    toolbar_step = journey.get('toolbarStep')
+    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
+            and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',
+                                 'POPUP_DOCUMENT_BINDING', 'POPUP_READ_FOCUS')):
+        output['toolbarStep'] = toolbar_step
     if data.get('sandboxProbe') in ('SECCOMP_2_SEPARATE_MOUNT', 'MOUNT_READ_DENIED', 'CHROME_MOUNT_READ_DENIED', 'QUALIFYING_RENDERER_NOT_OBSERVED', 'CHROME_IDENTITY_CHANGED'):
         output['sandboxProbe'] = data['sandboxProbe']
     if data.get('startupSurface') in ('OWNED_LISTING_OBSERVED', 'OWNED_WINDOW_LISTING_NOT_CONFIRMED', 'OWNED_SURFACE_UNAVAILABLE'):

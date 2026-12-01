@@ -213,6 +213,11 @@ def public_driver(result):
     else:
         reason = result.get('reason')
         output['reason'] = reason if reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    toolbar_step = result.get('toolbarStep')
+    if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
+            and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',
+                                 'POPUP_DOCUMENT_BINDING', 'POPUP_READ_FOCUS')):
+        output['toolbarStep'] = toolbar_step
     for key in ('popupNativeWidth', 'popupNativeHeight'):
         value = result.get(key)
         if type(value) is int and 0 < value <= 8192:

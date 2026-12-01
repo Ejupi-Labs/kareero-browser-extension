@@ -345,16 +345,19 @@ class Driver:
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
 
-    def open_popup(self):
-        self.key('alt+shift+t')
+    def open_popup(self, facts):
+        facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
+        self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
         names = {'Extensions', EXTENSION}
-        entry = self.focus(names, roles)
+        entry = self.focus(names, roles, step='shift+Tab', attempts=12)
         was_menu = entry[0].get_name() == 'Extensions'
         self.activate_selected(entry, names, roles)
         if was_menu:
+            facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
             extension = self.focus({EXTENSION}, roles)
             self.activate_selected(extension, {EXTENSION}, roles)
+        facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
 
@@ -390,7 +393,8 @@ def run(scope, ax, facts):
     driver.goto(LISTING)
     driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
-    first = driver.open_popup()
+    first = driver.open_popup(facts)
+    facts['toolbarStep'] = 'POPUP_READ_FOCUS'
     driver.focus_read(first)
     initial = driver.visible_text(first[0])
     need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,
@@ -401,8 +405,9 @@ def run(scope, ax, facts):
     driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
     facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
-    active = driver.open_popup()
+    active = driver.open_popup(facts)
     facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
+    facts['toolbarStep'] = 'POPUP_READ_FOCUS'
     control = driver.focus_read(active)
     facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
     driver.activate_selected(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
