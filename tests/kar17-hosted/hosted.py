@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '6598224d6117322b69355043f6fe52c7cb9fccbedc99d5d3887d6e850025e8cc',
+    'browser-session.py': 'c55c643aee4b352443cbdf0716f31c40a1ead0dadf1f29212a87457703900be6',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'b0c6c9ac110735e01218cbd8260f6f044c86208b0454ef6f494341e9eb8d078c',
+    'chrome-journey.py': 'ab7185a7c8fe483468b986b88900fede36a554d5381f04f9b687af5399a29558',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -423,7 +423,7 @@ def renderer_observation(code, result):
 
 POINTER_PREVIEW_FIELDS=('previewObservation','previewReady','excerptObservation','excerptEvidence','excerptMatchObservation','previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative','previewScrollMethods','previewScrollMovement','previewScrollAttempt','previewScrollPhase','previewKeyScroll','postKeyBinding','postKeyFocus','previewPointer','previewScrollFailure','excerptBeforeScroll','excerptAfterScroll','keyScope','postKeyDrift')
 
-KEYBOARD_READ_FIELDS=('readFocusDiagnostic','keyboardPreviewObservation','keyboardPreviewBefore','keyboardExcerptObservation','keyboardExcerptEvidence','keyboardPreviewCumulative','keyboardPreviewReady','keyboardScrollEvidence','keyboardPreviewMode',)
+KEYBOARD_READ_FIELDS=('readFocusDiagnostic','readSampleProbe','keyboardPreviewObservation','keyboardPreviewBefore','keyboardExcerptObservation','keyboardExcerptEvidence','keyboardPreviewCumulative','keyboardPreviewReady','keyboardScrollEvidence','keyboardPreviewMode',)
 
 KEYBOARD_PROGRESS=('FIRST_MENU_RETURNED','FIRST_ACTION_RETURNED','FIRST_POPUP_BOUND','FIRST_EMPTY_OBSERVED',
                    'FIRST_ESCAPE_RETURNED','FIRST_LISTING_REBOUND','SECOND_MENU_RETURNED','SECOND_ACTION_RETURNED',
@@ -431,11 +431,24 @@ KEYBOARD_PROGRESS=('FIRST_MENU_RETURNED','FIRST_ACTION_RETURNED','FIRST_POPUP_BO
                    'SECOND_ESCAPE_RETURNED','SECOND_LISTING_REBOUND')
 
 
+def project_read_probe(value,progress,stage):
+    probe=value.get('readSampleProbe')
+    phases=('INITIAL_SCOPE','TARGET_SEARCH','TARGET_IDENTITY','TARGET_GEOMETRY','TARGET_BINDING',
+            'FOCUS_ENUMERATION','FOCUS_PATH','FOCUS_STATE','FOCUS_RECHECK','SCOPE_RECHECK','TARGET_RECHECK')
+    if (value.get('outcome')!='INCOMPLETE' or stage!='KEYBOARD_REOPEN_AND_READ'
+            or progress!=list(KEYBOARD_PROGRESS[:9]) or value.get('toolbarStep')!='POPUP_READ_FOCUS'
+            or value.get('reason')!='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' or 'readFocusDiagnostic' in value
+            or type(probe) is not dict or set(probe)!={'lastPhase'}
+            or type(probe['lastPhase']) is not str or probe['lastPhase'] not in phases):return None
+    return dict(probe)
+
+
 def project_keyboard_progress(value,stage):
     progress=value.get('keyboardProgress')
     if value.get('keyboardMethod')!='UNPINNED_EXTENSIONS_MENU' or type(progress) is not list:return None
     n=len(progress)
     if n>len(KEYBOARD_PROGRESS) or progress!=list(KEYBOARD_PROGRESS[:n]):return None
+    if 'readSampleProbe' in value and n>=10:return None
     if not ((stage=='FIRST_TOOLBAR_OPEN' and n<=6) or (stage=='KEYBOARD_REOPEN_AND_READ' and 6<=n<=13)
             or (stage=='COMPLETE' and n==14)):return None
     checks=((4,'initialPreview','EMPTY_OBSERVED'),(6,'firstEscape','LISTING_CONTEXT_OBSERVED'),
@@ -694,6 +707,8 @@ def public_session(data):
             output[key] = expected
     if unpinned:
         output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
+        probe=project_read_probe(journey,keyboard_progress,stage)
+        if probe is not None:output['readSampleProbe']=probe
         read_focus=project_read_focus(journey.get('readFocusDiagnostic'),keyboard_progress,stage)
         if read_focus is not None:output['readFocusDiagnostic']=read_focus
         traversal=project_keyboard_traversal(journey.get('keyboardTraversal'),keyboard_progress)

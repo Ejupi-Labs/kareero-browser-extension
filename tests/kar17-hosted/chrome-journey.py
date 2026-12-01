@@ -1709,6 +1709,10 @@ class Driver:
 
     def unpinned_read_sample(self,bound):
         """Classify the exact popup-local Read and currently focused AX nodes."""
+        def mark(phase):
+            probe=getattr(self,'_read_probe',None)
+            if type(probe) is dict:probe['lastPhase']=phase
+        mark('INITIAL_SCOPE')
         popup,window=bound
         need(self.bound_window()==window and self.pointer_popup_document()==bound
              and self.captured_listing_during_popup(bound),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -1716,13 +1720,17 @@ class Driver:
         focus_snapshot=None
         def finish(control,current):
             if focus_snapshot is not None:
+                mark('FOCUS_RECHECK')
                 again=focus_records()
+                mark('FOCUS_RECHECK')
                 need(len(again)==len(focus_snapshot) and all(
                     sum(record[0]==other[0] and record[1:]==other[1:] for other in again)==1
                     for record in focus_snapshot),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            mark('SCOPE_RECHECK')
             need(self.pointer_popup_document()==bound and self.captured_listing_during_popup(bound)
                  and self.bound_window()==window,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             if focus_snapshot is not None:
+                mark('TARGET_RECHECK')
                 need(target_witness()==target_signature and self.bound_window()==window,
                      'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             return result,control,current
@@ -1740,6 +1748,7 @@ class Driver:
         def strict_nodes(root):
             pending=[(root,(root,))];total=0
             while pending:
+                mark('FOCUS_ENUMERATION')
                 need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
                 node,incoming=pending.pop();total+=1
                 need(node is not None and total<=MAX_NODES,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -1758,11 +1767,14 @@ class Driver:
                     and all(type(item) is str and item in allowed_interfaces for item in value)
                     and len(set(value))==len(value) and {'Accessible','Component','Action'}<=set(value))
         def focus_records():
+            mark('FOCUS_ENUMERATION')
             nodes=[];target_paths=[]
             for node,incoming in strict_nodes(self.roots()):
+                mark('FOCUS_ENUMERATION')
                 states=node.get_state_set()
                 focused=states.contains(self.ax.StateType.FOCUSED)
                 if node!=control and not focused:continue
+                mark('FOCUS_PATH')
                 path=self._menu_path(node)
                 need(path is not None and len(path)>=len(incoming)
                      and all(a==b for a,b in zip(path,reversed(incoming))),
@@ -1776,9 +1788,11 @@ class Driver:
                 if aliases:need(len(aliases)==1 and path==aliases[0][1] and incoming==aliases[0][2],
                                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
                 else:nodes.append((node,path,incoming))
+            mark('FOCUS_PATH')
             need(len(target_paths)==1 and target_paths[0]==target_signature[0],
                  'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             records=[]
+            mark('FOCUS_STATE')
             for node,path,_ in nodes:
                 roles=tuple(item.get_role() for item in path)
                 document=next((item for item,role in zip(path,roles) if role==self.ax.Role.DOCUMENT_WEB),None)
@@ -1802,10 +1816,12 @@ class Driver:
                 except Exception:interfaces=None;count=None;editable=None;showing=None
                 records.append((node,path,document,interfaces,count,editable,roles,showing))
             return records
+        mark('TARGET_SEARCH')
         targets=[node for node,_ in unique_records(node for node in self.nodes(popup) if self.shown(node)
                  and node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing')]
         result['candidate']='ONE' if len(targets)==1 else ('MULTIPLE' if targets else 'ZERO')
         if len(targets)!=1:return finish(None,None)
+        mark('TARGET_IDENTITY')
         control=targets[0];state=control.get_state_set()
         if self.document_ancestor(control)!=popup or not self.matches_window(control,window,allow_alert=True,diagnostic=True):
             result['state']='UNAVAILABLE';return finish(None,None)
@@ -1815,6 +1831,7 @@ class Driver:
         enabled=state.contains(self.ax.StateType.ENABLED) and state.contains(self.ax.StateType.SENSITIVE)
         result['state']='ENABLED' if enabled else 'DISABLED'
         if not enabled:return finish(None,None)
+        mark('TARGET_GEOMETRY')
         target_rect=self.native_rect(control);popup_rect=self.native_rect(popup);client=client_geometry(window)
         x,y,w,h=target_rect.x,target_rect.y,target_rect.width,target_rect.height
         px,py,pw,ph=popup_rect.x,popup_rect.y,popup_rect.width,popup_rect.height
@@ -1839,8 +1856,10 @@ class Driver:
                  and owner[0]<=b[0] and owner[1]<=b[1] and b[0]+b[2]<=owner[0]+owner[2]
                  and b[1]+b[3]<=owner[1]+owner[3],'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             return (tuple(path),roles,a,b,owner,current_state.contains(self.ax.StateType.FOCUSED))
+        mark('TARGET_BINDING')
         target_signature=target_witness()
         focus_snapshot=focus_records()
+        mark('FOCUS_STATE')
         need(any(record[0]==control for record in focus_snapshot)==target_signature[5],
              'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         if not focus_snapshot:result['focus']='NONE';return finish(control,None)
@@ -1908,7 +1927,13 @@ class Driver:
     def focus_unpinned_read(self, bound, facts):
         popup,window=bound;returned=0;outside_tab=False
         def observe(phase):
-            sample,control,current=self.unpinned_read_sample(bound)
+            probe={'lastPhase':'INITIAL_SCOPE'};self._read_probe=probe
+            try:sample,control,current=self.unpinned_read_sample(bound)
+            except Stop as error:
+                if (str(error)=='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' and returned==0
+                        and 'readFocusDiagnostic' not in facts):facts['readSampleProbe']=dict(probe)
+                raise
+            finally:self._read_probe=None
             facts['readFocusDiagnostic']={'phase':phase,'tabReturned':returned,**sample}
             return sample,control,current
         for index in range(23):
