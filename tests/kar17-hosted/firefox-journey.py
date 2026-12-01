@@ -1673,8 +1673,9 @@ class Driver:
                 time.sleep(.15)
 
     def chooser_location(self, dialog, window, parent_window, parent_title, phase, expected=None,
-                         allow_prefill=False, require_selection=False):
+                         allow_prefill=False, require_selection=False, structural_only=False):
         need(phase in ('BEFORE', 'AFTER'), 'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
+        need(not structural_only or phase=='AFTER', 'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
         def fail(suffix): raise Stop('CHOOSER_LOC_' + phase + '_' + suffix)
         def owned():
             try:
@@ -1745,12 +1746,12 @@ class Driver:
         if not contains(body_box, item_box) or not contains(client, item_box): fail('GEOMETRY')
         snapshot=(node,item_box,body_box,client)
         if expected is not None and snapshot != expected[:4]: fail('CHANGED')
-        count = value(node)
+        count = None if structural_only else value(node)
         owned()
         found = focused()
         if len(found) != 1 or found[0] != node: fail('CHANGED')
         inspect(node)
-        if value(node) != count: fail('CHANGED')
+        if not structural_only and value(node) != count: fail('CHANGED')
         try:
             item2, body2 = self.rect(node), self.rect(dialog)
             final_geometry = ((item2.x,item2.y,item2.width,item2.height),
@@ -1761,13 +1762,61 @@ class Driver:
         found = focused()
         if len(found) != 1 or found[0] != node: fail('CHANGED')
         inspect(node)
-        if value(node) != count: fail('CHANGED')
-        try: current_window = self.bound_window()
+        if not structural_only and value(node) != count: fail('CHANGED')
+        try: current_window = self.readback_foreground(window) if phase=='AFTER' else self.bound_window()
         except Stop as exc:
             if str(exc) in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): fail('OWNER')
             raise
         if current_window != window: fail('OWNER')
         return snapshot + (count,)
+
+    def readback_foreground(self, window):
+        # Compare each returned value before the next read, so a known foreign
+        # foreground cannot be hidden by a subsequent unavailable PID query.
+        need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+        need(process_start(self.pid,self.scope['binaryPath'],self.scope['profileDir'])==self.start,'FIREFOX_IDENTITY_CHANGED')
+        for command,expected in (('getactivewindow',window),('getwindowfocus',window),('getwindowpid',str(self.pid))):
+            args=[command] if command!='getwindowpid' else [command,window]
+            try:value=native(args)
+            except Stop as exc:
+                if str(exc)=='NATIVE_INPUT_UNAVAILABLE':raise Stop('CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE') from None
+                raise
+            need(value==expected,'CHOOSER_LOC_AFTER_OWNER')
+        return window
+
+    def readback_scope(self,dialog,window,parent_window,parent_title,location):
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        self.chooser_location(dialog,window,parent_window,parent_title,'AFTER',location,structural_only=True)
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+
+    def readback_finalize(self,window):
+        # Do not revisit the chooser after the final exact text observation.
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        need(self.readback_foreground(window)==window,'CHOOSER_LOC_AFTER_OWNER')
+
+    def readback_after(self,dialog,window,parent_window,parent_title,location):
+        # Only a precise failed native read is retryable; all contradictions,
+        # AX errors, value mismatches, and failed scope guards remain terminal.
+        deadline=min(time.monotonic()+5.0,self.expires)
+        for attempt in range(2):
+            need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+            self.readback_scope(dialog,window,parent_window,parent_title,location)
+            need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+            try:
+                result=self.chooser_location(dialog,window,parent_window,parent_title,'AFTER',location)
+            except Stop as exc:
+                if str(exc)!='CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE':raise
+                need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+                self.readback_scope(dialog,window,parent_window,parent_title,location)
+                need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+                if attempt:raise
+                time.sleep(min(.10,max(0,deadline-time.monotonic())))
+                continue
+            need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+            self.readback_finalize(window)
+            need(time.monotonic()<deadline,'CHOOSER_LOC_AFTER_RECHECK_TIMEOUT')
+            return result
+        raise Stop('CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE')
 
     def wait_chooser_location(self, dialog, window, parent_window, parent_title, seconds=5):
         retryable = {'CHOOSER_LOC_BEFORE_NO_FOCUS', 'CHOOSER_LOC_BEFORE_ROLE',
@@ -2009,7 +2058,7 @@ class Driver:
         self.mark_chooser_progress('TYPE_DISPATCHED')
         self.mark_chooser_progress('READBACK_ENTERED')
         self.chooser_step('CHOOSER_READBACK_CALL_UNAVAILABLE',
-                          lambda: self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location))
+                          lambda: self.readback_after(dialog, window, parent_window, parent_title, location))
         self.mark_chooser_progress('READBACK_BOUND')
         self.mark_install_progress('XPI_TEXT_EXACT')
         self.key('Return', window=window)
@@ -2488,6 +2537,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
     'CHOOSER_LOC_BEFORE_TEXT','CHOOSER_LOC_BEFORE_COUNT','CHOOSER_LOC_BEFORE_NONEMPTY','CHOOSER_LOC_BEFORE_SELECTION',
     'CHOOSER_LOC_AFTER_TEXT','CHOOSER_LOC_AFTER_COUNT','CHOOSER_LOC_AFTER_READ',
+    'CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE','CHOOSER_LOC_AFTER_RECHECK_TIMEOUT',
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
