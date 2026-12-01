@@ -213,6 +213,31 @@ POPUP_STEPS=('EXTENSIONS_FOCUSED','EXTENSIONS_ACTIVATION_RETURNED','PRIMARY_FOCU
 POINTER_STEPS=('EXTENSIONS_BOUND','EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','PRIMARY_CLICK_RETURNED','POPUP_ORIGIN_BOUND','INITIAL_EMPTY_OBSERVED','READ_BOUND','READ_CLICK_RETURNED','PREVIEW_OBSERVED')
 
 
+def project_pointer_gate(value,stage,reason,progress):
+    keys={'phase','box','point','mask','topology','reason'}
+    if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
+    phase=value['phase'];box=value['box'];point=value['point'];mask=value['mask'];topology=value['topology'];cause=value['reason']
+    reasons=('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE',
+             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','OWNED_LISTING_UNAVAILABLE','UNAVAILABLE')
+    if phase not in ('TARGET_BOX','AX_HIT','NATIVE_OPEN','NATIVE_CURRENT','NATIVE_TOPOLOGY','READY') or box not in ('UNAVAILABLE','INVALID','UNDERSIZE','CONTAINED','OUTSIDE') or point not in ('UNAVAILABLE','AT_TARGET','ELSEWHERE') or mask not in ('UNAVAILABLE','CLEAR','HELD') or topology not in ('UNAVAILABLE','NO_LEAF','CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF','OUTSIDE_OR_FOREIGN'):return None
+    if phase=='READY':
+        if (box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR' or topology!='CLIENT_LEAF' or cause!='PREMOVE_PASSED' or stage not in ('FIRST_TOOLBAR_OPEN','POINTER_READ')):return None
+    else:
+        if stage!='FIRST_TOOLBAR_OPEN' or progress is not None or cause not in reasons:return None
+        if cause!=reason and not (cause=='UNAVAILABLE' and reason=='HOSTED_INTERACTION_UNAVAILABLE'):return None
+        if phase=='TARGET_BOX' and (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE'):return None
+        if phase=='TARGET_BOX' and box in ('UNDERSIZE','OUTSIDE') and cause!='POINTER_HIT_UNAVAILABLE':return None
+        if phase=='TARGET_BOX' and box=='INVALID' and cause not in ('POINTER_HIT_UNAVAILABLE','UNAVAILABLE'):return None
+        if phase in ('AX_HIT','NATIVE_OPEN') and (box!='CONTAINED' or (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE')):return None
+        if phase=='NATIVE_OPEN' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+        if phase=='NATIVE_CURRENT' and (box!='CONTAINED' or topology!='UNAVAILABLE' or not ((point=='UNAVAILABLE' and mask=='UNAVAILABLE') or (point in ('AT_TARGET','ELSEWHERE') and mask=='HELD' and cause=='POINTER_HIT_UNAVAILABLE'))):return None
+        if phase=='NATIVE_CURRENT' and point=='UNAVAILABLE' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+        if phase=='NATIVE_TOPOLOGY' and (box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR'):return None
+        if phase=='NATIVE_TOPOLOGY' and topology in ('NO_LEAF','CLIENT_WITH_DEEPER_LEAF','OUTSIDE_OR_FOREIGN') and cause!='POINTER_HIT_UNAVAILABLE':return None
+        if phase=='NATIVE_TOPOLOGY' and topology=='UNAVAILABLE' and cause not in ('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+    return dict(value)
+
+
 def pointer_progress_valid(value,stage,origin):
     if value.get('inputVariant')!='POINTER' or value.get('outcome')!='INCOMPLETE':return False
     if any(k in value for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
@@ -343,6 +368,8 @@ def project_driver(value):
             result['inputVariant']='POINTER'
             for key in ('pointerProgress','pointerInitialPreview','pointerPreview'):
                 if key in value:result[key]=value[key]
+            gate=project_pointer_gate(value.get('pointerGateDiagnostic'),value['stage'],value.get('reason'),value.get('pointerProgress'))
+            if gate is not None:result['pointerGateDiagnostic']=gate
     progress=qualified_install_progress(value,value['stage'])
     if progress is not None:result['installProgress']=progress
     if evidence is not None and evidence['after']=='ACTIVE_MATCH':

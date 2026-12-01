@@ -166,6 +166,10 @@ class NativePointer:
             need(child.value not in path and child.value != self.root,'POINTER_HIT_UNAVAILABLE')
             path.append(child.value);dest=child.value
         else:raise Stop('POINTER_HIT_UNAVAILABLE')
+        diag=getattr(self,'diagnostic',None)
+        if diag is not None:
+            diag['topology']=('NO_LEAF' if not path else 'CLIENT_LEAF' if path[-1]==self.window
+                              else 'CLIENT_WITH_DEEPER_LEAF' if self.window in path else 'OUTSIDE_OR_FOREIGN')
         need(bool(path) and path[-1]==self.window,'POINTER_HIT_UNAVAILABLE')
         return tuple(path)
 
@@ -174,11 +178,18 @@ class NativePointer:
         ok=self.lib.XQueryPointer(self.display,self.root,ctypes.byref(root),ctypes.byref(child),ctypes.byref(rx),ctypes.byref(ry),ctypes.byref(wx),ctypes.byref(wy),ctypes.byref(mask))
         self.lib.XSync(self.display,0)
         need(bool(ok) and not self.error and root.value==self.root,'POINTER_NATIVE_UNAVAILABLE')
+        diag=getattr(self,'diagnostic',None)
+        if diag is not None:
+            diag['point']='AT_TARGET' if (rx.value,ry.value)==getattr(self,'target_point',None) else 'ELSEWHERE'
+            diag['mask']='CLEAR' if (mask.value & 0x1fff)==0 else 'HELD'
         need((mask.value & 0x1fff)==0,'POINTER_HIT_UNAVAILABLE')
         return rx.value,ry.value,child.value
 
     def before_move(self,x,y):
+        diag=getattr(self,'diagnostic',None);self.target_point=(x,y)
+        if diag is not None:diag['phase']='NATIVE_CURRENT'
         px,py,_=self.pointer() # Reject held buttons/modifiers before any pointer input.
+        if diag is not None:diag['phase']='NATIVE_TOPOLOGY'
         return self.path(x,y),(px,py)
 
     def after_move(self,x,y,path):
@@ -1931,6 +1942,33 @@ class Driver:
              len(self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0]))==1 and
              self.document(LISTING)==listing and self.bound_window()==self.expected_window, 'OWNED_LISTING_UNAVAILABLE')
 
+    def publish_pointer_gate(self, diagnostic, reason):
+        """Project only a same-target, same-listing, fixed-class observation."""
+        target=getattr(self,'_pointer_gate_target',None)
+        callback=getattr(self,'pointer_gate_evidence',None)
+        if diagnostic is None or target is None or callback is None:return
+        try:
+            node,window=target;self.assert_pointer_listing()
+            roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
+            found=self.matching({'Extensions'},roles)
+            need(window==self.expected_window and self.bound_window()==window and len(found)==1 and found[0]==node
+                 and self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
+            self.chrome_source(node,False)
+            state=node.get_state_set()
+            need(state is not None and state.contains(self.ax.StateType.SENSITIVE) and state.contains(self.ax.StateType.ENABLED),'POINTER_TARGET_UNAVAILABLE')
+            geometry=getattr(self,'_pointer_gate_geometry',None)
+            if geometry is not None:
+                r=self.rect(node);need(((r.x,r.y,r.width,r.height),address_client_geometry(window))==geometry,'POINTER_TARGET_UNAVAILABLE')
+            self.assert_pointer_listing();need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+            allowed={'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE',
+                     'POINTER_TARGET_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE',
+                     'FOREGROUND_FIREFOX_CHANGED','OWNED_LISTING_UNAVAILABLE'}
+            snapshot=dict(diagnostic);snapshot['reason']=reason if reason in allowed or reason=='PREMOVE_PASSED' else 'UNAVAILABLE'
+            callback(snapshot)
+        except Exception:
+            # Diagnostic retention never overrides the original action result.
+            return
+
     def pointer_target(self, kind, bound=None):
         try:
             self.assert_pointer_listing()
@@ -1960,9 +1998,19 @@ class Driver:
         need(hasattr(self.ax,'StateType') and hasattr(self.ax.StateType,'SENSITIVE') and hasattr(self.ax.StateType,'ENABLED'),'POINTER_AX_UNAVAILABLE')
         state=node.get_state_set()
         need(state is not None and state.contains(self.ax.StateType.SENSITIVE) and state.contains(self.ax.StateType.ENABLED),'POINTER_TARGET_UNAVAILABLE')
+        diag=getattr(self,'_pointer_gate_diagnostic',None) if kind=='EXTENSIONS' else None
+        if diag is not None:self._pointer_gate_target=(node,window);diag['phase']='TARGET_BOX'
         r=self.rect(node);box=(r.x,r.y,r.width,r.height);client=address_client_geometry(window)
+        if diag is not None:
+            self._pointer_gate_geometry=(box,client)
+            if (type(client) is not tuple or len(client)!=4 or any(type(v) is not int for v in (*box,*client))
+                    or client[2]<=0 or client[3]<=0 or box[2]<=0 or box[3]<=0):diag['box']='INVALID'
+            elif box[2]<4 or box[3]<4:diag['box']='UNDERSIZE'
+            elif client[0]<=box[0] and client[1]<=box[1] and box[0]+box[2]<=client[0]+client[2] and box[1]+box[3]<=client[1]+client[3]:diag['box']='CONTAINED'
+            else:diag['box']='OUTSIDE'
         x,y,w,h=box;cx,cy,cw,ch=client
         need(w>=4 and h>=4 and cx<=x and cy<=y and x+w<=cx+cw and y+h<=cy+ch,'POINTER_HIT_UNAVAILABLE')
+        if diag is not None:diag['phase']='AX_HIT'
         point=(x+w//2,y+h//2)
         path=[];frame=None
         for entry in self.ancestors(node):
@@ -1984,23 +2032,46 @@ class Driver:
         return (node,window,box,client,tuple(path),point)
 
     def pointer_click(self, kind, bound=None):
-        snapshot=self.pointer_target(kind,bound);node,window,box,client,ancestors,(x,y)=snapshot
-        need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
-        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
-        with NativePointer(self.scope['display'],window) as native_pointer:
-            path,position=native_pointer.before_move(x,y)
-            need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
-            self.mark_pointer_progress(kind+'_BOUND')
-            if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
-            native_pointer.after_move(x,y,path)
-            need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+        diagnostic={'phase':'TARGET_BOX','box':'UNAVAILABLE','point':'UNAVAILABLE','mask':'UNAVAILABLE','topology':'UNAVAILABLE'} if kind=='EXTENSIONS' else None
+        self._pointer_gate_diagnostic=diagnostic;self._pointer_gate_target=None;self._pointer_gate_geometry=None;published=False
+        try:
+            snapshot=self.pointer_target(kind,bound);node,window,box,client,ancestors,(x,y)=snapshot
             need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
             need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
-            need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
-            self.assert_pointer_listing()
-            native_pointer.after_move(x,y,path)
-            native(['click','1'])
-        self.mark_pointer_progress(kind+'_CLICK_RETURNED')
+            if diagnostic is not None:diagnostic['phase']='NATIVE_OPEN'
+            with NativePointer(self.scope['display'],window) as native_pointer:
+                native_pointer.diagnostic=diagnostic
+                path,position=native_pointer.before_move(x,y)
+                need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+                if diagnostic is not None:
+                    diagnostic['phase']='READY';self.publish_pointer_gate(diagnostic,'PREMOVE_PASSED');published=True
+                    native_pointer.diagnostic=None;self._pointer_gate_diagnostic=None
+                    # The diagnostic rebind can take time; re-establish the
+                    # original gates before allowing any pointer movement.
+                    need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+                    need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+                    need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+                    path,position=native_pointer.before_move(x,y)
+                    need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+                self.mark_pointer_progress(kind+'_BOUND')
+                if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
+                native_pointer.after_move(x,y,path)
+                need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
+                need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+                need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+                need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+                self.assert_pointer_listing()
+                native_pointer.after_move(x,y,path)
+                native(['click','1'])
+            self.mark_pointer_progress(kind+'_CLICK_RETURNED')
+        except Stop as exc:
+            if diagnostic is not None and not published:self.publish_pointer_gate(diagnostic,str(exc))
+            raise
+        except Exception:
+            if diagnostic is not None and not published:self.publish_pointer_gate(diagnostic,'UNAVAILABLE')
+            raise
+        finally:
+            self._pointer_gate_diagnostic=None;self._pointer_gate_target=None;self._pointer_gate_geometry=None
 
     def mark_pointer_progress(self, value):
         callback=getattr(self,'pointer_progress',None)
@@ -2066,6 +2137,7 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     facts['inputVariant']=variant.upper()
     driver = driver_type(scope, ax)
     driver.pointer_progress=lambda value: facts.__setitem__('pointerProgress',value)
+    driver.pointer_gate_evidence=lambda value: facts.__setitem__('pointerGateDiagnostic',value)
     driver.popup_phase='FIRST'
     driver.popup_progress=lambda value: facts.__setitem__('firstPopupProgress' if driver.popup_phase=='FIRST' else 'reopenPopupProgress',value)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
