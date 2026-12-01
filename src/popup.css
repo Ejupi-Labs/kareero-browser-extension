@@ -22,8 +22,16 @@ button { display: inline-block; margin: 18px 4px 0; padding: 10px 15px; border: 
 button:hover { filter: brightness(.92); }
 button[aria-disabled="true"] { cursor: wait; }
 button:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+button.secondary { background: var(--surface); color: var(--text); border-color: var(--border); }
+button.secondary:hover { filter: brightness(.92); }
 .status { min-height: 1.5em; margin: 12px 0 0; color: var(--text); overflow-wrap: anywhere; }
 .preview { margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--border); }
+.delivery { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.delivery-status { margin: 0; overflow-wrap: anywhere; }
+.delivery-status:empty { display: none; }
+.delivery-status:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.delivery-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.delivery-actions button { margin: 12px 0 0; max-width: 100%; }
 [hidden] { display: none !important; }
 h2 { margin: 0; font-size: 1.2rem; line-height: 1.3; overflow-wrap: anywhere; }
 .employer { margin: 4px 0 0; color: var(--muted); overflow-wrap: anywhere; }

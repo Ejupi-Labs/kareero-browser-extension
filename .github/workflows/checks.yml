@@ -26,8 +26,8 @@ jobs:
         run: |
           node --version
           pwsh --version
-      - name: Test reader, popup, package and permissions
-        run: node --test tests/listing.test.mjs tests/popup.test.mjs tests/package.test.mjs
+      - name: Test reader, popup, delivery and packages
+        run: node --test tests/listing.test.mjs tests/popup.test.mjs tests/listing-delivery.test.mjs tests/package.test.mjs
 
   codeql:
     name: CodeQL JavaScript and TypeScript

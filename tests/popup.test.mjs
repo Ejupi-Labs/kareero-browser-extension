@@ -8,10 +8,10 @@ const observation = {schemaVersion: 1, source: {kind: 'odoo-recruitment', origin
 const tab = {id: 5, windowId: 7, active: true, url: FIXTURE_URL};
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return {promise, resolve}; };
 const event = () => { const handlers = new Set(); return {addListener: fn => handlers.add(fn), removeListener: fn => handlers.delete(fn), emit: (...args) => { for (const fn of handlers) fn(...args); }, size: () => handlers.size}; };
-function setup({query, execute, timeoutMs = 100} = {}) {
+function setup({query, execute, timeoutMs = 100, delivery = null, makeOperationId = () => operationId} = {}) {
   const calls = [], states = [], events = {activated: event(), removed: event(), updated: event(), focus: event()};
   const api = {tabs: {onActivated: events.activated, onRemoved: events.removed, onUpdated: events.updated, query: async options => { calls.push(['query', options]); return query ? query(calls) : [tab]; }}, windows: {onFocusChanged: events.focus}, scripting: {executeScript: async request => { calls.push(['script', request]); if (execute) return execute(request, calls); return [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation} : true}]; }}};
-  const controller = createController({api, view: {render: state => states.push(state)}, timeoutMs, now: () => new Date(timestamp)});
+  const controller = createController({api, view: {render: state => states.push(state)}, delivery, timeoutMs, now: () => new Date(timestamp), makeOperationId});
   return {api, calls, states, events, controller};
 }
 const scripts = calls => calls.filter(([kind]) => kind === 'script').map(([, request]) => request);
@@ -77,4 +77,246 @@ test('popup writes listing fields as text and leaves its Read control present', 
   const controller = mountPopup(doc, f.api); assert.equal(elements.get('preview').hidden, true); assert.equal(elements.get('status').textContent, '');
   await elements.get('read').handlers.click({isTrusted: false}); assert.equal(elements.get('preview').hidden, true);
   await elements.get('read').handlers.click({isTrusted: true}); assert.equal(elements.get('preview').hidden, false); assert.equal(elements.get('title').textContent, observation.title); assert.equal(elements.get('employer').textContent, 'Employer not identified on this listing.'); assert.equal(elements.get('url').textContent, FIXTURE_URL); assert.equal(elements.get('read').attributes['aria-disabled'], 'false'); controller.dispose();
+});
+
+const operationId = '123e4567-e89b-42d3-a456-426614174004';
+const previousOperation = '123e4567-e89b-42d3-a456-426614174005';
+const deliveryState = (outcome, changes = {}) => ({outcome, operationToken: outcome === 'EMPTY' ? null : operationId, currentSlot: null, received: false, canSend: false, canCheck: false, canRetry: false, retryToken: null, ...changes});
+const checkedAt = '2026-11-30T12:01:00.000Z';
+const retryToken = '123e4567-e89b-42d3-a456-426614174003';
+function deliveryFixture(overrides = {}) {
+  const calls = [];
+  const client = {
+    load: async () => { calls.push(['load']); return deliveryState('EMPTY', {canSend: true}); },
+    send: async (capture, token) => { calls.push(['send', capture, token]); return deliveryState('UNCONFIRMED', {canCheck: true, operationToken: token}); },
+    check: async token => { calls.push(['check', token]); return deliveryState('UNCONFIRMED', {canCheck: true, operationToken: token, currentSlot: {state: 'UNKNOWN', checkedAt: null}}); },
+    retry: async (capture, token) => { calls.push(['retry', capture, token]); return deliveryState('UNCONFIRMED', {canCheck: true}); },
+    ...overrides,
+  };
+  return {client, calls};
+}
+
+test('delivery loads only recovery metadata and sends the private successful Read capture once', async () => {
+  const d = deliveryFixture(), f = setup({delivery: d.client}); await flush();
+  assert.deepEqual(d.calls, [['load']]); assert.equal(f.calls.length, 0); assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.send(); assert.equal(d.calls.length, 1);
+  await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, true);
+  await f.controller.send();
+  assert.equal(d.calls.filter(([name]) => name === 'send').length, 1);
+  assert.deepEqual(d.calls.find(([name]) => name === 'send')[1], {observation, binding: {tabId: 5, windowId: 7, documentId: 'document-a'}});
+  assert.equal(d.calls.find(([name]) => name === 'send')[2], operationId);
+  assert.equal(JSON.stringify(f.states).includes('document-a'), false);
+  assert.equal(JSON.stringify(f.states).includes(operationId), false);
+  assert.equal(f.states.at(-1).delivery.message, 'Couldn’t confirm this send. Check Kareero before trying again.');
+  await f.controller.send(); assert.equal(d.calls.filter(([name]) => name === 'send').length, 1); f.controller.dispose();
+});
+
+test('receipt and fresh current-slot checks are reported separately', async () => {
+  const d = deliveryFixture({
+    send: async () => deliveryState('COMMITTED', {received: true, canCheck: true}),
+    check: async () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}}),
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send();
+  assert.equal(f.states.at(-1).delivery.message, 'This send reached Kareero on this device.');
+  assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting/);
+  await f.controller.check(); assert.match(f.states.at(-1).delivery.message, /waiting at the last check/);
+  d.client.check = async () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}});
+  await f.controller.check(); assert.match(f.states.at(-1).delivery.message, /No listing was waiting at the last check/);
+  d.client.check = async () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, currentSlot: {state: 'OTHER', checkedAt}});
+  await f.controller.check(); assert.match(f.states.at(-1).delivery.message, /A listing was waiting at the last check/); assert.doesNotMatch(f.states.at(-1).delivery.message, /Another listing/);
+  d.client.check = async () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, currentSlot: {state: 'UNKNOWN', checkedAt: null}});
+  await f.controller.check(); assert.match(f.states.at(-1).delivery.message, /can’t confirm whether a listing is waiting/); f.controller.dispose();
+});
+
+test('restoring a receipt does not reuse an old occupancy observation or old preview', async () => {
+  const d = deliveryFixture({load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}})});
+  const f = setup({delivery: d.client}); await flush();
+  assert.match(f.states.at(-1).delivery.message, /reached Kareero/); assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting/);
+  assert.equal(f.states.at(-1).delivery.retry, false); assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.retry(); assert.equal(d.calls.length, 0); f.controller.dispose();
+});
+
+test('retry requires the original current capture and a fresh verified empty check', async () => {
+  const d = deliveryFixture({check: async () => { d.calls.push(['check']); return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {canCheck: true, canRetry: true, retryToken, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}); }});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send();
+  await f.controller.retry(); assert.equal(d.calls.some(([name]) => name === 'retry'), false);
+  await f.controller.check(); assert.equal(f.states.at(-1).delivery.retry, true); assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.retry(); const retry = d.calls.find(([name]) => name === 'retry');
+  assert.equal(retry[1].observation.observedAt, timestamp); assert.equal(retry[1].binding.documentId, 'document-a'); assert.equal(retry[2], retryToken);
+  assert.equal(JSON.stringify(f.states).includes(retryToken), false);
+  f.controller.dispose();
+});
+
+test('a later Read cannot reuse an earlier retry grant even with equal fixture values', async () => {
+  const d = deliveryFixture({check: async () => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {canCheck: true, canRetry: true, retryToken, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}})});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send(); await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.retry, true); await f.controller.read(); assert.equal(f.states.at(-1).delivery.retry, false);
+  await f.controller.retry(); assert.equal(d.calls.some(([name]) => name === 'retry'), false); f.controller.dispose();
+});
+
+test('late send belongs to the previous preview and late status cannot update a newer one', async () => {
+  const pendingSend = deferred(), pendingCheck = deferred();
+  const d = deliveryFixture({send: () => pendingSend.promise, check: () => pendingCheck.promise});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); const sending = f.controller.send();
+  f.events.updated.emit(5, {status: 'loading'}); await f.controller.read();
+  pendingSend.resolve(deliveryState('COMMITTED', {received: true, canCheck: true})); await sending;
+  assert.equal(f.states.at(-1).state, 'preview'); assert.match(f.states.at(-1).delivery.message, /^Previous send: /);
+  const checking = f.controller.check(); f.events.updated.emit(5, {status: 'loading'}); await f.controller.read();
+  pendingCheck.resolve(deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}})); await checking;
+  assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting at the last check/); assert.equal(f.states.at(-1).state, 'preview'); f.controller.dispose();
+});
+
+test('a later superseded Check clears the older retry grant immediately', async () => {
+  const pending = deferred(); let count = 0;
+  const d = deliveryFixture({check: () => ++count === 1
+    ? Promise.resolve(deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {canCheck: true, canRetry: true, retryToken, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}))
+    : pending.promise});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send(); await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.retry, true); const checking = f.controller.check(); assert.equal(f.states.at(-1).delivery.retry, false);
+  assert.doesNotMatch(f.states.at(-1).delivery.message, /no listing was waiting/i);
+  f.events.updated.emit(5, {status: 'loading'}); await f.controller.read();
+  pending.resolve(deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {canCheck: true, canRetry: true, retryToken, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}));
+  await checking; assert.equal(f.states.at(-1).delivery.retry, false); assert.doesNotMatch(f.states.at(-1).delivery.message, /no listing was waiting/i); await f.controller.retry();
+  assert.equal(d.calls.some(([name]) => name === 'retry'), false); f.controller.dispose();
+});
+
+test('a refused new preview cannot relabel a previous durable receipt as its own', async () => {
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true}),
+    check: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}),
+    send: async () => deliveryState('STALE_PREVIEW', {operationToken: previousOperation, received: true, canCheck: true, canSend: true}),
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.check(); await f.controller.read(); await f.controller.send();
+  assert.equal(f.states.at(-1).state, 'stale'); assert.match(f.states.at(-1).delivery.message, /^Previous send: This send reached Kareero/);
+  assert.doesNotMatch(f.states.at(-1).message, /page changed/); assert.equal(f.states.at(-1).observation, null); f.controller.dispose();
+});
+
+test('a late stale reply for an earlier capture leaves a new preview eligible for Send', async () => {
+  const pending = deferred(); const d = deliveryFixture({send: () => pending.promise});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); const sending = f.controller.send();
+  f.events.updated.emit(5, {status: 'loading'}); await f.controller.read();
+  pending.resolve(deliveryState('STALE_PREVIEW', {operationToken: null, canSend: true})); await sending;
+  assert.equal(f.states.at(-1).state, 'preview'); assert.equal(f.states.at(-1).delivery.send, true);
+  assert.match(f.states.at(-1).delivery.message, /^Previous send:/); assert.ok(f.states.at(-1).observation); f.controller.dispose();
+});
+
+test('an uncertain new send preserves an earlier proven receipt without attributing it to the new send', async () => {
+  const checked = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true}),
+    check: async token => { checked.push(token); return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}); },
+    send: async () => { throw new Error('transport unavailable'); },
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.check(); await f.controller.read(); await f.controller.send();
+  assert.match(f.states.at(-1).delivery.message, /^An earlier send reached Kareero on this device\./);
+  assert.match(f.states.at(-1).delivery.message, /Couldn’t confirm this send/); assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting/);
+  assert.equal(f.states.at(-1).delivery.send, false); assert.equal(f.states.at(-1).delivery.retry, false); assert.equal(f.states.at(-1).delivery.check, true);
+  await f.controller.check(); assert.deepEqual(checked, [previousOperation, operationId]);
+  assert.match(f.states.at(-1).delivery.message, /earlier send reached/); assert.match(f.states.at(-1).delivery.message, /Couldn’t confirm this send/); f.controller.dispose();
+});
+
+test('a retry grant must be an opaque matching token and is never exposed to the view', async () => {
+  const d = deliveryFixture({check: async () => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {canCheck: true, canRetry: true, currentSlot: {state: 'EMPTY', checkedAt}})});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send(); await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.retry, false); await f.controller.retry(); assert.equal(d.calls.some(([name]) => name === 'retry'), false); f.controller.dispose();
+});
+
+test('one in-flight Send cannot be duplicated and a disposed popup cannot accept its late reply', async () => {
+  const pending = deferred(); let sends = 0;
+  const d = deliveryFixture({send: () => { sends++; return pending.promise; }});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); const first = f.controller.send();
+  await f.controller.send(); assert.equal(sends, 1); const before = f.states.length; f.controller.dispose();
+  pending.resolve(deliveryState('COMMITTED', {received: true, canCheck: true})); await first;
+  assert.equal(f.states.length, before); assert.equal(sends, 1);
+});
+
+test('a timed-out Send stays unconfirmed and Check uses its pinned operation rather than dispatching again', async () => {
+  const pending = deferred(), checks = []; let sends = 0;
+  const d = deliveryFixture({send: () => { sends++; return pending.promise; }, check: async token => { checks.push(token); return deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true, currentSlot: {state: 'UNKNOWN', checkedAt: null}}); }});
+  const f = setup({delivery: d.client, timeoutMs: 10}); await flush(); await f.controller.read(); await f.controller.send();
+  assert.equal(sends, 1); assert.equal(f.states.at(-1).delivery.check, true); assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.check(); assert.deepEqual(checks, [operationId]);
+  pending.resolve(deliveryState('COMMITTED', {operationToken: operationId, received: true, canCheck: true})); await flush();
+  assert.doesNotMatch(f.states.at(-1).delivery.message, /reached Kareero/); assert.equal(sends, 1); f.controller.dispose();
+});
+
+test('a timed-out Check never publishes its late slot or retry grant', async () => {
+  const pending = deferred();
+  const d = deliveryFixture({check: () => pending.promise});
+  const f = setup({delivery: d.client, timeoutMs: 10}); await flush(); await f.controller.read(); await f.controller.send(); await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  pending.resolve(deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: operationId, canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}})); await flush();
+  assert.equal(f.states.at(-1).delivery.retry, false); assert.doesNotMatch(f.states.at(-1).delivery.message, /no listing was waiting/i); f.controller.dispose();
+});
+
+test('a timed-out Check preserves a proven receipt while its current slot remains unknown', async () => {
+  const pending = deferred();
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true}),
+    check: () => pending.promise,
+  });
+  const f = setup({delivery: d.client, timeoutMs: 10}); await flush(); await f.controller.check();
+  assert.match(f.states.at(-1).delivery.message, /reached Kareero/); assert.match(f.states.at(-1).delivery.message, /can’t confirm whether a listing is waiting/);
+  pending.resolve(deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}}));
+  await flush(); assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting at the last check/); f.controller.dispose();
+});
+
+test('a stalled local recovery load cannot enable Send or read the listing', async () => {
+  const pending = deferred(); const d = deliveryFixture({load: () => pending.promise});
+  const f = setup({delivery: d.client, timeoutMs: 10}); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.calls.length, 0); assert.match(f.states.at(-1).delivery.message, /delivery is unavailable/i); assert.equal(f.states.at(-1).delivery.send, false);
+  const count = f.states.length; pending.resolve(deliveryState('EMPTY', {canSend: true})); await flush(); assert.equal(f.states.length, count); f.controller.dispose();
+});
+
+test('only a positively refused initial Send permits a new Read and separate new operation', async () => {
+  for (const canSend of [true, false]) {
+    const sent = [], checked = []; let sequence = 0;
+    const d = deliveryFixture({
+      send: async (_capture, token) => { sent.push(token); return deliveryState('BUSY_REFUSED', {operationToken: token, canCheck: true, canSend}); },
+      check: async token => { checked.push(token); return deliveryState('BUSY_REFUSED', {operationToken: token, canCheck: true, canSend, currentSlot: {state: 'UNKNOWN', checkedAt: null}}); },
+    });
+    const f = setup({delivery: d.client, makeOperationId: () => [operationId, previousOperation][sequence++]});
+    await flush(); await f.controller.read(); await f.controller.send();
+    assert.equal(f.states.at(-1).delivery.send, false); assert.equal(f.states.at(-1).delivery.check, true);
+    await f.controller.check(); assert.deepEqual(checked, [operationId]);
+    await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, canSend);
+    if (canSend) { assert.match(f.states.at(-1).delivery.message, /Read the listing again/); await f.controller.send(); assert.deepEqual(sent, [operationId, previousOperation]); }
+    else { assert.match(f.states.at(-1).delivery.message, /Check review status/); await f.controller.send(); assert.deepEqual(sent, [operationId]); }
+    f.controller.dispose();
+  }
+});
+
+test('Chromium popup loads metadata only and accepts delivery only from a trusted activation', async () => {
+  const f = setup(), elements = new Map(), messages = [];
+  let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
+  f.api.runtime = {
+    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
+    sendMessage: (message, callback) => { messages.push(message); if (message.action === 'load') { callback(deliveryState('EMPTY', {canSend: true})); loaded(); } else callback(deliveryState('UNCONFIRMED', {canCheck: true, operationToken: message.operationToken})); },
+  };
+  f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
+  const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
+  const controller = mountPopup(doc, f.api);
+  await Promise.race([loadedPromise, new Promise((_,reject) => setTimeout(() => reject(new Error('Delivery client did not load')), 1000))]); await flush();
+  assert.deepEqual(messages.map(message => message.action), ['load']); assert.equal(f.calls.length, 0); assert.equal(elements.get('send').hidden, true);
+  await elements.get('read').handlers.click({isTrusted: true}); assert.equal(elements.get('send').hidden, false);
+  await elements.get('send').handlers.click({isTrusted: false}); assert.deepEqual(messages.map(message => message.action), ['load']);
+  await elements.get('send').handlers.click({isTrusted: true}); assert.deepEqual(messages.map(message => message.action), ['load', 'send']);
+  assert.deepEqual(messages[1].capture.binding, {tabId: 5, windowId: 7, documentId: 'document-a'}); controller.dispose();
+});
+
+test('Firefox without the exact Chromium delivery marker retains Read with no delivery message', async () => {
+  const f = setup(), elements = new Map(), messages = [];
+  f.api.runtime = {getManifest: () => ({permissions: ['nativeMessaging'], background: {scripts: ['listing-delivery-background.mjs']}}), sendMessage: (...args) => messages.push(args)};
+  f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
+  const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
+  const controller = mountPopup(doc, f.api); await flush(); assert.deepEqual(messages, []); assert.equal(elements.get('delivery').hidden, true);
+  await elements.get('read').handlers.click({isTrusted: true}); assert.equal(elements.get('preview').hidden, false); assert.deepEqual(messages, []); controller.dispose();
+});
+
+test('malformed delivery state and missing capability cannot enable a send', async () => {
+  const d = deliveryFixture({load: async () => deliveryState('COMMITTED', {received: false, canSend: true})});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.send(); assert.equal(d.calls.some(([name]) => name === 'send'), false); f.controller.dispose();
 });
