@@ -223,25 +223,36 @@ def project_preview_observation(value):
 
 
 def scroll_evidence_ok(value):
-    keys=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative')
-    if not any(k in value for k in keys):return True
+    history=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative','previewScrollMethods','previewScrollMovement','previewScrollAttempt','previewScrollPhase','previewKeyScroll','postKeyBinding','postKeyFocus','previewPointer','previewScrollFailure','excerptBeforeScroll','excerptAfterScroll','keyScope')
+    if not any(k in value for k in history):return True
     before=project_preview_observation(value.get('previewBeforeScroll'))
     after=project_preview_observation(value.get('previewAfterScroll'))
     fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     cumulative=value.get('previewCumulative')
     methods=value.get('previewScrollMethods');movement=value.get('previewScrollMovement')
-    methods_ok=(type(methods) is list and 0<len(methods)<=4 and methods[0]=='POINTER_WHEEL'
+    attempt=value.get('previewScrollAttempt');phase=value.get('previewScrollPhase')
+    key_history=any(key in value for key in ('previewKeyScroll','postKeyBinding','postKeyFocus','keyScope'))
+    before_excerpt=project_excerpt_observation(value.get('excerptBeforeScroll'))
+    after_excerpt=project_excerpt_observation(value.get('excerptAfterScroll'))
+    current=project_preview_observation(value.get('previewObservation'))
+    methods_ok=('previewScrollFailure' not in value and type(attempt) is int and 1<=attempt<=4 and type(phase) is str
+                and phase in ('POST_KEY_BINDING','POST_OBSERVATION')
+                and type(methods) is list and 0<len(methods)<=4 and methods[0] in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN')
                 and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
-                and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
+                and len(methods)==attempt and methods.count('FOCUSED_PAGE_DOWN')<=1
+                and type(movement) is list and len(movement)==len(methods)
                 and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and (not key_history or 'FOCUSED_PAGE_DOWN' in methods)
                 and ('FOCUSED_PAGE_DOWN' not in methods or (value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
-                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')))
+                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')
+                     and value.get('keyScope')=={'phase':'COMPLETE','result':'MATCHED'}))
                 and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
                      (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
                       and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
                       and value.get('postKeyBinding')=='MATCHED'
                       and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING'))))
-    return (methods_ok and before is not None and after is not None
+    return (methods_ok and before is not None and after is not None and current is not None
+            and before_excerpt is not None and after_excerpt is not None and current['binding']=='MATCHED'
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
             and type(cumulative) is dict and set(cumulative)==fields

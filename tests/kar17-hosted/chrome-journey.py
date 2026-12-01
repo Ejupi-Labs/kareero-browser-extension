@@ -179,10 +179,16 @@ class Driver:
              native(['getwindowpid', window]) == str(self.pid), 'FOREGROUND_CHROME_UNAVAILABLE')
         return window
 
-    def key(self, key, *, window=None):
+    def key(self, key, *, window=None, deadline=None, pre_dispatch=None):
         actual = self.bound_window()
         need(window is None or actual == window, 'FOREGROUND_CHROME_CHANGED')
-        native(['key', '--clearmodifiers', key])
+        if pre_dispatch is not None:pre_dispatch()
+        if deadline is None:
+            native(['key', '--clearmodifiers', key])
+        else:
+            remaining=deadline-time.monotonic()
+            need(remaining>0,'PREVIEW_SCROLL_UNAVAILABLE')
+            native(['key', '--clearmodifiers', key],seconds=min(2,remaining))
 
     def type_text(self, text, *, window=None):
         actual = self.bound_window()
@@ -1036,72 +1042,122 @@ class Driver:
         except Exception:return None
 
     def scroll_focused_popup(self, bound, ready, facts):
-        """One Page Down on an exactly owned, noneditable focused popup target."""
-        document,window=bound
-        def witness():
-            facts['previewScrollPhase']='KEY_FOCUS_BINDING'
-            need(self.pointer_popup_document()==bound and self.bound_window()==window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
-            listing=getattr(self,'scroll_listing',None)
-            need(type(listing) is tuple and len(listing)==2 and listing[1]==window, 'PREVIEW_SCROLL_UNAVAILABLE')
-            matching=[]
-            for candidate in self.shown_documents(LISTING):
-                if not any(candidate==prior for prior in matching):matching.append(candidate)
-            need(len(matching)==1 and matching[0]==listing[0]
-                 and len(self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0]))==1,
-                 'PREVIEW_SCROLL_UNAVAILABLE')
-            focused=[]
-            for node in self.nodes(document):
-                if self.shown(node) and node.get_state_set().contains(self.ax.StateType.FOCUSED) and not any(node==prior for prior in focused):focused.append(node)
-            need(len(focused)==1,'PREVIEW_SCROLL_UNAVAILABLE')
-            node=focused[0];state=node.get_state_set()
-            need(not state.contains(self.ax.StateType.EDITABLE) and state.contains(self.ax.StateType.ENABLED)
-                 and state.contains(self.ax.StateType.SENSITIVE), 'PREVIEW_SCROLL_UNAVAILABLE')
-            is_document=node==document and node.get_role()==self.ax.Role.DOCUMENT_WEB
-            is_button=(node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing'
-                       and self.document_ancestor(node)==document)
-            need(is_document or is_button,'PREVIEW_SCROLL_UNAVAILABLE')
-            need(self.pointer_popup_document()==bound and self.bound_window()==window,'PREVIEW_SCROLL_UNAVAILABLE')
-            return node
-        self.key_scope_facts=facts
+        """One Page Down after one owned-surface scan and a narrow final recheck."""
+        document,window=bound;self.key_scope_facts=facts
         deadline=min(self.expires,time.monotonic()+8)
-        facts['keyScope']={'phase':'OWNER','result':'CHECKING'}
+        facts['previewScrollPhase']='KEY_FOCUS_BINDING'
+        phase='OWNER'
+        def mark(result):facts['keyScope']={'phase':phase,'result':result}
+        def guard():
+            if time.monotonic()>=deadline:
+                mark('TIMEOUT');raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        def require(condition):
+            if not condition:
+                mark('TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE')
+                raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        def unique(nodes):
+            found=[]
+            for node in nodes:
+                if not any(node==prior for prior in found):found.append(node)
+            return found
         try:
-            owner=self.folder_focus((window,),deadline)
+            mark('CHECKING');guard();require(self.folder_focus((window,),deadline)==window)
+            listing=getattr(self,'scroll_listing',None)
+            phase='LISTING';mark('CHECKING')
+            require(type(listing) is tuple and len(listing)==2 and listing[1]==window)
+            phase='POPUP';mark('CHECKING');guard()
+            nodes=list(self.nodes(self.roots()));documents=[]
+            for node in nodes:
+                if node.get_role()!=self.ax.Role.DOCUMENT_WEB or not self.shown(node):continue
+                interface=node.get_document_iface()
+                uri=interface.get_document_attribute_value('URI') if interface is not None else None
+                require(isinstance(uri,str) and bool(uri))
+                if (node==document and uri!=self.popup_uri) or (node==listing[0] and uri!=LISTING):
+                    mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED')
+                if uri in (LISTING,self.popup_uri):
+                    path=self._menu_path(node);require(path is not None)
+                    duplicates=[item for item in documents if item[0]==node]
+                    if duplicates:
+                        prior=duplicates[0]
+                        require(len(duplicates)==1 and prior[1]==uri and len(prior[2])==len(path)
+                                and all(a==b for a,b in zip(prior[2],path)))
+                    else:documents.append((node,uri,path))
+            popup_docs=[item for item in documents if item[1]==self.popup_uri]
+            listing_docs=[item for item in documents if item[1]==LISTING]
+            if len(popup_docs)>1 or (len(popup_docs)==1 and popup_docs[0][0]!=document):
+                mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED')
+            require(len(popup_docs)==1)
+            phase='LISTING';mark('CHECKING')
+            if len(listing_docs)>1 or (len(listing_docs)==1 and listing_docs[0][0]!=listing[0]):
+                mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED')
+            require(len(listing_docs)==1)
+            headings=unique(node for node in nodes if self.shown(node) and node.get_role()==self.ax.Role.HEADING
+                            and node.get_name()==TITLE and self.document_ancestor(node)==listing[0])
+            require(len(headings)==1)
+            phase='FOCUS';mark('CHECKING');guard()
+            inside=[node for node in nodes if self.document_ancestor(node)==document]
+            focused=unique(node for node in inside if self.shown(node) and node.get_state_set().contains(self.ax.StateType.FOCUSED))
+            statuses=unique(node for node in inside if self.shown(node) and node.get_name()=='Listing ready to review.')
+            require(len(focused)==1 and len(statuses)==1)
+            node=focused[0];status=statuses[0]
+            def safe_target():
+                state=node.get_state_set()
+                is_document=node==document and node.get_role()==self.ax.Role.DOCUMENT_WEB
+                is_button=(node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing'
+                           and self.document_ancestor(node)==document)
+                return (self.shown(node) and state.contains(self.ax.StateType.FOCUSED)
+                        and state.contains(self.ax.StateType.ENABLED) and state.contains(self.ax.StateType.SENSITIVE)
+                        and not state.contains(self.ax.StateType.EDITABLE) and (is_document or is_button))
+            require(safe_target())
+            phase='GEOMETRY';mark('CHECKING');guard()
+            client=client_geometry(window);popup_rect=self.native_rect(document)
+            popup=(popup_rect.x,popup_rect.y,popup_rect.width,popup_rect.height)
+            cx,cy,cw,ch=client
+            require(cx<=popup[0] and cy<=popup[1] and popup[0]+popup[2]<=cx+cw and popup[1]+popup[3]<=cy+ch)
+            roles={self.ax.Role.FRAME,self.ax.Role.WINDOW,self.ax.Role.DIALOG}
+            active=[]
+            for ancestor in self.ancestors(document):
+                if self.shown(ancestor) and ancestor.get_role() in roles and ancestor.get_state_set().contains(self.ax.StateType.ACTIVE):
+                    rect=self.native_rect(ancestor)
+                    if all(abs(a-b)<=2 for a,b in zip((rect.x,rect.y,rect.width,rect.height),client)):active.append(ancestor)
+            require(bool(active))
+            baseline=(listing[0],headings[0],popup,client)
+            phase='REBIND';mark('CHECKING');guard()
+            require(self.folder_focus((window,),deadline)==window)
+            popup_iface=document.get_document_iface();listing_iface=listing[0].get_document_iface()
+            popup_uri=popup_iface.get_document_attribute_value('URI') if popup_iface is not None else None
+            listing_uri=listing_iface.get_document_attribute_value('URI') if listing_iface is not None else None
+            require(isinstance(popup_uri,str) and bool(popup_uri) and isinstance(listing_uri,str) and bool(listing_uri))
+            if popup_uri!=self.popup_uri or listing_uri!=LISTING:
+                mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED')
+            require(popup_iface is not None and listing_iface is not None
+                    and self.shown(document) and self.shown(listing[0]) and self.shown(headings[0])
+                    and headings[0].get_name()==TITLE and self.document_ancestor(headings[0])==listing[0]
+                    and self.shown(status) and status.get_name()=='Listing ready to review.'
+                    and self.document_ancestor(status)==document and safe_target())
+            popup_again=self.native_rect(document)
+            require((popup_again.x,popup_again.y,popup_again.width,popup_again.height)==popup
+                    and client_geometry(window)==client and self.folder_focus((window,),deadline)==window)
+            def final_focus():
+                nonlocal phase
+                phase='FOCUS';mark('CHECKING');guard()
+                require(safe_target() and self.shown(status) and status.get_name()=='Listing ready to review.'
+                        and self.document_ancestor(status)==document
+                        and popup_iface.get_document_attribute_value('URI')==self.popup_uri
+                        and listing_iface.get_document_attribute_value('URI')==LISTING
+                        and self.shown(listing[0]) and self.shown(headings[0])
+                        and headings[0].get_name()==TITLE and self.document_ancestor(headings[0])==listing[0])
+                guard();phase='COMPLETE';mark('MATCHED')
+            final_focus()
         except Stop as exc:
             if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED'):
-                facts['keyScope']={'phase':'OWNER','result':'CHANGED'}
-                raise Stop('POST_KEY_BINDING_CHANGED') from exc
+                mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED') from exc
             raise
-        if owner is None:
-            facts['keyScope']={'phase':'OWNER','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
-            raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        facts['keyScope']={'phase':'FOCUS','result':'CHECKING'}
-        try:
-            node=witness()
-            need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
-        except Stop as exc:
-            if str(exc)=='PREVIEW_SCROLL_UNAVAILABLE':facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
-            raise
-        if time.monotonic()>=deadline:
-            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        baseline=self.key_scroll_scope(bound,deadline)
-        if baseline is None:raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        confirmation=self.key_scroll_scope(bound,deadline)
-        if confirmation is None:raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        if confirmation!=baseline:
-            facts['keyScope']={'phase':'REBIND','result':'CHANGED'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        facts['keyScope']={'phase':'FOCUS','result':'CHECKING'}
-        if time.monotonic()>=deadline:
-            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        try:need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
-        except Stop as exc:
-            if str(exc)=='PREVIEW_SCROLL_UNAVAILABLE':facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
-            raise
-        if time.monotonic()>=deadline:
-            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
-        facts['keyScope']={'phase':'COMPLETE','result':'MATCHED'}
+        except Exception as exc:
+            mark('TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE')
+            raise Stop('PREVIEW_SCROLL_UNAVAILABLE') from exc
         facts['previewScrollPhase']='KEY_DISPATCH_ATTEMPTED'
-        self.key('Page_Down',window=window)
+        self.key('Page_Down',window=window,deadline=deadline,pre_dispatch=final_focus)
         facts['previewScrollPhase']='KEY_DISPATCH_RETURNED'
         facts['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
         self.key_scroll_context=(bound,baseline,node)
@@ -1482,8 +1538,12 @@ def run_pointer(scope, ax, facts):
                 facts['previewCumulative'] = {key: 'OBSERVED' if key in accumulated else 'NOT_OBSERVED' for key in (*PREVIEW_FIELDS,'timestamp')}
         return (preview_state['ready'] and (((required-{EXCERPT})<=displayed and excerpt_observation['content']=='EXACT_MATCH' and any(UTC_READ.fullmatch(item) for item in displayed)) or
                 (preview_state['scrolls'] > 0 and len(accumulated)==len(PREVIEW_FIELDS)+1)))
+    def preview_or_ready():
+        if preview():return 'COMPLETE'
+        return 'READY' if facts.get('previewObservation',{}).get('status')=='READY' else None
     try:
-        driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=11)
+        if driver.await_value(preview_or_ready,'PREVIEW_FIELDS_UNAVAILABLE',seconds=11)=='READY':
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
     except Stop as exc:
         if (str(exc) != 'PREVIEW_FIELDS_UNAVAILABLE' or facts.get('previewObservation',{}).get('status') != 'READY'
                 or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
@@ -1499,7 +1559,36 @@ def run_pointer(scope, ax, facts):
                 if 'previewObservation' in facts:facts['previewAfterScroll']=facts['previewObservation'].copy()
                 if 'excerptObservation' in facts:facts['excerptAfterScroll']=facts['excerptObservation'].copy()
             raise Stop('POST_KEY_FOCUS_UNAVAILABLE')
-        for index in range(4):
+        # Attempt one bound Page Down as soon as the exact ready state appears,
+        # before any wheel input can move the focused control out of view.
+        facts['previewScrollAttempt']=1;preview_state['keyboardUsed']=True
+        marker_before=driver.scroll_marker(popup)
+        try:focus=driver.scroll_focused_popup(popup,None,facts)
+        except Stop as key_error:
+            if str(key_error)!='PREVIEW_SCROLL_UNAVAILABLE':raise
+            facts['previewScrollFailure']='KEY_FOCUS_UNAVAILABLE'
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from key_error
+        facts['previewScroll']='NATIVE_KEY_STEP_RETURNED'
+        facts.setdefault('previewScrollMethods',[]).append('FOCUSED_PAGE_DOWN')
+        preview_state['scrolls']+=1
+        facts['previewScrollPhase']='MOVEMENT_OBSERVATION'
+        marker_after=driver.scroll_marker(popup)
+        facts.setdefault('previewScrollMovement',[]).append(classify_scroll_movement(marker_before,marker_after))
+        facts['previewScrollPhase']='POST_OBSERVATION'
+        if focus not in ('SAME_SHOWING','SAME_NOT_SHOWING'):passive_stop()
+        try:
+            driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=1)
+            facts['previewAfterScroll']=facts['previewObservation'].copy()
+            facts['excerptAfterScroll']=facts['excerptObservation'].copy()
+            scroll_complete=True
+        except Stop as poll_error:
+            if str(poll_error)!='PREVIEW_FIELDS_UNAVAILABLE':raise
+            facts['previewAfterScroll']=facts['previewObservation'].copy()
+            facts['excerptAfterScroll']=facts['excerptObservation'].copy()
+            if (facts['previewObservation'].get('status') not in ('READY','NONE_OBSERVED')
+                    or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
+            scroll_complete=False
+        for index in range(1,4) if not scroll_complete else ():
             if preview_state.get('keyboardUsed',False):
                 focus=driver.rebind_key_scroll(facts)
                 if focus not in ('SAME_SHOWING','SAME_NOT_SHOWING'):passive_stop()
@@ -1551,7 +1640,8 @@ def run_pointer(scope, ax, facts):
                 facts['excerptAfterScroll'] = facts['excerptObservation'].copy()
                 if (facts['previewObservation'].get('status') not in ('READY','NONE_OBSERVED')
                         or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
-        else:raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
+        else:
+            if not scroll_complete:raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
     facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
     if preview_state.get('keyboardUsed',False):
         if driver.rebind_key_scroll(facts) not in ('SAME_SHOWING','SAME_NOT_SHOWING'):

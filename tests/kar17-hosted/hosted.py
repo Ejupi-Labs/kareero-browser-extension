@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '12c59a7f8553b7ff3a6c4363bf14e7232af387845901548ae9751fd427a02323',
+    'browser-session.py': '1d74220ed768b8928df521115278cb8b12c153ed340a9fd4a267b67afb1403b6',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '9f77dd60df8015c2c28e2312d7a4d0cc80be1708c67386c2854807fb5cda4283',
+    'chrome-journey.py': '799a2479f44aa05979aa903dfa374fbcdc7bccddabc172760fb8e4d95762435f',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -451,25 +451,36 @@ def project_preview_observation(value):
 
 
 def scroll_evidence_ok(value):
-    keys=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative')
-    if not any(k in value for k in keys):return True
+    history=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative','previewScrollMethods','previewScrollMovement','previewScrollAttempt','previewScrollPhase','previewKeyScroll','postKeyBinding','postKeyFocus','previewPointer','previewScrollFailure','excerptBeforeScroll','excerptAfterScroll','keyScope')
+    if not any(k in value for k in history):return True
     before=project_preview_observation(value.get('previewBeforeScroll'))
     after=project_preview_observation(value.get('previewAfterScroll'))
     fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     cumulative=value.get('previewCumulative')
     methods=value.get('previewScrollMethods');movement=value.get('previewScrollMovement')
-    methods_ok=(type(methods) is list and 0<len(methods)<=4 and methods[0]=='POINTER_WHEEL'
+    attempt=value.get('previewScrollAttempt');phase=value.get('previewScrollPhase')
+    key_history=any(key in value for key in ('previewKeyScroll','postKeyBinding','postKeyFocus','keyScope'))
+    before_excerpt=project_excerpt_observation(value.get('excerptBeforeScroll'))
+    after_excerpt=project_excerpt_observation(value.get('excerptAfterScroll'))
+    current=project_preview_observation(value.get('previewObservation'))
+    methods_ok=('previewScrollFailure' not in value and type(attempt) is int and 1<=attempt<=4 and type(phase) is str
+                and phase in ('POST_KEY_BINDING','POST_OBSERVATION')
+                and type(methods) is list and 0<len(methods)<=4 and methods[0] in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN')
                 and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
-                and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
+                and len(methods)==attempt and methods.count('FOCUSED_PAGE_DOWN')<=1
+                and type(movement) is list and len(movement)==len(methods)
                 and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and (not key_history or 'FOCUSED_PAGE_DOWN' in methods)
                 and ('FOCUSED_PAGE_DOWN' not in methods or (value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
-                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')))
+                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')
+                     and value.get('keyScope')=={'phase':'COMPLETE','result':'MATCHED'}))
                 and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
                      (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
                       and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
                       and value.get('postKeyBinding')=='MATCHED'
                       and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING'))))
-    return (methods_ok and before is not None and after is not None
+    return (methods_ok and before is not None and after is not None and current is not None
+            and before_excerpt is not None and after_excerpt is not None and current['binding']=='MATCHED'
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
             and type(cumulative) is dict and set(cumulative)==fields
