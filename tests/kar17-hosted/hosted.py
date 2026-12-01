@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'bda8676d5bac2ff5b56beb0305deee50c74fb5b081a8a85a8d714077ee3b1225',
+    'browser-session.py': 'b0cad2911b89744d602435968a561baaa3c239b2dc85a5cef8957c2a4f6e547b',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '6aa0c682a5d338a7ec75de53b72b29c2da8a06f37e8c7d8789e22f9c16ceca4d',
+    'chrome-journey.py': 'd937d57949bbe292a45f3af7c6df3c06fa7c6ce1ac1eec5518525741516e35df',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -59,7 +59,8 @@ DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCO
                   'CHROME_IDENTITY_UNAVAILABLE', 'CHROME_IDENTITY_CHANGED', 'JOURNEY_DEADLINE',
                   'FOREGROUND_CHROME_UNAVAILABLE', 'ACCESSIBILITY_TREE_UNAVAILABLE', 'ACCESSIBILITY_BUS_UNAVAILABLE',
                   'CHROME_ACCESSIBILITY_UNAVAILABLE', 'CHROME_ACCESSIBILITY_AMBIGUOUS', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
-                  'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
+                  'POST_KEY_BINDING_CHANGED', 'POST_KEY_BINDING_UNAVAILABLE', 'POST_KEY_FOCUS_UNAVAILABLE',
+    'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
                   'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
                   'FOLDER_CHOOSER_BINDING_CHANGED', 'FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','FOLDER_REBIND_UNAVAILABLE', 'FOLDER_PARENT_RETURN_UNAVAILABLE', 'POST_INSTALL_PARENT_UNAVAILABLE', 'POST_INSTALL_FOREIGN_WINDOW', 'POST_INSTALL_FOREIGN_OWNER', 'PIN_DETAILS_UNAVAILABLE', 'PIN_DETAILS_CHANGED', 'PIN_EXTENSION_UNAVAILABLE', 'PIN_CONTROL_UNAVAILABLE', 'PIN_CONTROL_CHANGED', 'PIN_FOCUS_UNAVAILABLE', 'PIN_NOT_CONFIRMED', 'PINNED_TOOLBAR_BINDING_UNAVAILABLE', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
                   'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
@@ -461,9 +462,13 @@ def scroll_evidence_ok(value):
                 and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
                 and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
                 and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and ('FOCUSED_PAGE_DOWN' not in methods or (value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
+                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')))
                 and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
                      (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
-                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED')))
+                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
+                      and value.get('postKeyBinding')=='MATCHED'
+                      and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING'))))
     return (methods_ok and before is not None and after is not None
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
@@ -564,9 +569,14 @@ def public_session(data):
         if exact_excerpt_evidence(journey):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(journey.get('excerptMatchObservation'))
-        if journey.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
+        if journey.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':
+            output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
+            binding=journey.get('postKeyBinding');focus=journey.get('postKeyFocus')
+            if ((binding=='MATCHED' and focus in ('SAME_SHOWING','SAME_NOT_SHOWING','UNAVAILABLE','DIFFERENT','AMBIGUOUS'))
+                    or (binding in ('UNAVAILABLE','CHANGED') and focus=='NOT_SAMPLED')):
+                output['postKeyBinding']=binding;output['postKeyFocus']=focus
         attempt=journey.get('previewScrollAttempt');phase=journey.get('previewScrollPhase')
-        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','POST_KEY_BINDING','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
             if journey.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET'):
                 output['previewPointer']=journey['previewPointer']

@@ -44,6 +44,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_
     'CHROME_IDENTITY_UNAVAILABLE', 'CHROME_IDENTITY_CHANGED', 'JOURNEY_DEADLINE',
     'FOREGROUND_CHROME_UNAVAILABLE', 'ACCESSIBILITY_TREE_UNAVAILABLE', 'ACCESSIBILITY_BUS_UNAVAILABLE',
     'CHROME_ACCESSIBILITY_UNAVAILABLE', 'CHROME_ACCESSIBILITY_AMBIGUOUS', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+    'POST_KEY_BINDING_CHANGED', 'POST_KEY_BINDING_UNAVAILABLE', 'POST_KEY_FOCUS_UNAVAILABLE',
     'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
     'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
     'FOLDER_CHOOSER_BINDING_CHANGED', 'FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','FOLDER_REBIND_UNAVAILABLE', 'FOLDER_PARENT_RETURN_UNAVAILABLE', 'POST_INSTALL_PARENT_UNAVAILABLE', 'POST_INSTALL_FOREIGN_WINDOW', 'POST_INSTALL_FOREIGN_OWNER', 'PIN_DETAILS_UNAVAILABLE', 'PIN_DETAILS_CHANGED', 'PIN_EXTENSION_UNAVAILABLE', 'PIN_CONTROL_UNAVAILABLE', 'PIN_CONTROL_CHANGED', 'PIN_FOCUS_UNAVAILABLE', 'PIN_NOT_CONFIRMED', 'PINNED_TOOLBAR_BINDING_UNAVAILABLE', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
@@ -233,9 +234,13 @@ def scroll_evidence_ok(value):
                 and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
                 and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
                 and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and ('FOCUSED_PAGE_DOWN' not in methods or (value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
+                     and value.get('postKeyBinding')=='MATCHED' and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING')))
                 and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
                      (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
-                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED')))
+                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
+                      and value.get('postKeyBinding')=='MATCHED'
+                      and value.get('postKeyFocus') in ('SAME_SHOWING','SAME_NOT_SHOWING'))))
     return (methods_ok and before is not None and after is not None
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
@@ -344,9 +349,14 @@ def public_driver(result):
         if exact_excerpt_evidence(result):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(result.get('excerptMatchObservation'))
-        if result.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
+        if result.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':
+            output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
+            binding=result.get('postKeyBinding');focus=result.get('postKeyFocus')
+            if ((binding=='MATCHED' and focus in ('SAME_SHOWING','SAME_NOT_SHOWING','UNAVAILABLE','DIFFERENT','AMBIGUOUS'))
+                    or (binding in ('UNAVAILABLE','CHANGED') and focus=='NOT_SAMPLED')):
+                output['postKeyBinding']=binding;output['postKeyFocus']=focus
         attempt=result.get('previewScrollAttempt');phase=result.get('previewScrollPhase')
-        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','POST_KEY_BINDING','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
             if result.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET'):
                 output['previewPointer']=result['previewPointer']

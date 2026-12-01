@@ -1064,16 +1064,117 @@ class Driver:
             return node
         node=witness()
         need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+        deadline=min(self.expires,time.monotonic()+2)
+        baseline=self.key_scroll_scope(bound,deadline)
+        need(baseline is not None and self.key_scroll_scope(bound,deadline)==baseline, 'PREVIEW_SCROLL_UNAVAILABLE')
         facts['previewScrollPhase']='KEY_DISPATCH_ATTEMPTED'
         self.key('Page_Down',window=window)
         facts['previewScrollPhase']='KEY_DISPATCH_RETURNED'
         facts['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
-        need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+        self.key_scroll_context=(bound,baseline,node)
+        return self.rebind_key_scroll(facts)
+
+    def key_scroll_scope(self,bound,deadline):
+        """Rejoin the exact X11 owner, installed popup, listing and native geometry."""
+        document,window=bound
+        try:
+            if self.folder_focus((window,),deadline)!=window:return None
+            current=self.pointer_popup_document()
+            if current is None:return None
+            need(current==bound,'POST_KEY_BINDING_CHANGED')
+            listing=getattr(self,'scroll_listing',None)
+            if type(listing) is not tuple or len(listing)!=2 or listing[1]!=window:return None
+            found=[]
+            for candidate in self.shown_documents(LISTING):
+                if not any(candidate==prior for prior in found):found.append(candidate)
+            if not found:return None
+            need(len(found)==1 and found[0]==listing[0], 'POST_KEY_BINDING_CHANGED')
+            headings=self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0])
+            if not headings:return None
+            need(len(headings)==1,'POST_KEY_BINDING_CHANGED')
+            popup_rect=self.native_rect(document);listing_rect=self.native_rect(listing[0]);client=client_geometry(window)
+            popup=(popup_rect.x,popup_rect.y,popup_rect.width,popup_rect.height)
+            original=(listing_rect.x,listing_rect.y,listing_rect.width,listing_rect.height)
+            current=self.pointer_popup_document()
+            if current is None or self.folder_focus((window,),deadline)!=window:return None
+            need(current==bound,'POST_KEY_BINDING_CHANGED')
+            found_after=[]
+            for candidate in self.shown_documents(LISTING):
+                if not any(candidate==prior for prior in found_after):found_after.append(candidate)
+            if not found_after:return None
+            need(len(found_after)==1 and found_after[0]==listing[0],'POST_KEY_BINDING_CHANGED')
+            headings_after=self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0])
+            if not headings_after:return None
+            need(len(headings_after)==1 and headings_after[0]==headings[0],'POST_KEY_BINDING_CHANGED')
+            again_popup=self.native_rect(document);again_listing=self.native_rect(listing[0])
+            need((again_popup.x,again_popup.y,again_popup.width,again_popup.height)==popup
+                 and (again_listing.x,again_listing.y,again_listing.width,again_listing.height)==original
+                 and client_geometry(window)==client,'POST_KEY_BINDING_CHANGED')
+            return (listing[0],headings[0],popup,original,client)
+        except Stop as exc:
+            if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED','FOREGROUND_CHROME_CHANGED','CHROME_ACCESSIBILITY_AMBIGUOUS'):
+                raise Stop('POST_KEY_BINDING_CHANGED') from exc
+            if str(exc) in ('NATIVE_INPUT_UNAVAILABLE','FOREGROUND_CHROME_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','POINTER_GEOMETRY_UNAVAILABLE','CHROME_IDENTITY_UNAVAILABLE'):
+                return None
+            raise
+        except Exception:return None
+
+    def rebind_key_scroll(self,facts,*,seconds=2):
+        """No input: classify the retained popup and its original focus separately."""
+        bound,baseline,original=self.key_scroll_context;document,_=bound
+        deadline=min(self.expires,time.monotonic()+seconds)
+        facts['previewScrollPhase']='POST_KEY_BINDING'
+        facts['postKeyBinding']='UNAVAILABLE';facts['postKeyFocus']='NOT_SAMPLED'
+        while time.monotonic()<deadline:
+            try:current=self.key_scroll_scope(bound,deadline)
+            except Stop as exc:
+                if str(exc)=='POST_KEY_BINDING_CHANGED':
+                    facts['postKeyBinding']='CHANGED';raise
+                raise
+            if current is None:
+                time.sleep(min(.1,max(0,deadline-time.monotonic())));continue
+            if current!=baseline:
+                facts['postKeyBinding']='CHANGED';raise Stop('POST_KEY_BINDING_CHANGED')
+            facts['postKeyBinding']='MATCHED';focused=[]
+            try:
+                for node in self.nodes(document):
+                    if node.get_state_set().contains(self.ax.StateType.FOCUSED) and not any(node==prior for prior in focused):focused.append(node)
+                if len(focused)>1:classification='AMBIGUOUS'
+                elif not focused:classification='UNAVAILABLE'
+                elif focused[0]!=original:classification='DIFFERENT'
+                else:
+                    state=original.get_state_set()
+                    valid=(not state.contains(self.ax.StateType.EDITABLE) and state.contains(self.ax.StateType.ENABLED)
+                           and state.contains(self.ax.StateType.SENSITIVE))
+                    same_document=(original==document and original.get_role()==self.ax.Role.DOCUMENT_WEB)
+                    same_button=(original.get_role()==self.ax.Role.PUSH_BUTTON and original.get_name()=='Read this listing'
+                                 and self.document_ancestor(original)==document)
+                    classification=('SAME_SHOWING' if self.shown(original) else 'SAME_NOT_SHOWING') if valid and (same_document or same_button) else 'DIFFERENT'
+            except Stop as exc:
+                if str(exc)=='JOURNEY_DEADLINE':raise
+                classification='UNAVAILABLE'
+            except Exception:classification='UNAVAILABLE'
+            try:after=self.key_scroll_scope(bound,deadline)
+            except Stop as exc:
+                if str(exc)=='POST_KEY_BINDING_CHANGED':facts['postKeyBinding']='CHANGED'
+                raise
+            if after is None:
+                facts['postKeyBinding']='UNAVAILABLE';facts['postKeyFocus']='NOT_SAMPLED'
+                time.sleep(min(.1,max(0,deadline-time.monotonic())));continue
+            if after!=baseline:
+                facts['postKeyBinding']='CHANGED';facts['postKeyFocus']='NOT_SAMPLED';raise Stop('POST_KEY_BINDING_CHANGED')
+            facts['postKeyFocus']=classification
+            if classification!='UNAVAILABLE':return classification
+            time.sleep(min(.1,max(0,deadline-time.monotonic())))
+        if facts['postKeyBinding']!='MATCHED':raise Stop('POST_KEY_BINDING_UNAVAILABLE')
+        return 'UNAVAILABLE'
 
     def scroll_owned_popup(self, bound, ready, facts):
         """One wheel step in the same bound popup after a positive component hit."""
         document, window = bound
         def witness():
+            if hasattr(self,'key_scroll_context'):
+                need(self.rebind_key_scroll(facts,seconds=1) in ('SAME_SHOWING','SAME_NOT_SHOWING'), 'POST_KEY_FOCUS_UNAVAILABLE')
             facts['previewScrollPhase']='TARGET_BINDING'
             need(self.pointer_popup_document() == bound and self.bound_window() == window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
             facts['previewScrollPhase']='GEOMETRY'
@@ -1333,7 +1434,20 @@ def run_pointer(scope, ax, facts):
                 or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
         facts['previewBeforeScroll'] = facts['previewObservation'].copy()
         facts['excerptBeforeScroll'] = facts['excerptObservation'].copy()
+        def passive_stop():
+            initial_focus=facts.get('postKeyFocus')
+            try:
+                if preview():facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+            finally:
+                driver.rebind_key_scroll(facts)
+                if initial_focus in ('DIFFERENT','AMBIGUOUS','UNAVAILABLE'):facts['postKeyFocus']=initial_focus
+                if 'previewObservation' in facts:facts['previewAfterScroll']=facts['previewObservation'].copy()
+                if 'excerptObservation' in facts:facts['excerptAfterScroll']=facts['excerptObservation'].copy()
+            raise Stop('POST_KEY_FOCUS_UNAVAILABLE')
         for index in range(4):
+            if preview_state.get('keyboardUsed',False):
+                focus=driver.rebind_key_scroll(facts)
+                if focus not in ('SAME_SHOWING','SAME_NOT_SHOWING'):passive_stop()
             facts['previewScrollAttempt']=index+1
             facts.pop('previewPointer',None);facts.pop('previewScrollFailure',None)
             def ready():
@@ -1355,7 +1469,7 @@ def run_pointer(scope, ax, facts):
                         and facts.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET')
                         and 'previewScrollFailure' not in facts and not preview_state.get('keyboardUsed',False)):
                     method='FOCUSED_PAGE_DOWN';preview_state['keyboardUsed']=True
-                    try:driver.scroll_focused_popup(popup,ready,facts)
+                    try:focus=driver.scroll_focused_popup(popup,ready,facts)
                     except Stop as key_error:
                         if str(key_error)!='PREVIEW_SCROLL_UNAVAILABLE':raise
                         facts['previewScrollFailure']='KEY_FOCUS_UNAVAILABLE'
@@ -1370,6 +1484,7 @@ def run_pointer(scope, ax, facts):
             marker_after=driver.scroll_marker(popup)
             facts.setdefault('previewScrollMovement',[]).append(classify_scroll_movement(marker_before,marker_after))
             facts['previewScrollPhase']='POST_OBSERVATION'
+            if method=='FOCUSED_PAGE_DOWN' and focus not in ('SAME_SHOWING','SAME_NOT_SHOWING'):passive_stop()
             try:
                 driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=1)
                 facts['previewAfterScroll'] = facts['previewObservation'].copy()
@@ -1383,8 +1498,14 @@ def run_pointer(scope, ax, facts):
                         or facts.get('excerptObservation',{}).get('content') in ('EMPTY_FALLBACK','EMPTY','MISMATCH')):raise
         else:raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
     facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    if preview_state.get('keyboardUsed',False):
+        if driver.rebind_key_scroll(facts) not in ('SAME_SHOWING','SAME_NOT_SHOWING'):
+            raise Stop('POST_KEY_FOCUS_UNAVAILABLE')
     extent=driver.native_rect(popup[0]);facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
     need(driver.pointer_popup_document()==popup,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    if preview_state.get('keyboardUsed',False):
+        if driver.rebind_key_scroll(facts) not in ('SAME_SHOWING','SAME_NOT_SHOWING'):
+            raise Stop('POST_KEY_FOCUS_UNAVAILABLE')
     driver.key('Escape',window=popup[1]);driver.await_value(driver.listing_returned,'BROWSER_RETURN_UNAVAILABLE')
     facts['pointerEscape']='LISTING_CONTEXT_OBSERVED'
     facts['stage']='COMPLETE';facts['outcome']='POINTER_READ_PREVIEW_OBSERVED'
