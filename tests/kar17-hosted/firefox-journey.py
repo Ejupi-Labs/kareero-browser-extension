@@ -690,7 +690,8 @@ class Driver:
                 if str(exc) not in retryable or time.monotonic() >= end: raise
                 time.sleep(.15)
 
-    def chooser_location(self, dialog, window, parent_window, parent_title, phase, expected=None):
+    def chooser_location(self, dialog, window, parent_window, parent_title, phase, expected=None,
+                         allow_prefill=False, require_selection=False):
         need(phase in ('BEFORE', 'AFTER'), 'CHOOSER_LOCATION_BEFORE_UNAVAILABLE')
         def fail(suffix): raise Stop('CHOOSER_LOC_' + phase + '_' + suffix)
         def owned():
@@ -706,15 +707,34 @@ class Driver:
             except Stop: raise
             except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_AX') from exc
         def value(node):
-            try:
-                text = node.get_text_iface()
-                if text is None: fail('VALUE')
-                count = text.get_character_count()
-                wanted = '' if phase == 'BEFORE' else self.scope['xpiPath']
-                if type(count) is not int or count < 0 or count > 4096 or count != len(wanted): fail('VALUE')
-                if text.get_text(0, count) != wanted: fail('VALUE')
-            except Stop: raise
-            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_VALUE') from exc
+            try: text = node.get_text_iface()
+            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_TEXT') from exc
+            if text is None: fail('TEXT')
+            try: count = text.get_character_count()
+            except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_COUNT') from exc
+            if type(count) is not int or count < 0 or count > 4096: fail('COUNT')
+            if phase == 'BEFORE':
+                if count > 0 and not allow_prefill: fail('NONEMPTY')
+                if expected is not None and count != expected[4]: fail('CHANGED')
+                if require_selection:
+                    if count == 0: fail('SELECTION')
+                    try:
+                        selections = text.get_n_selections()
+                        if type(selections) is not int or selections != 1: fail('SELECTION')
+                        selection = text.get_selection(0)
+                        if (selection is None or type(selection.start_offset) is not int or
+                                type(selection.end_offset) is not int or
+                                selection.start_offset != 0 or selection.end_offset != count): fail('SELECTION')
+                    except Stop: raise
+                    except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_SELECTION') from exc
+            else:
+                wanted = self.scope['xpiPath']
+                if count != len(wanted): fail('VALUE')
+                try: readback = text.get_text(0, count)
+                except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_READ') from exc
+                if type(readback) is not str: fail('READ')
+                if readback != wanted: fail('VALUE')
+            return count
         def inspect(node):
             try:
                 if node.get_role() != self.ax.Role.TEXT: fail('ROLE')
@@ -742,13 +762,13 @@ class Driver:
             return x <= a and y <= b and a+c <= x+w and b+d <= y+h
         if not contains(body_box, item_box) or not contains(client, item_box): fail('GEOMETRY')
         snapshot=(node,item_box,body_box,client)
-        if expected is not None and snapshot != expected: fail('CHANGED')
-        value(node)
+        if expected is not None and snapshot != expected[:4]: fail('CHANGED')
+        count = value(node)
         owned()
         found = focused()
         if len(found) != 1 or found[0] != node: fail('CHANGED')
         inspect(node)
-        value(node)
+        if value(node) != count: fail('CHANGED')
         try:
             item2, body2 = self.rect(node), self.rect(dialog)
             final_geometry = ((item2.x,item2.y,item2.width,item2.height),
@@ -759,20 +779,20 @@ class Driver:
         found = focused()
         if len(found) != 1 or found[0] != node: fail('CHANGED')
         inspect(node)
-        value(node)
+        if value(node) != count: fail('CHANGED')
         try: current_window = self.bound_window()
         except Stop as exc:
             if str(exc) in ('FOREGROUND_FIREFOX_UNAVAILABLE', 'FOREGROUND_FIREFOX_CHANGED'): fail('OWNER')
             raise
         if current_window != window: fail('OWNER')
-        return snapshot
+        return snapshot + (count,)
 
     def wait_chooser_location(self, dialog, window, parent_window, parent_title, seconds=5):
         retryable = {'CHOOSER_LOC_BEFORE_NO_FOCUS', 'CHOOSER_LOC_BEFORE_ROLE',
                      'CHOOSER_LOC_BEFORE_STATE', 'CHOOSER_LOC_BEFORE_WITNESS'}
         end = time.monotonic() + seconds
         while True:
-            try: return self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE')
+            try: return self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', allow_prefill=True)
             except Stop as exc:
                 if str(exc) not in retryable or time.monotonic() >= end: raise
                 time.sleep(.15)
@@ -797,7 +817,13 @@ class Driver:
         need(self.owned_chooser(parent_window, parent_title) == (dialog, window), 'CHOOSER_FOREGROUND_UNAVAILABLE')
         self.key('ctrl+l', window=window)
         location = self.wait_chooser_location(dialog, window, parent_window, parent_title)
-        self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location)
+        self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location, allow_prefill=True)
+        if location[4] > 0:
+            self.key('ctrl+a', window=window)
+            self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
+                                  allow_prefill=True, require_selection=True)
+            self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
+                                  allow_prefill=True, require_selection=True)
         self.type_text(self.scope['xpiPath'], window)
         self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location)
         self.key('Return', window=window)
@@ -895,6 +921,8 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_X_GEOMETRY_UNAVAILABLE','CHOOSER_AX_RECT_UNAVAILABLE','CHOOSER_RECT_MISMATCH',
     'CHOOSER_LOC_BEFORE_NO_FOCUS','CHOOSER_LOC_BEFORE_AMBIGUOUS','CHOOSER_LOC_BEFORE_ROLE','CHOOSER_LOC_BEFORE_STATE','CHOOSER_LOC_BEFORE_WITNESS','CHOOSER_LOC_BEFORE_OWNER','CHOOSER_LOC_BEFORE_GEOMETRY','CHOOSER_LOC_BEFORE_VALUE','CHOOSER_LOC_BEFORE_CHANGED','CHOOSER_LOC_BEFORE_AX',
     'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
+    'CHOOSER_LOC_BEFORE_TEXT','CHOOSER_LOC_BEFORE_COUNT','CHOOSER_LOC_BEFORE_NONEMPTY','CHOOSER_LOC_BEFORE_SELECTION',
+    'CHOOSER_LOC_AFTER_TEXT','CHOOSER_LOC_AFTER_COUNT','CHOOSER_LOC_AFTER_READ',
     'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
