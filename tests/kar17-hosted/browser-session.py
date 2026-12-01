@@ -192,6 +192,32 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+def project_preview_observation(value):
+    fields = {'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+    if type(value) is not dict or set(value) != fields | {'binding','status'} or any(type(v) is not str for v in value.values()):return None
+    if value['binding'] == 'UNAVAILABLE':
+        if value['status'] != 'NOT_SAMPLED' or any(value[k] != 'NOT_SAMPLED' for k in fields):return None
+    elif value['binding'] == 'MATCHED':
+        if value['status'] not in ('READING','READY','INACCESSIBLE','UNSUPPORTED','UNVERIFIABLE','CHANGED','UNAVAILABLE','TIMEOUT','NONE_OBSERVED','MULTIPLE'):return None
+        if any(value[k] not in ('OBSERVED','NOT_OBSERVED') for k in fields):return None
+    else:return None
+    return dict(value)
+
+
+def scroll_evidence_ok(value):
+    keys=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative')
+    if not any(k in value for k in keys):return True
+    before=project_preview_observation(value.get('previewBeforeScroll'))
+    after=project_preview_observation(value.get('previewAfterScroll'))
+    fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+    cumulative=value.get('previewCumulative')
+    return (value.get('previewScroll')=='NATIVE_STEP_RETURNED' and before is not None and after is not None
+            and before['binding']=='MATCHED' and before['status']=='READY'
+            and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
+            and type(cumulative) is dict and set(cumulative)==fields
+            and all(type(v) is str and v=='OBSERVED' for v in cumulative.values()))
+
+
 def project_popup_observation(value):
     keys={'foreground','document','other','missingUri','ancestor','geometry'}
     if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
@@ -267,6 +293,7 @@ def public_driver(result):
     elif (result.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED' and stage=='COMPLETE'
           and all(output.get(k)==v for k,v in POINTER_FACTS.items())
           and all(output.get(k)==allowed[k] for k in ('browserAccessibility','nativeFolderChooser','nativeFolderResult','packageChannel'))
+          and scroll_evidence_ok(result)
           and not any(k in result for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
         output['outcome']='POINTER_READ_PREVIEW_OBSERVED'
     else:
@@ -284,6 +311,20 @@ def public_driver(result):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and result.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    preview_observation=project_preview_observation(result.get('previewObservation'))
+    if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED' and preview_observation is not None:
+        output['previewObservation']=preview_observation
+        before=project_preview_observation(result.get('previewBeforeScroll'))
+        after=project_preview_observation(result.get('previewAfterScroll'))
+        scroll=result.get('previewScroll')
+        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED'):
+            output['previewBeforeScroll']=before;output['previewScroll']=scroll
+            if scroll=='NATIVE_STEP_RETURNED' and after is not None:
+                output['previewAfterScroll']=after
+                cumulative=result.get('previewCumulative')
+                fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+                if type(cumulative) is dict and set(cumulative)==fields and all(type(v) is str and v in ('OBSERVED','NOT_OBSERVED') for v in cumulative.values()):
+                    output['previewCumulative']=dict(cumulative)
     popup_observation=project_popup_observation(result.get('popupObservation'))
     if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerMenuPrimary')=='OWNED_MENU_PRIMARY_CLICK_RETURNED' and popup_observation is not None:
         output['popupObservation']=popup_observation

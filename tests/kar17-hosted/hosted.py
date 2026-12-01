@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '640ca01788850e55ba969a96f0ebb05f263a630281b3e1b001b66085c82362f9',
+    'browser-session.py': 'fa97f607b85314a9ca2fabfb7d5412db4ed6c0e174e7b2fe6a144d196d04798e',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'c737e839b121d6319ebccd55cfd4aca22c1d198b5d45e2745bb995f8ba1ecec5',
+    'chrome-journey.py': '660c28b4984262c517c61f142a0d22f2b90baf9aa22214374749f4f9648034df',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -420,6 +420,32 @@ def renderer_observation(code, result):
     return {}
 
 
+def project_preview_observation(value):
+    fields = {'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+    if type(value) is not dict or set(value) != fields | {'binding','status'} or any(type(v) is not str for v in value.values()):return None
+    if value['binding'] == 'UNAVAILABLE':
+        if value['status'] != 'NOT_SAMPLED' or any(value[k] != 'NOT_SAMPLED' for k in fields):return None
+    elif value['binding'] == 'MATCHED':
+        if value['status'] not in ('READING','READY','INACCESSIBLE','UNSUPPORTED','UNVERIFIABLE','CHANGED','UNAVAILABLE','TIMEOUT','NONE_OBSERVED','MULTIPLE'):return None
+        if any(value[k] not in ('OBSERVED','NOT_OBSERVED') for k in fields):return None
+    else:return None
+    return dict(value)
+
+
+def scroll_evidence_ok(value):
+    keys=('previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative')
+    if not any(k in value for k in keys):return True
+    before=project_preview_observation(value.get('previewBeforeScroll'))
+    after=project_preview_observation(value.get('previewAfterScroll'))
+    fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+    cumulative=value.get('previewCumulative')
+    return (value.get('previewScroll')=='NATIVE_STEP_RETURNED' and before is not None and after is not None
+            and before['binding']=='MATCHED' and before['status']=='READY'
+            and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
+            and type(cumulative) is dict and set(cumulative)==fields
+            and all(type(v) is str and v=='OBSERVED' for v in cumulative.values()))
+
+
 def project_popup_observation(value):
     keys={'foreground','document','other','missingUri','ancestor','geometry'}
     if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
@@ -506,6 +532,23 @@ def public_session(data):
     if (stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') and journey.get('keyboardRoute')=='EXTENSIONS_MENU_TWICE'
             and output.get('keyboardOpen')=='NAMED_ACTION_AND_POPUP_OBSERVED' and output.get('firstEscape')=='LISTING_CONTEXT_OBSERVED'):
         output['keyboardRoute']='EXTENSIONS_MENU_TWICE'
+    preview_observation=project_preview_observation(journey.get('previewObservation'))
+    if stage in ('POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerRead')=='OWNED_READ_CLICK_RETURNED' and preview_observation is not None:
+        output['previewObservation']=preview_observation
+        width,height=journey.get('popupNativeWidth'),journey.get('popupNativeHeight')
+        if type(width) is int and type(height) is int and 0<width<=8192 and 0<height<=8192:
+            output['popupNativeWidth']=width;output['popupNativeHeight']=height
+        before=project_preview_observation(journey.get('previewBeforeScroll'))
+        after=project_preview_observation(journey.get('previewAfterScroll'))
+        scroll=journey.get('previewScroll')
+        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED'):
+            output['previewBeforeScroll']=before;output['previewScroll']=scroll
+            if scroll=='NATIVE_STEP_RETURNED' and after is not None:
+                output['previewAfterScroll']=after
+                cumulative=journey.get('previewCumulative')
+                fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+                if type(cumulative) is dict and set(cumulative)==fields and all(type(v) is str and v in ('OBSERVED','NOT_OBSERVED') for v in cumulative.values()):
+                    output['previewCumulative']=dict(cumulative)
     popup_observation=project_popup_observation(journey.get('popupObservation'))
     if stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE') and output.get('pointerMenuPrimary')=='OWNED_MENU_PRIMARY_CLICK_RETURNED' and popup_observation is not None:
         output['popupObservation']=popup_observation
@@ -561,6 +604,7 @@ def public_session(data):
     pointer_required=(required-{'toolbarSetup','initialPreview','firstEscape','keyboardOpen','readFocus','readEnter','preview','secondEscape'}) | set(POINTER_FACTS)
     if (data.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome')=='POINTER_READ_PREVIEW_OBSERVED'
             and stage=='COMPLETE' and pointer_required<=output.keys()
+            and scroll_evidence_ok(journey)
             and not any(k in journey for k in ('keyboardOpen','readFocus','readEnter','firstEscape','secondEscape'))):
         output['outcome']='POINTER_OBSERVED_PENDING_OUTER_CUSTODY'
     return output

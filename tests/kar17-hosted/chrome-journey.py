@@ -33,6 +33,37 @@ MAX_NODES = 3200
 UTC_READ = re.compile(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z \(UTC\)\Z')
 
 
+PREVIEW_STATUS = {
+    'Reading this listing…': 'READING',
+    'Listing ready to review.': 'READY',
+    'Kareero couldn’t read this tab. Keep viewing the page, or reopen the browser action on a supported listing and try again.': 'INACCESSIBLE',
+    'Open a supported Odoo job listing, then try again.': 'UNSUPPORTED',
+    'This listing couldn’t be verified. Open it from the Odoo jobs list and try again.': 'UNVERIFIABLE',
+    'The page changed. Open the listing you want and read it again.': 'CHANGED',
+    'Couldn’t read this listing right now. Try again.': 'UNAVAILABLE',
+    'Reading took too long. Try again.': 'TIMEOUT',
+}
+PREVIEW_FIELDS = {'title': TITLE, 'excerpt': EXCERPT, 'listingUrl': LISTING,
+    'source': 'Odoo Recruitment · Job 1', 'employer': 'Employer not identified on this listing.',
+    'readAtLabel': 'Read at'}
+
+
+def preview_observation(displayed):
+    """Classify exact displayed names without exposing the names or other text."""
+    statuses = {code for text, code in PREVIEW_STATUS.items() if text in displayed}
+    result = {'binding': 'MATCHED', 'status': next(iter(statuses)) if len(statuses) == 1
+              else ('MULTIPLE' if statuses else 'NONE_OBSERVED')}
+    result.update({key: 'OBSERVED' if value in displayed else 'NOT_OBSERVED'
+                   for key, value in PREVIEW_FIELDS.items()})
+    result['timestamp'] = 'OBSERVED' if any(UTC_READ.fullmatch(item) for item in displayed) else 'NOT_OBSERVED'
+    return result
+
+
+def unavailable_preview_observation():
+    return {'binding': 'UNAVAILABLE', 'status': 'NOT_SAMPLED',
+            **{key: 'NOT_SAMPLED' for key in (*PREVIEW_FIELDS, 'timestamp')}}
+
+
 class Stop(Exception):
     pass
 
@@ -871,6 +902,30 @@ class Driver:
         need(node is not None,'POINTER_READ_UNAVAILABLE')
         self.pointer_click(node,document,window,lambda:unique()==node)
 
+    def scroll_owned_popup(self, bound, ready):
+        """One wheel step in the same bound popup after a positive component hit."""
+        document, window = bound
+        def witness():
+            need(self.pointer_popup_document() == bound and self.bound_window() == window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
+            rect = self.native_rect(document)
+            x, y, w, h = rect.x, rect.y, rect.width, rect.height
+            cx, cy, cw, ch = client_geometry(window)
+            need(cx <= x and cy <= y and x+w <= cx+cw and y+h <= cy+ch and w >= 8 and h >= 8, 'PREVIEW_SCROLL_UNAVAILABLE')
+            px, py = x+w//2, y+h//2
+            component = document.get_component_iface()
+            hit = component.get_accessible_at_point(px, py, self.ax.CoordType.SCREEN) if component else None
+            need(hit is not None and (hit == document or self.document_ancestor(hit) == document), 'PREVIEW_SCROLL_UNAVAILABLE')
+            need(self.pointer_popup_document() == bound and self.bound_window() == window, 'PREVIEW_SCROLL_UNAVAILABLE')
+            return (x,y,w,h,px,py,hit)
+        before = witness()
+        native(['mousemove','--sync',str(before[4]),str(before[5])])
+        need(witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
+        position = native(['getmouselocation','--shell']); coords = {}
+        for line in position.splitlines():
+            if match := re.fullmatch(r'(X|Y)=(-?[0-9]+)',line): coords[match[1]] = int(match[2])
+        need(coords == {'X': before[4], 'Y': before[5]} and witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
+        native(['click','5'])
+
     def listing_title(self):
         bound = self.showing_bound_document(LISTING)
         return bound is not None and self.matching({TITLE}, {self.ax.Role.HEADING}, root=bound[0])
@@ -1016,12 +1071,65 @@ def run_pointer(scope, ax, facts):
     need('Listing preview' in initial and TITLE not in initial and EXCERPT not in initial,'INITIAL_POPUP_UNAVAILABLE')
     facts['pointerInitial']='EMPTY_OBSERVED'
     driver.pointer_read(popup);facts['pointerRead']='OWNED_READ_CLICK_RETURNED'
+    try:
+        if driver.pointer_popup_document() == popup:
+            extent = driver.native_rect(popup[0])
+            if driver.pointer_popup_document() == popup:
+                facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
+    except Stop as exc:
+        if str(exc) != 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE':raise
     required={TITLE,EXCERPT,LISTING,'Odoo Recruitment · Job 1','Employer not identified on this listing.','Read at'}
+    accumulated = set()
+    preview_state = {'ready': False, 'scrolls': 0}
     def preview():
-        if driver.pointer_popup_document()!=popup:return None
+        observed_popup=driver.pointer_popup_document()
+        if observed_popup!=popup:
+            facts['previewObservation']=unavailable_preview_observation()
+            if observed_popup is not None:raise Stop('POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            return None
         displayed=driver.visible_text(popup[0])
-        return required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed) and driver.pointer_popup_document()==popup
-    driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=8)
+        observed_popup=driver.pointer_popup_document()
+        if observed_popup!=popup:
+            facts['previewObservation']=unavailable_preview_observation()
+            if observed_popup is not None:raise Stop('POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            return None
+        facts['previewObservation']=preview_observation(displayed)
+        status = facts['previewObservation']['status']
+        if status in ('INACCESSIBLE','UNSUPPORTED','UNVERIFIABLE','CHANGED','UNAVAILABLE','TIMEOUT','MULTIPLE') or (preview_state['ready'] and status == 'READING'):
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
+        if status == 'READY':preview_state['ready'] = True
+        if preview_state['ready'] and status in ('READY','NONE_OBSERVED'):
+            accumulated.update(key for key in (*PREVIEW_FIELDS,'timestamp') if facts['previewObservation'][key]=='OBSERVED')
+            if preview_state['scrolls']:
+                facts['previewCumulative'] = {key: 'OBSERVED' if key in accumulated else 'NOT_OBSERVED' for key in (*PREVIEW_FIELDS,'timestamp')}
+        return ((required<=displayed and any(UTC_READ.fullmatch(item) for item in displayed)) or
+                (preview_state['scrolls'] > 0 and len(accumulated)==len(PREVIEW_FIELDS)+1))
+    try:
+        driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=11)
+    except Stop as exc:
+        if str(exc) != 'PREVIEW_FIELDS_UNAVAILABLE' or facts.get('previewObservation',{}).get('status') != 'READY':raise
+        facts['previewBeforeScroll'] = facts['previewObservation'].copy()
+        for _ in range(2):
+            def ready():
+                if driver.pointer_popup_document() != popup:return False
+                observed = preview_observation(driver.visible_text(popup[0]))
+                return preview_state['ready'] and observed['status'] in ('READY','NONE_OBSERVED') and driver.pointer_popup_document() == popup
+            try:
+                driver.scroll_owned_popup(popup, ready)
+            except Stop as scroll_error:
+                if str(scroll_error) != 'PREVIEW_SCROLL_UNAVAILABLE':raise
+                facts['previewScroll'] = 'BOUND_STEP_UNAVAILABLE';raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
+            facts['previewScroll'] = 'NATIVE_STEP_RETURNED'
+            preview_state['scrolls'] += 1
+            try:
+                driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=1)
+                facts['previewAfterScroll'] = facts['previewObservation'].copy()
+                break
+            except Stop as poll_error:
+                if str(poll_error) != 'PREVIEW_FIELDS_UNAVAILABLE':raise
+                facts['previewAfterScroll'] = facts['previewObservation'].copy()
+                if facts['previewObservation'].get('status') not in ('READY','NONE_OBSERVED'):raise
+        else:raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
     facts['pointerPreview']='SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
     extent=driver.native_rect(popup[0]);facts['popupNativeWidth']=extent.width;facts['popupNativeHeight']=extent.height
     need(driver.pointer_popup_document()==popup,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
