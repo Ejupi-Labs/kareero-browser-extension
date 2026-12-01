@@ -261,8 +261,11 @@ class Driver:
         chooser = self.await_value(lambda: self.owned_folder_chooser(parent), 'FOLDER_CHOOSER_UNAVAILABLE', seconds=8)
         facts['nativeFolderChooser'] = 'SAME_CHROME_X11_TRANSIENT_OBSERVED'
         self.key('ctrl+l', window=chooser)
+        time.sleep(.2)
         need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
+        self.key('ctrl+a', window=chooser)
         self.type_text(self.scope['extensionDir'], window=chooser)
+        time.sleep(.2)
         need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
         self.key('Return', window=chooser)
         self.await_value(lambda: self.parent_returned(parent), 'FOLDER_PARENT_RETURN_UNAVAILABLE', seconds=6)

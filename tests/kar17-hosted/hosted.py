@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '5b1b85c8823b0f4267762cd52e7d0e4972d3af647e29b44311f9aa994d2b5215',
+    'browser-session.py': 'b4afc1db36fa156a4095d3fb0ebd55970bbd476b4137385286f900ba1cc48973',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'ed623802172e63f041f417485c5159f2cb85649a4b723dec5582c05f429be096',
+    'chrome-journey.py': '6c1e0f4dc4bade23ac48bd456a16a1d3316911ae85e92c6ca7c0378db1826c6f',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -195,7 +195,7 @@ def install_chrome(work):
         'APT_UNAVAILABLE', privileged=True, timeout=420)
     run(['/usr/bin/env', 'DEBIAN_FRONTEND=noninteractive', '/usr/bin/apt-get', '-y', '--no-install-recommends',
          'install', str(deb), 'xvfb', 'xauth', 'x11-utils', 'xdotool', 'openbox', 'python3-gi',
-         'gir1.2-atspi-2.0', 'at-spi2-core', 'dbus-x11', 'iproute2'], 'APT_UNAVAILABLE', privileged=True, timeout=600)
+         'gir1.2-atspi-2.0', 'at-spi2-core', 'dbus-x11', 'iproute2', 'libgtk-4-1'], 'APT_UNAVAILABLE', privileged=True, timeout=600)
     version = run(['/usr/bin/dpkg-query', '-W', '-f=${Version}|${Architecture}', 'google-chrome-stable'],
                   'CHROME_INSTALL_UNAVAILABLE', output=True)
     binary = Path('/opt/google/chrome/chrome')
@@ -452,6 +452,8 @@ def public_session(data):
         output['startupSurface'] = data['startupSurface']
     if data.get('accessibilityActivation') == 'CHROME_AURALINUX_ENV_ENABLED':
         output['accessibilityActivation'] = 'CHROME_AURALINUX_ENV_ENABLED'
+    if data.get('nativeToolkit') == 'GTK4_REQUESTED':
+        output['nativeToolkit'] = 'GTK4_REQUESTED'
     if data.get('startupMode') == 'FIRST_RUN_FLOW_SUPPRESSED':
         output['startupMode'] = 'FIRST_RUN_FLOW_SUPPRESSED'
     log_codes = data.get('startupLogCodes')
@@ -466,7 +468,7 @@ def public_session(data):
         output['startupLog'] = data['startupLog']
     required = {'network', 'dockerSocket', 'fixture', 'hostAbsent', 'nativeMessaging', 'outerBinding', 'renderer', 'rendererAfter',
                 'accessibility', 'accessibilityActivation', 'browserAccessibility', 'cleanup', 'packageChannel',
-                'nativeFolderChooser', 'nativeFolderResult', 'initialPreview', 'firstEscape', 'keyboardOpen',
+                'nativeToolkit', 'nativeFolderChooser', 'nativeFolderResult', 'initialPreview', 'firstEscape', 'keyboardOpen',
                 'readFocus', 'readEnter', 'preview', 'secondEscape'}
     if (data.get('outcome') == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and journey.get('outcome') == 'READ_PREVIEW_OBSERVED'
             and stage == 'COMPLETE' and required <= output.keys()):
