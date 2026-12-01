@@ -40,7 +40,7 @@ PINS = {
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
     'scope-probe.py': '830027c9e8699a61d6a9a54fa41d9ae68d0dd9b577fe6cd254d003906b3b4998',
-    'extension-probe.py': '6280907841c6a3b967b93ab57fe41b9e12b6ec14a9b745e0298b484b6de5b862',
+    'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'eb9d3c675da7315561e12872447fa645abdfb279a2003603868660b5d908ca3c',
 }
 PUBLIC_STAGES = {'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
@@ -250,10 +250,18 @@ def select_unused_uid():
 
 
 def extension_binding(token, uid, gid):
-    output = run(['/usr/bin/python3', '-B', str(BASE / 'extension-probe.py'), token, str(uid), str(gid)],
-                 'EXTENSION_CUSTODY_UNAVAILABLE', privileged=True, output=True, timeout=15)
-    result = json.loads(output)
-    need(isinstance(result, dict) and set(result) == {'outcome', 'binding'} and result['outcome'] == 'PACKAGE_BOUND'
+    code, output = run(['/usr/bin/python3', '-B', str(BASE / 'extension-probe.py'), token, str(uid), str(gid)],
+                       'EXTENSION_CUSTODY_UNAVAILABLE', privileged=True, output=True, timeout=15,
+                       accepted=(0, 1), with_status=True)
+    try:
+        result = json.loads(output)
+    except (ValueError, UnicodeError):
+        raise Stop('EXTENSION_CUSTODY_UNAVAILABLE')
+    reasons = {'SCOPE', 'DIRECTORY', 'MEMBERSHIP', 'LEAF_METADATA', 'LEAF_CONTENT', 'IO_OR_INVALID'}
+    if (code == 1 and type(result) is dict and set(result) == {'outcome', 'reason'}
+            and result['outcome'] == 'UNAVAILABLE' and type(result['reason']) is str and result['reason'] in reasons):
+        raise Stop('EXTENSION_' + result['reason'] + '_UNAVAILABLE')
+    need(code == 0 and isinstance(result, dict) and set(result) == {'outcome', 'binding'} and result['outcome'] == 'PACKAGE_BOUND'
          and isinstance(result['binding'], str) and re.fullmatch(r'[0-9a-f]{64}', result['binding']) is not None,
          'EXTENSION_CUSTODY_UNAVAILABLE')
     return result['binding']
@@ -455,7 +463,7 @@ def main(args):
                 stream.write((BASE / leaf).read_bytes())
             os.chmod(target, 0o644)
             need(file_hash(target) == PINS[leaf], 'SCOPE_SOURCE_MISMATCH')
-        for path, mode in ((scope / 'browser-home', '0700'), (scope / 'extension', '0500'), (scope / 'extension/icons', '0500')):
+        for path, mode in ((scope / 'browser-home', '00700'), (scope / 'extension', '00500'), (scope / 'extension/icons', '00500')):
             run(['/usr/bin/install', '-d', '-o', str(uid), '-g', str(gid), '-m', mode, str(path)],
                 'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
         for name, value in leaves.items():

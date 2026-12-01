@@ -21,20 +21,24 @@ EXPECTED = {
 }
 
 
+class ProbeError(ValueError):
+    pass
+
+
 def probe(token, uid, gid):
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{32}', token) or min(uid, gid) <= 0:
-        raise ValueError('scope')
+        raise ProbeError('SCOPE')
     root = Path('/run') / ('kar17-hosted-' + token) / 'extension'
     identities = []
     for folder in (root, root / 'icons'):
         item = folder.lstat()
         if not (stat.S_ISDIR(item.st_mode) and item.st_uid == uid and item.st_gid == gid
                 and stat.S_IMODE(item.st_mode) == 0o500 and os.path.realpath(folder) == str(folder)):
-            raise ValueError('directory')
+            raise ProbeError('DIRECTORY')
         identities.append((str(folder.relative_to(root)), item.st_dev, item.st_ino))
     if (set(os.listdir(root)) != {'manifest.json', 'popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'icons'}
             or set(os.listdir(root / 'icons')) != {'kareero-16.png', 'kareero-32.png', 'kareero-48.png', 'NOTICE.md'}):
-        raise ValueError('membership')
+        raise ProbeError('MEMBERSHIP')
     for name, expected in EXPECTED.items():
         fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as leaf:
@@ -42,13 +46,13 @@ def probe(token, uid, gid):
             if not (stat.S_ISREG(before.st_mode) and before.st_uid == uid and before.st_gid == gid
                     and before.st_nlink == 1 and stat.S_IMODE(before.st_mode) == 0o444
                     and 0 < before.st_size <= 65536):
-                raise ValueError('leaf')
+                raise ProbeError('LEAF_METADATA')
             raw = leaf.read(65537)
             after = os.fstat(leaf.fileno())
             if (len(raw) != before.st_size or hashlib.sha256(raw).hexdigest() != expected
                     or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
                     != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-                raise ValueError('leaf')
+                raise ProbeError('LEAF_CONTENT')
             identities.append((name, before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns))
     return hashlib.sha256(json.dumps(identities, separators=(',', ':')).encode()).hexdigest()
 
@@ -57,8 +61,10 @@ def main(args):
     try:
         digest = probe(args[0], int(args[1]), int(args[2])) if len(args) == 3 else None
         result = {'outcome': 'PACKAGE_BOUND', 'binding': digest} if digest else {'outcome': 'UNAVAILABLE'}
+    except ProbeError as exc:
+        result = {'outcome': 'UNAVAILABLE', 'reason': str(exc)}
     except (OSError, ValueError, UnicodeError, IndexError, TypeError):
-        result = {'outcome': 'UNAVAILABLE'}
+        result = {'outcome': 'UNAVAILABLE', 'reason': 'IO_OR_INVALID'}
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
     return 0 if result['outcome'] == 'PACKAGE_BOUND' else 1
 
