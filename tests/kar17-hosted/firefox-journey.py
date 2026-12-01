@@ -588,7 +588,7 @@ class Driver:
     def source_anchored_card(self, document):
         """Strict alternate proof; returns private AX bindings or None."""
         self.source_card_step = None
-        step = 'ANCHOR'
+        step = 'ANCHOR_LOOKUP'
         def proof(condition): need(condition, 'TEMPORARY_CARD_UNAVAILABLE')
         def attrs(node):
             value = node.get_attributes()
@@ -615,14 +615,20 @@ class Driver:
             nodes=list(self.nodes(document))
             anchors=[n for n in nodes if attrs(n).get('id') == 'debug-target-pane-temporaryExtension']
             proof(len(anchors) == 1); anchor=anchors[0]
+            step = 'ANCHOR_TARGET'
             proof(self.shown(document) and document.get_role() == self.ax.Role.DOCUMENT_WEB)
             proof(self.shown(anchor) and anchor != document and tag(anchor,'div',('debug-target-pane__collapsable','qa-debug-target-pane__collapsable')))
-            reached=False
+            step = 'ANCHOR_ANCESTRY'
+            reached=False; seen_mount=False
             for entry in self.ancestors(anchor):
                 if entry == document:
                     reached=True; break
                 proof(self.shown(entry) and entry.get_role() != self.ax.Role.DOCUMENT_WEB)
-                if entry != anchor: proof(not attrs(entry).get('id'))
+                if entry != anchor:
+                    a=attrs(entry); node_id=a.get('id')
+                    if node_id == 'mount':
+                        proof(not seen_mount and a.get('tag') == 'div'); seen_mount=True
+                    else: proof(not node_id)
                 parent=entry.get_parent(); proof(parent is not None and entry in children(parent))
             proof(reached)
             step = 'LIST'

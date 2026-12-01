@@ -143,7 +143,7 @@ CARD_DIAGNOSTIC_ENUMS = {
 def project_card_diagnostic(value):
     if type(value) is not dict or set(value) not in (set(CARD_DIAGNOSTIC_ENUMS),set(CARD_DIAGNOSTIC_ENUMS)|{'sourceCardStep'}):return None
     if any(type(value[key]) is not str or value[key] not in choices for key,choices in CARD_DIAGNOSTIC_ENUMS.items()):return None
-    if 'sourceCardStep' in value and (type(value['sourceCardStep']) is not str or value['sourceCardStep'] not in ('ANCHOR','LIST','ITEM','BODY','NAME','REMOVE','DETAIL','FIELD_ID','FIELD_LOCATION','FIELD_UUID','FIELD_MANIFEST','IDENTITY')):return None
+    if 'sourceCardStep' in value and (type(value['sourceCardStep']) is not str or value['sourceCardStep'] not in ('ANCHOR_LOOKUP','ANCHOR_TARGET','ANCHOR_ANCESTRY','LIST','ITEM','BODY','NAME','REMOVE','DETAIL','FIELD_ID','FIELD_LOCATION','FIELD_UUID','FIELD_MANIFEST','IDENTITY')):return None
     if value['list']!='UNIQUE' and value['card']!='UNOBSERVED':return None
     if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
     if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
