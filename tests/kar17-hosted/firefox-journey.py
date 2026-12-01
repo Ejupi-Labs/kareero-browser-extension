@@ -588,7 +588,10 @@ class Driver:
     def temporary_card_diagnostic(self, document):
         # All values are fixed enums; raw labels, paths, IDs and error details
         # are used only for local comparisons and are never returned.
-        result = {'anchor':'UNOBSERVED', 'heading':'UNOBSERVED', 'pane':'UNOBSERVED', 'list':'UNOBSERVED', 'card':'UNOBSERVED',
+        result = {'anchor':'UNOBSERVED', 'anchorAttributes':'UNOBSERVED', 'anchorTag':'UNOBSERVED', 'anchorClass':'UNOBSERVED',
+                  'anchorBranch':'UNOBSERVED', 'wrapper':'UNOBSERVED', 'listTopology':'UNOBSERVED',
+                  'listMarkerRole':'UNOBSERVED', 'emptyTopology':'UNOBSERVED', 'emptyMarkerRole':'UNOBSERVED',
+                  'emptyCue':'UNOBSERVED', 'heading':'UNOBSERVED', 'pane':'UNOBSERVED', 'list':'UNOBSERVED', 'card':'UNOBSERVED',
                   'extensionId':'UNOBSERVED', 'location':'UNOBSERVED', 'uuid':'UNOBSERVED',
                   'manifest':'UNOBSERVED', 'installError':'UNOBSERVED'}
         role = self.ax.Role
@@ -632,7 +635,6 @@ class Driver:
         anchor = None
         if len(anchors) == 1: result['anchor'] = 'UNIQUE'
         elif len(anchors) > 1: result['anchor'] = 'AMBIGUOUS'
-        if list_role is None: return result
         headers = [n for n in nodes if summary_role(n) and
                    re.fullmatch(r'Temporary Extensions \([0-9]+\)', n.get_name() or '')]
         if len(headers) == 1: result['heading'] = 'UNIQUE'
@@ -643,7 +645,7 @@ class Driver:
         legacy_lists = []
         if pane is not None and pane != document and pane.get_role() in section_roles:
             pane_nodes = [n for n in self.nodes(pane) if self.shown(n)]
-            all_lists = [n for n in pane_nodes if n.get_role() == list_role]
+            all_lists = [n for n in pane_nodes if list_role is not None and n.get_role() == list_role]
             list_members = [child for listing in all_lists for child in self.nodes(listing)]
             outside = [n for n in pane_nodes if n != headers[0] and n != pane and n not in list_members]
             if any(summary_role(n) and re.fullmatch(r'.*Extensions \([0-9]+\)', n.get_name() or '') for n in outside):
@@ -655,28 +657,85 @@ class Driver:
                         if parent == document: break
                         if parent.get_role() in section_roles: return parent
                     return None
-                legacy_lists = [n for n in pane_nodes if n.get_role() == list_role and nearest_section(n) == pane]
+                legacy_lists = [n for n in pane_nodes if list_role is not None and n.get_role() == list_role and nearest_section(n) == pane]
 
         target_list = None
         if len(anchors) == 1:
             candidate = anchors[0]
-            # The exact source div must be a closed, bounded branch. Unknown
-            # attributes or any descendant ID make ownership unprovable here.
-            if candidate != document and attrs(candidate).get('tag') == 'div':
+            # Never expose attributes or names: this is a closed source-branch
+            # classification, with no traversal through a nested foreign ID.
+            try: anchor_attrs = candidate.get_attributes()
+            except Exception: anchor_attrs = None
+            result['anchorAttributes'] = 'AVAILABLE' if type(anchor_attrs) is dict else 'UNAVAILABLE'
+            if type(anchor_attrs) is dict:
+                tag = anchor_attrs.get('tag')
+                result['anchorTag'] = 'UNAVAILABLE' if not isinstance(tag, str) or not tag else 'DIV' if tag == 'div' else 'OTHER'
+                classes = anchor_attrs.get('class')
+                required = {'debug-target-pane__collapsable','qa-debug-target-pane__collapsable'}
+                result['anchorClass'] = ('UNAVAILABLE' if not isinstance(classes,str) or not classes else
+                                         'SOURCE_CLASSES' if required.issubset(set(classes.split())) else 'OTHER')
+            if candidate != document and result['anchorTag'] == 'DIV':
                 branch = list(self.nodes(candidate))
                 closed = True
                 for node in branch:
                     try: a = node.get_attributes()
-                    except Exception: closed = False; break
-                    if type(a) is not dict or (node != candidate and a.get('id')):
-                        closed = False; break
+                    except Exception: a = None
+                    if type(a) is not dict:
+                        result['anchorBranch'] = 'ATTRIBUTES_UNAVAILABLE'; closed = False; break
+                    if node != candidate and a.get('id'):
+                        result['anchorBranch'] = 'FOREIGN_ID'; closed = False; break
                 if closed:
+                    result['anchorBranch'] = 'CLOSED'
                     anchor = candidate
                     result['installError'] = error_observation(anchor)
                     count = anchor.get_child_count()
                     need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
-                    lists = [n for i in range(count) if (n := anchor.get_child_at_index(i)) is not None
-                             and self.shown(n) and n.get_role() == list_role]
+                    direct = [n for i in range(count) if (n := anchor.get_child_at_index(i)) is not None]
+                    wrapper_classes = {'debug-target-pane__collapsable','qa-debug-target-pane__collapsable'}
+                    wrappers = [n for n in direct if attrs(n).get('tag') == 'div'
+                                and isinstance(attrs(n).get('class'),str)
+                                and set(attrs(n)['class'].split()) == wrapper_classes]
+                    if len(wrappers) > 1: result['wrapper'] = 'AMBIGUOUS'
+                    elif len(wrappers) == 1:
+                        result['wrapper'] = 'SHOWING' if self.shown(wrappers[0]) else 'NOT_SHOWING'
+                    def children(node):
+                        amount = node.get_child_count()
+                        need(0 <= amount <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                        return [n for i in range(amount) if (n := node.get_child_at_index(i)) is not None]
+                    positions = [(n,'DIRECT') for n in direct]
+                    if len(wrappers) == 1:
+                        positions.extend((n,'WRAPPED') for n in children(wrappers[0]))
+                    def marker(node, tag_name, required):
+                        a = attrs(node); classes = a.get('class')
+                        return a.get('tag') == tag_name and isinstance(classes,str) and required.issubset(set(classes.split()))
+                    list_markers = [(n,where) for n,where in positions
+                                    if marker(n,'ul',{'debug-target-list','qa-debug-target-list'})]
+                    empty_markers = [(n,where) for n,where in positions
+                                     if marker(n,'p',{'debug-target-list__empty-notice','qa-debug-target-list-empty'})]
+                    def topology(markers, key, role_key, known_roles):
+                        if len(markers) > 1:
+                            result[key] = 'AMBIGUOUS'; return None
+                        if not markers: return None
+                        node, where = markers[0]
+                        visible = self.shown(node) and (where == 'DIRECT' or self.shown(wrappers[0]))
+                        result[key] = where + ('_SHOWING' if visible else '_NOT_SHOWING')
+                        available = [name for name in known_roles if hasattr(role,name)]
+                        names = [name for name in available if node.get_role() == getattr(role,name)]
+                        result[role_key] = 'UNAVAILABLE' if not available else names[0] if len(names) == 1 else 'OTHER'
+                        return node
+                    topology(list_markers, 'listTopology', 'listMarkerRole', ('LIST',))
+                    empty_node = topology(empty_markers, 'emptyTopology', 'emptyMarkerRole', ('PARAGRAPH','TEXT','STATIC'))
+                    if empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING') and list_markers:
+                        result['emptyCue'] = 'AMBIGUOUS'
+                    elif empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING'):
+                        static_roles = {getattr(role,name) for name in ('TEXT','STATIC') if hasattr(role,name)}
+                        direct_cue = empty_node.get_name() == 'Nothing yet.'
+                        child_cue = any(n != empty_node and self.shown(n) and n.get_role() in static_roles
+                                        and n.get_name() == 'Nothing yet.' for n in self.nodes(empty_node))
+                        if direct_cue or child_cue: result['emptyCue'] = 'VISIBLE_FIXED'
+                    # Installation-related diagnostic remains limited to the old
+                    # direct list rule; topology observations do not promote it.
+                    lists = [n for n in direct if list_role is not None and self.shown(n) and n.get_role() == list_role]
                     if len(lists) > 1: result['list'] = 'AMBIGUOUS'
                     elif len(lists) == 1: target_list = lists[0]
         elif not anchors and result['pane'] == 'QUALIFIED':
