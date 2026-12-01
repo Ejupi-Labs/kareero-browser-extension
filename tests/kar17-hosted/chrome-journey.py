@@ -653,6 +653,33 @@ class Driver:
         except Stop:raise
         except Exception:return 'UNAVAILABLE'
 
+    def menu_focused_identity(self,binding):
+        """Classify only focused aliases of the already bound primary."""
+        menu,sentinel,primary,window=binding
+        try:
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            path=self._menu_path(primary)
+            if path is None:return 'UNAVAILABLE'
+            if menu not in path:return 'CONFLICT'
+            focused=[node for node in self.nodes(self.roots()) if self.shown(node)
+                     and node.get_state_set().contains(self.ax.StateType.FOCUSED)]
+            if not focused:return 'ZERO'
+            for node in focused:
+                if node!=primary:return 'CONFLICT'
+                current=self._menu_path(node)
+                if current is None:return 'UNAVAILABLE'
+                if len(current)!=len(path) or any(a!=b for a,b in zip(current,path)):return 'CONFLICT'
+                if self.document_ancestor(node) is not None:return 'CONFLICT'
+                if not self.matches_window(node,window,allow_alert=True,diagnostic=True):return 'CONFLICT'
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            return 'ALIASES' if len(focused)>1 else 'ONE'
+        except Stop as exc:
+            if str(exc) in ('NATIVE_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+                            'MENU_NATIVE_GEOMETRY_UNAVAILABLE','MENU_AX_GEOMETRY_UNAVAILABLE'):
+                return 'UNAVAILABLE'
+            raise
+        except Exception:return 'UNAVAILABLE'
+
     def focus_menu_action(self, binding, *, attempts=6, facts=None, visit='FIRST'):
         """Resample unavailable bindings without repeating any dispatched input."""
         facts={} if facts is None else facts
@@ -688,7 +715,7 @@ class Driver:
                         mark('SAMPLE','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
                     return snapshot
                 mark('SAMPLE','UNAVAILABLE');time.sleep(.1)
-            mark('SAMPLE','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+            mark('SAMPLE','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
         while True:
             snapshot=sample()
             mark('LISTING','CHECKING')
@@ -699,21 +726,37 @@ class Driver:
             if listing=='CHANGED':mark('LISTING','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             if listing!='MATCHED':
                 mark('LISTING','UNAVAILABLE')
-                if time.monotonic()>=deadline:raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if time.monotonic()>=deadline:mark('LISTING','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
                 time.sleep(.1);continue
             snapshot=sample()
             mark('FOCUS','CHECKING')
             if snapshot['focus']=='FOCUSED':
-                selected=self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})
-                if selected is None:mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
-                if selected!=primary:mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
-                if self.bound_window()!=window:mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
-                mark('ACTION','ENTERED');self.key('Return',window=window);mark('ACTION','RETURNED')
-                return
+                while True:
+                    mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
+                    if match=='CONFLICT':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                    if match in ('ONE','ALIASES'):
+                        mark('LISTING','CHECKING')
+                        try:listing=self.keyboard_listing_sample(window)
+                        except Stop as exc:
+                            if str(exc) in ('FOREGROUND_CHROME_CHANGED','CHROME_IDENTITY_CHANGED'):mark('LISTING','CHANGED')
+                            raise
+                        if listing=='CHANGED':mark('LISTING','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                        if listing=='MATCHED':
+                            again=sample()
+                            if again['focus']!='FOCUSED':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                            mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
+                            if match=='CONFLICT':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                            if match in ('ONE','ALIASES') and time.monotonic()<deadline:
+                                if self.bound_window()!=window:mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
+                                mark('ACTION','ENTERED');self.key('Return',window=window);mark('ACTION','RETURNED')
+                                return
+                    if time.monotonic()>=deadline:mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                    time.sleep(.1);again=sample()
+                    if again['focus']!='FOCUSED':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             if snapshot['focus']!='NOT_FOCUSED':mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             mark('FOCUS','NOT_FOCUSED')
             if returned>=attempts:raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
-            if time.monotonic()>=deadline:mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+            if time.monotonic()>=deadline:mark('FOCUS','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
             mark('DOWN','ENTERED');self.key('Down',window=window);returned+=1;mark('DOWN','RETURNED');time.sleep(.10)
 
     def visible_text(self, root):
@@ -785,6 +828,7 @@ class Driver:
 
     def open_unpinned_popup(self, facts, progress):
         facts.pop('keyboardTraversal',None)
+        facts.pop('keyboardFocusMatch',None)
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}

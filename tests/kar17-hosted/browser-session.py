@@ -220,9 +220,9 @@ def project_keyboard_traversal(value,progress):
     if type(value) is not dict or set(value)!=keys or type(progress) is not list:return None
     visit=value['visit'];phase=value['phase'];result=value['result'];count=value['downReturned']
     if visit not in ('FIRST','SECOND') or type(count) is not int or not 0<=count<=6:return None
-    allowed={'SAMPLE':('CHECKING','UNAVAILABLE','CHANGED','AMBIGUOUS'),
-             'LISTING':('CHECKING','UNAVAILABLE','CHANGED'),
-             'FOCUS':('CHECKING','UNAVAILABLE','CHANGED','NOT_FOCUSED'),
+    allowed={'SAMPLE':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED','AMBIGUOUS'),
+             'LISTING':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED'),
+             'FOCUS':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED','NOT_FOCUSED'),
              'DOWN':('ENTERED','RETURNED'),'ACTION':('ENTERED','RETURNED')}
     if type(phase) is not str or phase not in allowed or type(result) is not str or result not in allowed[phase]:return None
     if (visit=='FIRST' and not 1<=len(progress)<=6) or (visit=='SECOND' and len(progress)<7):return None
@@ -230,6 +230,15 @@ def project_keyboard_traversal(value,progress):
     if phase=='DOWN' and result=='ENTERED' and count>=6:return None
     if (len(progress)>=(2 if visit=='FIRST' else 8)) != (phase=='ACTION' and result=='RETURNED'):return None
     return dict(value)
+
+
+def project_keyboard_focus(value,traversal):
+    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT') or traversal is None:return None
+    phase=traversal['phase'];result=traversal['result']
+    if value=='CONFLICT' and (phase,result)!=('FOCUS','CHANGED'):return None
+    if value in ('ZERO','UNAVAILABLE') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
+    if value in ('ONE','ALIASES') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
+    return value
 
 
 def project_post_key_drift(value):
@@ -379,7 +388,10 @@ def public_driver(result):
     if unpinned:
         output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
         traversal=project_keyboard_traversal(result.get('keyboardTraversal'),keyboard_progress)
-        if traversal is not None:output['keyboardTraversal']=traversal
+        if traversal is not None:
+            output['keyboardTraversal']=traversal
+            focus=project_keyboard_focus(result.get('keyboardFocusMatch'),traversal)
+            if focus is not None:output['keyboardFocusMatch']=focus
     pointer_keys=list(POINTER_FACTS)
     pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):

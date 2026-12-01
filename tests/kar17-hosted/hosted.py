@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '04bd87b7ed52f5662e0ad4141d08467adc1901d77617b05f6c099d9e1085c8d6',
+    'browser-session.py': 'd2596ec250e658c452beb69512e5edb1231b0b7b3c5203a55c0b5d0e8dac5338',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '1952b1ce70e20075704262394227e6678f4faa26b8c86e3f9dc1e5944cb7a854',
+    'chrome-journey.py': '9fd7d3251c7dd99e4cdb92e93c718a373b3a1780ce8d6571cc974f2bc033deec',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -448,9 +448,9 @@ def project_keyboard_traversal(value,progress):
     if type(value) is not dict or set(value)!=keys or type(progress) is not list:return None
     visit=value['visit'];phase=value['phase'];result=value['result'];count=value['downReturned']
     if visit not in ('FIRST','SECOND') or type(count) is not int or not 0<=count<=6:return None
-    allowed={'SAMPLE':('CHECKING','UNAVAILABLE','CHANGED','AMBIGUOUS'),
-             'LISTING':('CHECKING','UNAVAILABLE','CHANGED'),
-             'FOCUS':('CHECKING','UNAVAILABLE','CHANGED','NOT_FOCUSED'),
+    allowed={'SAMPLE':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED','AMBIGUOUS'),
+             'LISTING':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED'),
+             'FOCUS':('CHECKING','UNAVAILABLE','TIMEOUT','CHANGED','NOT_FOCUSED'),
              'DOWN':('ENTERED','RETURNED'),'ACTION':('ENTERED','RETURNED')}
     if type(phase) is not str or phase not in allowed or type(result) is not str or result not in allowed[phase]:return None
     if (visit=='FIRST' and not 1<=len(progress)<=6) or (visit=='SECOND' and len(progress)<7):return None
@@ -458,6 +458,15 @@ def project_keyboard_traversal(value,progress):
     if phase=='DOWN' and result=='ENTERED' and count>=6:return None
     if (len(progress)>=(2 if visit=='FIRST' else 8)) != (phase=='ACTION' and result=='RETURNED'):return None
     return dict(value)
+
+
+def project_keyboard_focus(value,traversal):
+    if type(value) is not str or value not in ('ONE','ALIASES','ZERO','UNAVAILABLE','CONFLICT') or traversal is None:return None
+    phase=traversal['phase'];result=traversal['result']
+    if value=='CONFLICT' and (phase,result)!=('FOCUS','CHANGED'):return None
+    if value in ('ZERO','UNAVAILABLE') and (phase!='FOCUS' or result not in ('CHECKING','TIMEOUT')):return None
+    if value in ('ONE','ALIASES') and not (phase=='ACTION' or (phase=='FOCUS' and result in ('CHECKING','TIMEOUT'))):return None
+    return value
 
 
 def project_post_key_drift(value):
@@ -618,7 +627,10 @@ def public_session(data):
     if unpinned:
         output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
         traversal=project_keyboard_traversal(journey.get('keyboardTraversal'),keyboard_progress)
-        if traversal is not None:output['keyboardTraversal']=traversal
+        if traversal is not None:
+            output['keyboardTraversal']=traversal
+            focus=project_keyboard_focus(journey.get('keyboardFocusMatch'),traversal)
+            if focus is not None:output['keyboardFocusMatch']=focus
     pointer_keys=list(POINTER_FACTS)
     pointer_allowed=not any(k in journey for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
