@@ -671,7 +671,7 @@ class Driver:
             wrapper_specs=(('moz-card',None,None), ('article',None,'moz-card'),
                            ('div','moz-card-details',None), ('div','content',None),
                            ('slot',None,None))
-            cursor=item; wrappers=[]; last_rank=-1
+            cursor=item; wrappers=[]; last_rank=-1; item_equivalent=False
             while True:
                 body_condition = 'CHILD_SCAN'
                 count=cursor.get_child_count();proof(0 <= count <= 512)
@@ -689,6 +689,20 @@ class Driver:
                     elif node_id == 'content': candidates.append((node,3))
                     elif name == 'slot': candidates.append((node,4))
                 body_condition = 'CANDIDATE_COUNT'
+                if not candidates:
+                    # No source body may exist anywhere in the owned item.
+                    # The cursor is the item itself or an already-proved
+                    # vendor wrapper; all source witnesses below remain direct.
+                    for entry in self.nodes(item):
+                        a=attrs(entry); node_id=a.get('id') or ''; classes=a.get('class') or ''
+                        proof(type(node_id) is str and type(classes) is str)
+                        proof(not set(classes.split()).intersection({'debug-target-item','qa-debug-target-item'}))
+                        if entry != item:
+                            proof(not node_id.startswith('debug-target-pane-')
+                                  and 'qa-debug-target-list' not in classes.split()
+                                  and a.get('tag') not in ('ul','li')
+                                  and entry.get_role() not in (self.ax.Role.DOCUMENT_WEB,self.ax.Role.LIST,self.ax.Role.LIST_ITEM))
+                    body=cursor;item_equivalent=True;break
                 proof(len(candidates) == 1); node,rank=candidates[0]
                 body_condition = 'CANDIDATE_VISIBILITY'
                 proof(self.shown(node))
@@ -741,11 +755,11 @@ class Driver:
             dls=[n for n in children(detail) if self.shown(n) and tag(n,'dl')]
             proof(len(dls) == 1); dl=dls[0]; chain(dl,anchor)
             labels={'extensionId':'Extension ID','location':'Location','uuid':'Internal UUID','manifestUrl':'Manifest URL'}
-            values={}; bindings=[]
+            values={}; bindings=[]; expected_terms={}
             for key, label in labels.items():
                 step = {'extensionId':'FIELD_ID','location':'FIELD_LOCATION','uuid':'FIELD_UUID','manifestUrl':'FIELD_MANIFEST'}[key]
                 terms=[n for n in body_nodes if n.get_name() == label]
-                proof(len(terms) == 1); term=terms[0]
+                proof(len(terms) == 1); term=terms[0]; expected_terms[key]=term
                 proof(tag(term,'dt',('fieldpair__title',)))
                 pair=term.get_parent(); proof(pair is not None and pair.get_parent() == dl and tag(pair,'div',('fieldpair',)))
                 direct_pair=children(pair)
@@ -756,6 +770,29 @@ class Driver:
                 proof(len(leaves) == 1 and len(leaves[0].get_name()) <= 4096)
                 leaf=leaves[0]; chain(term,anchor); chain(leaf,anchor)
                 values[key]=leaf.get_name(); bindings.extend((pair,term,desc,leaf))
+            if item_equivalent:
+                # No generic/unmarked wrapper may supply a witness. Source
+                # relationships above are direct; inspect every owned witness
+                # chain for editable or foreign interactive ancestors.
+                step = 'IDENTITY'
+                all_item_nodes=[n for n in self.nodes(item) if self.shown(n)]
+                proof([n for n in all_item_nodes if tag(n,'span',('debug-target-item__name',))] == [title])
+                proof(all(n == title or n in title_children for n in all_item_nodes if n.get_name() == identity.EXTENSION_NAME))
+                proof([n for n in all_item_nodes if tag(n,'button',('qa-temporary-extension-remove-button',))] == [remove])
+                proof([n for n in all_item_nodes if n.get_role() == self.ax.Role.PUSH_BUTTON and n.get_name() == 'Remove'] == [remove])
+                for key,label in labels.items():proof([n for n in all_item_nodes if n.get_name() == label] == [expected_terms[key]])
+                proof(hasattr(self.ax,'StateType') and hasattr(self.ax.StateType,'EDITABLE'))
+                blocked_roles={getattr(self.ax.Role,k) for k in ('ENTRY','PASSWORD_TEXT','COMBO_BOX',
+                    'PUSH_BUTTON','PUSH_BUTTON_MENU','TOGGLE_BUTTON','CHECK_BOX','RADIO_BUTTON','MENU_ITEM')
+                    if hasattr(self.ax.Role,k)}
+                endpoints=[title,*title_children,remove,detail,dl,*bindings]
+                for endpoint in endpoints:
+                    reached=False
+                    for node in self.ancestors(endpoint):
+                        state=node.get_state_set();proof(state is not None and not state.contains(self.ax.StateType.EDITABLE))
+                        if node != remove:proof(node.get_role() not in blocked_roles)
+                        if node == item:reached=True;break
+                    proof(reached)
             candidate={'name':identity.EXTENSION_NAME,'extensionId':values['extensionId'],
                        'location':values['location'],'uuid':values['uuid'],'manifestUrl':values['manifestUrl'],
                        'temporary':True}
