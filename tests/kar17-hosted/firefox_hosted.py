@@ -128,7 +128,7 @@ PINS={
     'firefox_session.py': 'eb755b02d35711b4586cb6f0293988f0323e2705e0ec175cbf2be85e254294d5',
     'firefox-journey.py': '535b517991f9139a357ceefed1f74faa360703f0df1f94b28f4c22a8e19519b9',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
-    'firefox_runtime.py': 'd8c321be5cc3e6373054172cc9a8e39b88ff3f01be4c242b66800521ee145451',
+    'firefox_runtime.py': '7310bd65eface4ae558a1e86f9f1b02a96dcef610fb73493942157531ab333af',
     'firefox_scope_probe.py': '5ca5387d61149663ed7e1a71d335f29d15b991774f8920bbe4516e7c6fd6d7a6',
 }
 
@@ -155,6 +155,20 @@ def write_config(scope,gid,package):
     os.chmod(target,0o640);info=target.lstat()
     common.need(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid and info.st_nlink==1,
                 'PACKAGE_BINDING_UNAVAILABLE',unknown=True)
+
+
+def inspect_bound_package(facts,binary):
+    try:
+        return firefox_runtime.inspect_package(binary)
+    except firefox_runtime.PackageUnavailable as exc:
+        if exc.stage in firefox_runtime.PACKAGE_STAGES:
+            facts['packageCheck']=exc.stage
+        else:
+            facts['packageCheck']='UNKNOWN'
+        raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+    except (OSError,ValueError,subprocess.SubprocessError):
+        facts['packageCheck']='UNKNOWN'
+        raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
 
 
 def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed):
@@ -206,21 +220,19 @@ def main(args):
         facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
         facts['stage']='FIREFOX_PACKAGE'
         binary=os.path.realpath('/usr/lib/firefox/firefox')
-        try:package=firefox_runtime.inspect_package(binary)
-        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        package=inspect_bound_package(facts,binary)
         common.need(type(package.get('version')) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,80}',package['version'])
                     and package.get('architecture')=='arm64' and type(package.get('sha256')) is str
                     and re.fullmatch(r'[0-9a-f]{64}',package['sha256']) is not None, 'FIREFOX_PACKAGE_UNAVAILABLE')
         facts.update(firefoxPackage='RUNNER_DISTRIBUTION_BOUND',firefoxVersion=package['version'],
                      architecture='arm64',firefoxSha256=package['sha256'],xpiSha256=XPI_SHA,
-                     packageVerification=package['packageVerification'])
+                     packageVerification=package['packageVerification'],localeVerification=package['localeVerification'])
         common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
                    'APT_UNAVAILABLE',privileged=True,timeout=420)
         common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
                     'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
                     'at-spi2-core','dbus-x11','iproute2'],'APT_UNAVAILABLE',privileged=True,timeout=600)
-        try:package_after=firefox_runtime.inspect_package(binary)
-        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        package_after=inspect_bound_package(facts,binary)
         common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
         spec=importlib.util.spec_from_file_location('fixture_owner',BASE/'fixture-owner.py')
         fixture_module=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture_module)
@@ -339,8 +351,7 @@ def main(args):
         common.need((proc.returncode==0)==(projected['outcome']=='OBSERVED_PENDING_OUTER_CUSTODY'),'SESSION_RECEIPT_UNAVAILABLE')
         common.need(xpi_result(root_call(token,uid,'--xpi'))==xpi_before,'XPI_CUSTODY_UNAVAILABLE')
         facts['xpiCustody']='EXACT_PACKAGE_BEFORE_AFTER'
-        try:package_after=firefox_runtime.inspect_package(binary)
-        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        package_after=inspect_bound_package(facts,binary)
         common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
         if deferred_failure is not None:raise common.Stop(deferred_failure)
         common.need(projected['outcome']=='OBSERVED_PENDING_OUTER_CUSTODY','FIREFOX_JOURNEY_INCOMPLETE')
