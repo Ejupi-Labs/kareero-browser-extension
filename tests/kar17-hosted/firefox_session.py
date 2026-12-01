@@ -214,6 +214,20 @@ POPUP_STEPS=('EXTENSIONS_FOCUSED','EXTENSIONS_ACTIVATION_RETURNED','PRIMARY_FOCU
 POINTER_STEPS=('EXTENSIONS_BOUND','EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','PRIMARY_CLICK_RETURNED','POPUP_ORIGIN_BOUND','INITIAL_EMPTY_OBSERVED','READ_BOUND','READ_CLICK_RETURNED','PREVIEW_OBSERVED')
 
 
+def project_pointer_settlement(value,stage,reason,progress):
+    # FINISHED includes exceptional exits; this is never a readiness claim.
+    if (stage,reason,progress)!=('FIRST_TOOLBAR_OPEN','POINTER_SETTLEMENT_TIMEOUT','EXTENSIONS_CLICK_RETURNED') or type(value) is not dict:return None
+    if value=={'phase':'CALL_ENTERED'}:return dict(value)
+    if set(value) not in ({'phase','elapsed','span'},{'phase','elapsed','span','primaryStep'}):return None
+    if any(type(x) is not str for x in value.values()):return None
+    if value['phase'] not in ('PRE_SCOPE_RETURNED','PRIMARY_FINISHED','POST_SCOPE_RETURNED','READY_CHECK_FINISHED'):return None
+    buckets=('UNDER_ONE_SECOND','ONE_TO_UNDER_THREE_SECONDS','THREE_SECONDS_OR_MORE')
+    if value['elapsed'] not in buckets or value['span'] not in buckets or buckets.index(value['span'])>buckets.index(value['elapsed']):return None
+    if 'primaryStep' in value and (value['phase']=='PRE_SCOPE_RETURNED' or value['primaryStep'] not in ('ACTION_LOOKUP','ANCESTRY','SOURCE','STATE','GEOMETRY','AX_NATIVE','COMPLETE')):return None
+    if value['phase']=='READY_CHECK_FINISHED' and value.get('primaryStep')!='COMPLETE':return None
+    return dict(value)
+
+
 def project_pointer_gate(value,stage,reason,progress):
     keys={'phase','box','point','mask','topology','xres','reason'}
     if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
@@ -428,6 +442,8 @@ def project_driver(value):
             if value.get('outcome')=='INCOMPLETE':
                 menu=project_pointer_menu(value.get('pointerMenuDiagnostic'),value['stage'],value.get('reason'),value.get('pointerProgress'))
                 if menu is not None:result['pointerMenuDiagnostic']=menu
+                trace=project_pointer_settlement(value.get('pointerSettlementTrace'),value['stage'],value.get('reason'),value.get('pointerProgress'))
+                if trace is not None:result['pointerSettlementTrace']=trace
     progress=qualified_install_progress(value,value['stage'])
     if progress is not None:result['installProgress']=progress
     if evidence is not None and evidence['after']=='ACTIVE_MATCH':

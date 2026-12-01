@@ -2157,13 +2157,13 @@ class Driver:
         if kind in ('EXTENSIONS','PRIMARY'):
             roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
             names={'Extensions'} if kind=='EXTENSIONS' else {identity.EXTENSION_NAME}
-            if kind=='PRIMARY':self._primary_stage='ACTION_UNAVAILABLE'
+            if kind=='PRIMARY':self._primary_stage='ACTION_UNAVAILABLE';self.mark_settlement_step('ACTION_LOOKUP')
             found=self.matching(names,roles)
             need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
-            if kind=='PRIMARY':self._primary_stage='SCOPE_MISMATCH'
+            if kind=='PRIMARY':self._primary_stage='SCOPE_MISMATCH';self.mark_settlement_step('ANCESTRY')
             need(self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
             if kind=='PRIMARY':need(primary_action(node.get_name()) and self.chrome_panel(node),'POINTER_TARGET_UNAVAILABLE')
-            if kind=='PRIMARY':self._primary_stage='SOURCE_UNAVAILABLE'
+            if kind=='PRIMARY':self._primary_stage='SOURCE_UNAVAILABLE';self.mark_settlement_step('SOURCE')
             self.chrome_source(node,kind=='PRIMARY')
         elif kind=='READ':
             need(bound is not None and bound[1]==window and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -2171,13 +2171,13 @@ class Driver:
             need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
             need(self.document_ancestor(node)==bound[0] and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
         else:raise Stop('POINTER_TARGET_UNAVAILABLE')
-        if kind=='PRIMARY':self._primary_stage='STATE_UNAVAILABLE'
+        if kind=='PRIMARY':self._primary_stage='STATE_UNAVAILABLE';self.mark_settlement_step('STATE')
         need(hasattr(self.ax,'StateType') and hasattr(self.ax.StateType,'SENSITIVE') and hasattr(self.ax.StateType,'ENABLED'),'POINTER_AX_UNAVAILABLE')
         state=node.get_state_set()
         need(state is not None and state.contains(self.ax.StateType.SENSITIVE) and state.contains(self.ax.StateType.ENABLED),'POINTER_TARGET_UNAVAILABLE')
         diag=getattr(self,'_pointer_gate_diagnostic',None) if kind=='EXTENSIONS' else None
         if diag is not None:self._pointer_gate_target=(node,window);diag['phase']='TARGET_BOX'
-        if kind=='PRIMARY':self._primary_stage='GEOMETRY_UNAVAILABLE'
+        if kind=='PRIMARY':self._primary_stage='GEOMETRY_UNAVAILABLE';self.mark_settlement_step('GEOMETRY')
         r=self.rect(node);box=(r.x,r.y,r.width,r.height);client=address_client_geometry(window)
         if diag is not None:
             self._pointer_gate_geometry=(box,client)
@@ -2190,7 +2190,7 @@ class Driver:
         need(w>=4 and h>=4 and cx<=x and cy<=y and x+w<=cx+cw and y+h<=cy+ch,'POINTER_HIT_UNAVAILABLE')
         if diag is not None:diag['phase']='AX_HIT'
         point=(x+w//2,y+h//2)
-        if kind=='PRIMARY':self._primary_stage='AX_NATIVE_UNAVAILABLE'
+        if kind=='PRIMARY':self._primary_stage='AX_NATIVE_UNAVAILABLE';self.mark_settlement_step('AX_NATIVE')
         path=[];frame=None
         for entry in self.ancestors(node):
             need(self.shown(entry),'POINTER_AX_UNAVAILABLE');path.append(entry)
@@ -2208,7 +2208,7 @@ class Driver:
             index=path.index(hit);need(index<current_index,'POINTER_AX_UNAVAILABLE')
             current=hit;current_index=index
         need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
-        if kind=='PRIMARY':self._primary_stage='READY'
+        if kind=='PRIMARY':self._primary_stage='READY';self.mark_settlement_step('COMPLETE')
         return (node,window,box,client,tuple(path),point)
 
     def pointer_click(self, kind, bound=None, expected_snapshot=None):
@@ -2310,34 +2310,72 @@ class Driver:
             except Exception:pass
         if required_scope:timely()
 
-    def settle_pointer_primary(self,deadline=None):
+    def mark_settlement_step(self,step):
+        callback=getattr(self,'_settlement_step',None)
+        if callback is not None:callback(step)
+
+    def settle_pointer_primary(self,deadline=None,started=None):
         # One trigger already returned; observe only and never retry input.
-        if deadline is None:deadline=min(time.monotonic()+3.0,self.expires)
+        if started is None:started=time.monotonic()
+        if deadline is None:deadline=min(started+3.0,self.expires)
+        callback=getattr(self,'settlement_trace',None)
+        if callback is not None:
+            try:callback({'phase':'CALL_ENTERED'})
+            except Exception:pass
+        trace={'phase':'CALL_ENTERED','started':started,'step':None,'step_at':None,'phase_at':started,'at':started,'pre_bound':False}
+        def phase(name):
+            now=time.monotonic();trace.update(phase=name,phase_at=now,at=now)
+        # FINISHED means the lookup/check exited, including by raising.
+        def completed(name):
+            now=time.monotonic();trace.update(phase=name,at=now)
+        def primary_step(name):
+            trace.update(step=name,step_at=time.monotonic())
+        def category(value):
+            return 'UNDER_ONE_SECOND' if value<1 else 'ONE_TO_UNDER_THREE_SECONDS' if value<3 else 'THREE_SECONDS_OR_MORE'
+        def publish_trace():
+            if callback is None or not trace['pre_bound']:return
+            try:
+                end=min(time.monotonic()+1.0,self.expires)
+                need(time.monotonic()<end,'JOURNEY_DEADLINE');self.pointer_menu_scope()
+                need(time.monotonic()<end,'JOURNEY_DEADLINE');self.pointer_menu_scope()
+                need(time.monotonic()<end,'JOURNEY_DEADLINE')
+                elapsed=max(0,trace['at']-trace['started'])
+                phase_time=trace['step_at'] if trace['phase']=='PRIMARY_FINISHED' and trace['step_at'] is not None else trace['phase_at']
+                span=max(0,trace['at']-phase_time)
+                result={'phase':trace['phase'],'elapsed':category(elapsed),'span':category(span)}
+                if trace['step'] is not None:result['primaryStep']=trace['step']
+                callback(result)
+            except Exception:pass
         retry={'POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
                'POINTER_AX_UNAVAILABLE','POINTER_HIT_UNAVAILABLE',
                'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE'}
         last='POINTER_TARGET_UNAVAILABLE';last_stage=None
         def timely():
             if time.monotonic()<deadline:return
-            # Diagnostic only: a previously negative sample must already have
-            # passed its post-observation scope check. A separate bounded scan
-            # must rebind the same scope before and after; it cannot progress.
+            # Extra observation is diagnostic only and needs a fresh same-scope
+            # bracket. It never allows an action after the settlement deadline.
+            publish_trace()
             if last_stage is not None:
                 try:self.publish_pointer_menu(last_stage,deadline=min(time.monotonic()+1.0,self.expires))
                 except Exception:pass
             raise Stop('POINTER_SETTLEMENT_TIMEOUT')
         for attempt in range(16):
             timely()
-            self.pointer_menu_scope()
+            trace.update(step=None,step_at=None)
+            phase('PRE_SCOPE_ENTERED');self.pointer_menu_scope();completed('PRE_SCOPE_RETURNED');trace['pre_bound']=True
             timely()
-            self._primary_stage='ACTION_UNAVAILABLE'
+            self._primary_stage='ACTION_UNAVAILABLE';trace.update(step=None,step_at=None)
+            phase('PRIMARY_ENTERED');self._settlement_step=primary_step
             try:
-                snapshot=self.pointer_target('PRIMARY')
+                try:
+                    snapshot=self.pointer_target('PRIMARY')
+                finally:
+                    self._settlement_step=None;completed('PRIMARY_FINISHED')
             except Stop as exc:
                 last=str(exc)
                 if last not in retry:raise
                 timely()
-                self.pointer_menu_scope()
+                phase('POST_SCOPE_ENTERED');self.pointer_menu_scope();completed('POST_SCOPE_RETURNED')
                 timely()
                 last_stage=self._primary_stage
                 if attempt==15:
@@ -2348,10 +2386,16 @@ class Driver:
             # A later positive supersedes an earlier negative observation.
             last_stage=None
             timely()
-            self.pointer_menu_scope()
+            phase('POST_SCOPE_ENTERED');self.pointer_menu_scope();completed('POST_SCOPE_RETURNED')
             timely()
             # A failed required rebind is terminal, even if diagnostics are optional.
-            self.publish_pointer_menu('READY',required_scope=True,deadline=deadline)
+            phase('READY_CHECK_ENTERED')
+            try:
+                try:self.publish_pointer_menu('READY',required_scope=True,deadline=deadline)
+                finally:completed('READY_CHECK_FINISHED')
+            except Stop as exc:
+                if str(exc)=='POINTER_SETTLEMENT_TIMEOUT':timely()
+                raise
             timely()
             return snapshot
         raise Stop(last)
@@ -2362,8 +2406,8 @@ class Driver:
         need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
         need(not self.documents(self.popup_uri),'POPUP_PREEXISTING_UNAVAILABLE')
         self.pointer_click('EXTENSIONS')
-        deadline=min(time.monotonic()+3.0,self.expires)
-        candidate=self.settle_pointer_primary(deadline)
+        started=time.monotonic();deadline=min(started+3.0,self.expires)
+        candidate=self.settle_pointer_primary(deadline,started)
         need(time.monotonic()<deadline,'POINTER_SETTLEMENT_TIMEOUT')
         try:
             self.pointer_click('PRIMARY',expected_snapshot=candidate)
@@ -2432,6 +2476,7 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     driver.pointer_progress=lambda value: facts.__setitem__('pointerProgress',value)
     driver.pointer_gate_evidence=lambda value: facts.__setitem__('pointerGateDiagnostic',value)
     driver.pointer_menu_evidence=lambda value: facts.__setitem__('pointerMenuDiagnostic',value)
+    driver.settlement_trace=lambda value: facts.__setitem__('pointerSettlementTrace',value)
     driver.popup_phase='FIRST'
     driver.popup_progress=lambda value: facts.__setitem__('firstPopupProgress' if driver.popup_phase=='FIRST' else 'reopenPopupProgress',value)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)

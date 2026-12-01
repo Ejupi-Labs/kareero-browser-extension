@@ -158,6 +158,20 @@ POPUP_STEPS=('EXTENSIONS_FOCUSED','EXTENSIONS_ACTIVATION_RETURNED','PRIMARY_FOCU
 POINTER_STEPS=('EXTENSIONS_BOUND','EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','PRIMARY_CLICK_RETURNED','POPUP_ORIGIN_BOUND','INITIAL_EMPTY_OBSERVED','READ_BOUND','READ_CLICK_RETURNED','PREVIEW_OBSERVED')
 
 
+def project_pointer_settlement(value,stage,reason,progress):
+    # FINISHED includes exceptional exits; this is never a readiness claim.
+    if (stage,reason,progress)!=('FIRST_TOOLBAR_OPEN','POINTER_SETTLEMENT_TIMEOUT','EXTENSIONS_CLICK_RETURNED') or type(value) is not dict:return None
+    if value=={'phase':'CALL_ENTERED'}:return dict(value)
+    if set(value) not in ({'phase','elapsed','span'},{'phase','elapsed','span','primaryStep'}):return None
+    if any(type(x) is not str for x in value.values()):return None
+    if value['phase'] not in ('PRE_SCOPE_RETURNED','PRIMARY_FINISHED','POST_SCOPE_RETURNED','READY_CHECK_FINISHED'):return None
+    buckets=('UNDER_ONE_SECOND','ONE_TO_UNDER_THREE_SECONDS','THREE_SECONDS_OR_MORE')
+    if value['elapsed'] not in buckets or value['span'] not in buckets or buckets.index(value['span'])>buckets.index(value['elapsed']):return None
+    if 'primaryStep' in value and (value['phase']=='PRE_SCOPE_RETURNED' or value['primaryStep'] not in ('ACTION_LOOKUP','ANCESTRY','SOURCE','STATE','GEOMETRY','AX_NATIVE','COMPLETE')):return None
+    if value['phase']=='READY_CHECK_FINISHED' and value.get('primaryStep')!='COMPLETE':return None
+    return dict(value)
+
+
 def project_pointer_gate(value,stage,reason,progress):
     keys={'phase','box','point','mask','topology','xres','reason'}
     if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
@@ -388,6 +402,8 @@ def project_session(value):
             if driver.get('outcome')=='INCOMPLETE':
                 menu=project_pointer_menu(driver.get('pointerMenuDiagnostic'),out['stage'],driver.get('reason'),driver.get('pointerProgress'))
                 if menu is not None:out['pointerMenuDiagnostic']=menu
+                trace=project_pointer_settlement(driver.get('pointerSettlementTrace'),out['stage'],driver.get('reason'),driver.get('pointerProgress'))
+                if trace is not None:out['pointerSettlementTrace']=trace
     progress=qualified_install_progress(driver,out['stage'])
     if progress is not None:out['installProgress']=progress
     chooser=driver.get('chooserProgress')
@@ -466,8 +482,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '3476511641a860e0c6205ef5e98e75754796ab4bbf746869716eac5b54cc84eb',
-    'firefox-journey.py': 'f9db8ae7ff1fee63426506b1178e5897e65838f4640b84c59051c6b9897673a4',
+    'firefox_session.py': '2b3dafe94cbaed9a6fe5895b63694ea3a79e4827da1a79d78c28982932a65f76',
+    'firefox-journey.py': 'cf9476a5ba585bf659f5749171fab380509a894e1ba1a511a1353b1f0cf9558c',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
@@ -708,6 +724,30 @@ def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, bro
             and facts.get('hostForwarding')=='UNCHANGED' and facts.get('relayCleanup')=='JOINED'
             and facts.get('scopeCleanup')=='CLOSED' and facts.get('accountCleanup')=='REMOVED'
             and facts.get('workCleanup')=='CLOSED')
+
+
+def settle_trace_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed):
+    """Publish the optional trace only after the actual terminal owner handback."""
+    session=facts.get('session')
+    if type(session) is not dict or 'pointerSettlementTrace' not in session:return
+    good=(session_terminal and scope_joined and scope_rechecked and browser_closed and fixture_closed
+          and facts.get('outcome')=='INCOMPLETE' and facts.get('reason')=='FIREFOX_JOURNEY_INCOMPLETE'
+          and facts.get('wrapperStage')=='DBUS_START' and facts.get('wrapperExit')=='EXIT_ONE'
+          and facts.get('privateForwarding') in ('ALREADY_DISABLED','CHANGED_TO_DISABLED')
+          and facts.get('sessionDiagnostic')=={'markers':{k:'PRESENT' for k in ('daemonEntered','daemonExec','pythonEntered','receiptWritten')},'receipt':'VALID'}
+          and facts.get('firefoxScope')=='PRE_AND_POST_MATCHED' and facts.get('package')=='APPROVED_XPI'
+          and facts.get('codeCustody')=='EXACT_BEFORE_AFTER' and facts.get('xpiCustody')=='EXACT_PACKAGE_BEFORE_AFTER'
+          and facts.get('firefoxPackage')=='EXACT_DEB_EXECUTABLE_BOUND' and facts.get('firefoxArchive')=='EXACT_DEB_REINSTALLED'
+          and facts.get('familySettlement')=={'outcome':'SETTLED','cgroup':'EMPTY','uid':'UID_EMPTY'}
+          and facts.get('browserCleanup')=='CGROUP_AND_UID_EMPTY' and facts.get('cgroupCleanup')=='CLOSED'
+          and facts.get('hostForwarding')=='UNCHANGED' and facts.get('relayCleanup')=='JOINED'
+          and facts.get('scopeCleanup')=='CLOSED' and facts.get('accountCleanup')=='REMOVED' and facts.get('workCleanup')=='CLOSED' and facts.get('fixtureCleanup')=='CLOSED'
+          and session.get('outcome')=='INCOMPLETE' and session.get('sessionStage')=='JOURNEY' and session.get('sessionReason')=='JOURNEY_INCOMPLETE'
+          and session.get('inputVariant')=='POINTER' and session.get('fixture')=='STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'
+          and project_pointer_settlement(session.get('pointerSettlementTrace'),session.get('stage'),session.get('driverReason'),session.get('pointerProgress')) is not None
+          and session.get('outerBinding')=='OWNER_SCOPE_VERIFIED' and session.get('content')=='HOST_CONTENT_SECCOMP_2'
+          and session.get('contentAfter')=='HOST_CONTENT_SECCOMP_2' and session.get('cleanup')=='DIRECT_CHILDREN_JOINED')
+    if not good:session.pop('pointerSettlementTrace',None)
 
 
 def main(args):
@@ -961,6 +1001,7 @@ def main(args):
                 shutil.rmtree(work)
             except Exception:facts['workCleanup']='UNKNOWN'
             else:facts['workCleanup']='CLOSED'
+    settle_trace_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed)
     if complete_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed):
         facts['outcome']='FIREFOX_POINTER_READ_PREVIEW_OBSERVED'
     print(json.dumps(facts,sort_keys=True,separators=(',',':')))
