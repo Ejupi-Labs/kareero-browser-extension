@@ -145,6 +145,38 @@ def native(arguments, seconds=2):
     return child.stdout.decode('utf-8', 'strict').strip()
 
 
+def address_geometry(client, frame, target, toolbar, extents=None):
+    """All rectangles are observed screen coordinates; extents are left/right/top/bottom."""
+    def valid(r):
+        return (type(r) is tuple and len(r) == 4 and all(type(v) is int for v in r)
+                and r[2] > 0 and r[3] > 0 and all(abs(v) <= 32768 for v in r))
+    if not all(valid(r) for r in (client, frame, target, toolbar)): return False
+    x, y, w, h = client
+    options = [client]
+    if extents is not None:
+        if (type(extents) is not tuple or len(extents) != 4 or
+                any(type(v) is not int or v < 0 or v > 256 for v in extents)): return False
+        left, right, top, bottom = extents
+        options.append((x-left, y-top, w+left+right, h+top+bottom))
+    if not any(all(abs(a-b) <= 2 for a,b in zip(frame, option)) for option in options): return False
+    def inside(inner, outer):
+        a,b,c,d=inner; e,f,g,h=outer
+        return e <= a and f <= b and a+c <= e+g and b+d <= f+h
+    return inside(target, toolbar) and inside(toolbar, client)
+
+
+def frame_extents(window):
+    try:
+        child = subprocess.run([XPROP, '-id', window, '_NET_FRAME_EXTENTS'], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, check=False, timeout=2)
+        if child.returncode != 0 or len(child.stdout) > 1024: return None
+        value = child.stdout.decode('ascii', 'strict').strip()
+        match = re.fullmatch(r'_NET_FRAME_EXTENTS\(CARDINAL\) = ([0-9]+), ([0-9]+), ([0-9]+), ([0-9]+)', value)
+        return tuple(int(v) for v in match.groups()) if match else None
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def chooser_names(parent_title):
     need(type(parent_title) is str and 0 < len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title),
          'NATIVE_CHOOSER_UNAVAILABLE')
@@ -327,16 +359,63 @@ class Driver:
                  'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         self.key('Return', window=window)
 
+    def address_bar(self):
+        window = self.bound_window()
+        roles = {self.ax.Role.ENTRY, self.ax.Role.TEXT}
+        if hasattr(self.ax.Role, 'COMBO_BOX'): roles.add(self.ax.Role.COMBO_BOX)
+        focused = [n for n in self.nodes(self.roots()) if self.shown(n) and n.get_role() in roles
+                   and n.get_state_set().contains(self.ax.StateType.FOCUSED)]
+        need(len(focused) > 0, 'ADDRESS_FOCUS_MISSING')
+        need(len(focused) == 1, 'ADDRESS_FOCUS_DUPLICATE')
+        node = focused[0]
+        def attributes(item):
+            try: return item.get_attributes()
+            except Exception: return None
+        attrs = attributes(node)
+        need(type(attrs) is dict and attrs.get('id') == 'urlbar-input', 'ADDRESS_TARGET_UNAVAILABLE')
+        need(self.document_ancestor(node) is None, 'ADDRESS_TARGET_UNAVAILABLE')
+        chain = list(self.ancestors(node))
+        toolbar_roles = {getattr(self.ax.Role, name) for name in ('TOOL_BAR',) if hasattr(self.ax.Role, name)}
+        toolbars = [n for n in chain if n.get_role() in toolbar_roles and self.shown(n)
+                    and type(attributes(n)) is dict and attributes(n).get('id') == 'nav-bar']
+        frames = [n for n in chain if n.get_role() == self.ax.Role.FRAME and self.shown(n)
+                  and n.get_state_set().contains(self.ax.StateType.ACTIVE)]
+        need(len(toolbars) == 1 and len(frames) == 1 and chain.index(toolbars[0]) < chain.index(frames[0]),
+             'ADDRESS_FRAME_UNAVAILABLE')
+        fields = {}
+        for line in native(['getwindowgeometry', '--shell', window]).splitlines():
+            match = re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line)
+            if match:
+                need(match[1] not in fields, 'ADDRESS_GEOMETRY_UNAVAILABLE')
+                fields[match[1]] = int(match[2])
+        need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
+             and fields['WINDOW'] == int(window), 'ADDRESS_GEOMETRY_UNAVAILABLE')
+        def box(n):
+            r=self.rect(n)
+            return (r.x,r.y,r.width,r.height)
+        client=(fields['X'], fields['Y'], fields['WIDTH'], fields['HEIGHT'])
+        try: frame, target, toolbar = box(frames[0]), box(node), box(toolbars[0])
+        except Stop as exc: raise Stop('ADDRESS_GEOMETRY_UNAVAILABLE') from exc
+        exact = address_geometry(client, frame, target, toolbar)
+        need(exact or address_geometry(client, frame, target, toolbar, frame_extents(window)),
+             'ADDRESS_GEOMETRY_UNAVAILABLE')
+        need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+        return node, window
+
     def goto(self, url):
         self.key('ctrl+l')
-        roles = {self.ax.Role.ENTRY, self.ax.Role.TEXT}
-        def focused_entry():
-            window = self.bound_window()
-            nodes = [n for n in self.nodes(self.roots()) if self.shown(n) and n.get_role() in roles
-                     and n.get_state_set().contains(self.ax.StateType.FOCUSED) and self.matches_window(n, window)]
-            return (nodes[0], window) if len(nodes) == 1 and self.bound_window() == window else None
-        _, window = self.await_value(focused_entry, 'ADDRESS_BAR_FOCUS_UNAVAILABLE')
-        self.type_text(url, window); self.key('Return', window=window)
+        end = time.monotonic() + 5
+        while True:
+            try:
+                captured = self.address_bar()
+                break
+            except Stop as exc:
+                if str(exc) != 'ADDRESS_FOCUS_MISSING' or time.monotonic() >= end: raise
+                time.sleep(.15)
+        need(self.address_bar() == captured, 'ADDRESS_TARGET_UNAVAILABLE')
+        self.type_text(url, captured[1])
+        need(self.address_bar() == captured, 'ADDRESS_TARGET_UNAVAILABLE')
+        self.key('Return', window=captured[1])
 
     def document_ancestor(self, node):
         return next((p for p in self.ancestors(node) if p.get_role() == self.ax.Role.DOCUMENT_WEB), None)
@@ -581,6 +660,8 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'ACCESSIBILITY_TREE_UNAVAILABLE','ACCESSIBILITY_BUS_UNAVAILABLE','FIREFOX_ACCESSIBILITY_UNAVAILABLE',
     'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE','NAMED_KEY_FOCUS_UNAVAILABLE',
     'NAMED_ACTION_BINDING_UNAVAILABLE','POPUP_DOCUMENT_FOCUS_UNAVAILABLE','ADDRESS_BAR_FOCUS_UNAVAILABLE',
+    'ADDRESS_FOCUS_MISSING','ADDRESS_FOCUS_DUPLICATE','ADDRESS_TARGET_UNAVAILABLE',
+    'ADDRESS_FRAME_UNAVAILABLE','ADDRESS_GEOMETRY_UNAVAILABLE',
     'DEBUGGING_DOCUMENT_UNAVAILABLE','TOOLBAR_BINDING_UNAVAILABLE',
     'NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
