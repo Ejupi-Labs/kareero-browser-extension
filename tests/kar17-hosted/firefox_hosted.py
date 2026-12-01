@@ -129,13 +129,13 @@ PINS={
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
-    'firefox-browser-namespace.sh': '16e73d87442edfb47709d31d7e16f5bd1198086fd46b48eeec66d729a37ae785',
-    'firefox-dbus-daemon.sh': '6f312440a2846d616a9ac4ad6c5c49a29f92e1654c64ad8f9c0478d649d06609',
-    'firefox_session.py': 'eb755b02d35711b4586cb6f0293988f0323e2705e0ec175cbf2be85e254294d5',
+    'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
+    'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
+    'firefox_session.py': 'e4b3d181edc699fd5b2f8363bfcc6f768157d9e5ea797bbd613f1cbc61e54134',
     'firefox-journey.py': '535b517991f9139a357ceefed1f74faa360703f0df1f94b28f4c22a8e19519b9',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
-    'firefox_scope_probe.py': '5ca5387d61149663ed7e1a71d335f29d15b991774f8920bbe4516e7c6fd6d7a6',
+    'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
 }
 
 
@@ -245,11 +245,52 @@ def inspect_bound_package(facts,binary):
         raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
 
 
+CODE_LEAVES=('browser_common.py','firefox_identity.py','firefox_session.py','firefox-journey.py')
+
+
+def code_inventory(scope,gid):
+    root=scope/'firefox-code';info=root.lstat()
+    common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid
+                and stat.S_IMODE(info.st_mode)==0o750 and set(os.listdir(root))==set(CODE_LEAVES),
+                'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+    inventory=[(info.st_dev,info.st_ino,info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))]
+    for name in CODE_LEAVES:
+        path=root/name;fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as leaf:
+            first=os.fstat(leaf.fileno())
+            common.need(stat.S_ISREG(first.st_mode) and first.st_uid==os.geteuid() and first.st_gid==gid
+                        and first.st_nlink==1 and stat.S_IMODE(first.st_mode)==0o640 and 0<first.st_size<=1048576,
+                        'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+            digest=hashlib.sha256()
+            while chunk:=leaf.read(65536):digest.update(chunk)
+            last=os.fstat(leaf.fileno());current=path.lstat()
+            key=lambda x:(x.st_dev,x.st_ino,x.st_uid,x.st_gid,x.st_size,x.st_mtime_ns,x.st_ctime_ns,stat.S_IMODE(x.st_mode))
+            common.need(key(first)==key(last)==key(current) and digest.hexdigest()==PINS[name],
+                        'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+            inventory.append(key(first))
+    final=root.lstat()
+    common.need((final.st_dev,final.st_ino,final.st_uid,final.st_gid,stat.S_IMODE(final.st_mode))==inventory[0]
+                and set(os.listdir(root))==set(CODE_LEAVES),'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+    return tuple(inventory)
+
+
+def project_diagnostic(value):
+    keys={'daemonEntered','daemonExec','pythonEntered','receiptWritten'}
+    if (type(value) is not dict or set(value)!={'outcome','markers','receipt'} or value['outcome']!='DIAGNOSTIC_READ'
+            or type(value['markers']) is not dict or set(value['markers'])!=keys
+            or any(type(value['markers'][key]) is not str or value['markers'][key] not in ('PRESENT','MISSING','INVALID') for key in keys)
+            or type(value['receipt']) is not str or value['receipt'] not in ('VALID','MISSING','INVALID')):
+        return None
+    return {'markers':dict(value['markers']),'receipt':value['receipt']}
+
+
 def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed):
     session = facts.get('session')
     return (facts.get('stage')=='POSTFLIGHT' and type(session) is dict
             and session.get('outcome')=='OBSERVED_PENDING_OUTER_CUSTODY'
             and facts.get('firefoxScope')=='PRE_AND_POST_MATCHED' and facts.get('package')=='APPROVED_XPI'
+            and facts.get('codeCustody')=='EXACT_BEFORE_AFTER'
+            and facts.get('sessionDiagnostic')=={'markers':{k:'PRESENT' for k in ('daemonEntered','daemonExec','pythonEntered','receiptWritten')},'receipt':'VALID'}
             and facts.get('firefoxPackage')=='EXACT_DEB_EXECUTABLE_BOUND' and facts.get('firefoxArchive')=='EXACT_DEB_REINSTALLED' and facts.get('wrapperStage')=='DBUS_START'
             and facts.get('wrapperExit')=='EXIT_ZERO' and facts.get('privateForwarding') in ('ALREADY_DISABLED','CHANGED_TO_DISABLED')
             and session_terminal and scope_joined and scope_rechecked
@@ -336,14 +377,21 @@ def main(args):
         info=scope.lstat();common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid
                     and stat.S_IMODE(info.st_mode)==0o2710,'SCOPE_SETUP_UNAVAILABLE',unknown=True)
         scope_identity=(info.st_dev,info.st_ino)
-        leaves=('relay.py','fixture-evidence.py','netns-forward.py','scope-probe.py','browser_common.py',
+        leaves=('relay.py','fixture-evidence.py','netns-forward.py','scope-probe.py',
                 'firefox-cgroup-launch.sh','firefox-browser-namespace.sh','firefox-dbus-daemon.sh',
-                'firefox_session.py','firefox-journey.py','firefox_identity.py','firefox_runtime.py','firefox_scope_probe.py')
+                'firefox_runtime.py','firefox_scope_probe.py')
         for leaf in leaves:
             target=scope/leaf;fd=os.open(target,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o644)
             with os.fdopen(fd,'wb') as stream:stream.write((BASE/leaf).read_bytes())
             os.chmod(target,0o755 if leaf=='firefox-dbus-daemon.sh' else 0o644)
             common.need(common.file_hash(target)==PINS[leaf],'SCOPE_SOURCE_MISMATCH')
+        code=scope/'firefox-code'
+        common.run(['/usr/bin/install','-d','-o',str(os.geteuid()),'-g',str(gid),'-m','00750',str(code)],
+                   'FIREFOX_CODE_CUSTODY_UNAVAILABLE',privileged=True,timeout=15)
+        for leaf in CODE_LEAVES:
+            common.run(['/usr/bin/install','-o',str(os.geteuid()),'-g',str(gid),'-m','00640',str(BASE/leaf),str(code/leaf)],
+                       'FIREFOX_CODE_CUSTODY_UNAVAILABLE',privileged=True,timeout=15)
+        code_before=code_inventory(scope,gid)
         home=scope/'browser-home'
         common.run(['/usr/bin/install','-d','-o',str(uid),'-g',str(gid),'-m','00700',str(home)],
                    'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
@@ -414,6 +462,13 @@ def main(args):
                         and forwarding in ('ALREADY_DISABLED','CHANGED_TO_DISABLED'), 'WRAPPER_OUTPUT_UNAVAILABLE')
         common.need(common.cgroup_empty(cgroup,cgroup_identity) and common.uid_empty(uid),'BROWSER_FAMILY_UNAVAILABLE',unknown=True)
         browser_closed=True;facts['browserCleanup']='CGROUP_AND_UID_EMPTY'
+        try:
+            common.need(code_inventory(scope,gid)==code_before,'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+            facts['codeCustody']='EXACT_BEFORE_AFTER'
+        except (OSError,ValueError):raise common.Stop('FIREFOX_CODE_CUSTODY_UNAVAILABLE')
+        try:diagnostic=project_diagnostic(root_call(token,uid,'--diagnostic'))
+        except (common.Stop,ValueError,UnicodeError):diagnostic=None
+        facts['sessionDiagnostic']=diagnostic if diagnostic is not None else 'UNAVAILABLE'
         try:response=root_call(token,uid,'--receipt')
         except (common.Stop,ValueError,UnicodeError):raise common.Stop('DBUS_OR_SESSION_RECEIPT_UNAVAILABLE')
         common.need(type(response) is dict and set(response)=={'outcome','receipt'} and response['outcome']=='RECEIPT_READ',

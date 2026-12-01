@@ -210,6 +210,27 @@ def read_receipt(token, uid):
     return {'outcome':'RECEIPT_READ','receipt':data}
 
 
+def read_diagnostic(token,uid):
+    home=owned_home(token,uid)
+    files={'daemonEntered':('firefox-daemon-entered',b'DAEMON_ENTERED\n'),
+           'daemonExec':('firefox-daemon-exec',b'DAEMON_EXEC_REQUESTED\n'),
+           'pythonEntered':('firefox-python-entered',b'PYTHON_ENTERED\n'),
+           'receiptWritten':('firefox-receipt-written',b'RECEIPT_WRITTEN\n')}
+    markers={}
+    for key,(name,expected) in files.items():
+        try:raw,_=read_owned(home/name,uid,64,0o600)
+        except FileNotFoundError:markers[key]='MISSING'
+        except (OSError,ValueError):markers[key]='INVALID'
+        else:markers[key]='PRESENT' if raw==expected else 'INVALID'
+    try:
+        raw,_=read_owned(home/'firefox-session-receipt.json',uid,16384,0o600)
+        value=json.loads(raw,object_pairs_hook=unique_pairs)
+        receipt='VALID' if type(value) is dict and value.get('schema')=='kar17-firefox-session-v1' else 'INVALID'
+    except FileNotFoundError:receipt='MISSING'
+    except (OSError,ValueError,TypeError,UnicodeError):receipt='INVALID'
+    return {'outcome':'DIAGNOSTIC_READ','markers':markers,'receipt':receipt}
+
+
 def xpi_binding(token, uid):
     home = owned_home(token,uid)
     raw, info = read_owned(home/'approved.xpi',uid,131072,0o400)
@@ -221,7 +242,9 @@ def xpi_binding(token, uid):
 
 def main(args):
     try:
-        if len(args)==3 and args[0]=='--receipt':
+        if len(args)==3 and args[0]=='--diagnostic':
+            result = read_diagnostic(args[1],int(args[2]))
+        elif len(args)==3 and args[0]=='--receipt':
             result = read_receipt(args[1],int(args[2]))
         elif len(args)==3 and args[0]=='--xpi':
             result = xpi_binding(args[1],int(args[2]))
@@ -230,7 +253,7 @@ def main(args):
     except (OSError,ValueError,TypeError,KeyError,IndexError,UnicodeError,subprocess.SubprocessError):
         result = {'outcome':'UNAVAILABLE','reason':'FIREFOX_SCOPE_UNAVAILABLE'}
     print(json.dumps(result,sort_keys=True,separators=(',',':')))
-    return 0 if result['outcome'] in ('FIREFOX_SCOPE_MATCHED','XPI_BOUND','RECEIPT_READ') else 2
+    return 0 if result['outcome'] in ('FIREFOX_SCOPE_MATCHED','XPI_BOUND','RECEIPT_READ','DIAGNOSTIC_READ') else 2
 
 
 if __name__=='__main__':

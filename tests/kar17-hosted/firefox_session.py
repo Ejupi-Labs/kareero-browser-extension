@@ -13,6 +13,24 @@ import subprocess
 import sys
 import time
 
+def startup_marker(name, content):
+    scope=os.environ.get('KAR17_SCOPE_DIR','')
+    if re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}',scope) is None:
+        raise ValueError('scope')
+    if (name,content) not in (('firefox-python-entered',b'PYTHON_ENTERED\n'),
+                              ('firefox-receipt-written',b'RECEIPT_WRITTEN\n')):
+        raise ValueError('marker')
+    home=Path(scope)/'browser-home';info=home.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
+        raise ValueError('home')
+    fd=os.open(home/name,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as stream:
+        stream.write(content);stream.flush();item=os.fstat(stream.fileno())
+        if not (stat.S_ISREG(item.st_mode) and item.st_uid==os.geteuid() and item.st_nlink==1
+                and stat.S_IMODE(item.st_mode)==0o600 and item.st_size==len(content)):
+            raise ValueError('marker')
+
+if __name__=='__main__':startup_marker('firefox-python-entered',b'PYTHON_ENTERED\n')
 import browser_common as common
 import firefox_identity as identity
 
@@ -162,7 +180,7 @@ def run_driver(path, scope, home, env):
     with tempfile.TemporaryFile(dir=home) as output:
         def limit_output():
             resource.setrlimit(resource.RLIMIT_FSIZE,(16384,16384))
-        child=subprocess.Popen(['/usr/bin/python3','-B',str(scope/'firefox-journey.py'),str(path)],env=env,
+        child=subprocess.Popen(['/usr/bin/python3','-B',str(scope/'firefox-code'/'firefox-journey.py'),str(path)],env=env,
              stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,close_fds=True,preexec_fn=limit_output)
         try:
             pidfd=os.pidfd_open(child.pid)
@@ -196,6 +214,7 @@ def write_receipt(scope, uid, facts):
         info=os.fstat(stream.fileno())
         need(stat.S_ISREG(info.st_mode) and info.st_uid==uid and info.st_nlink==1
              and stat.S_IMODE(info.st_mode)==0o600 and info.st_size==len(raw),'RECEIPT_UNAVAILABLE')
+    startup_marker('firefox-receipt-written',b'RECEIPT_WRITTEN\n')
 
 
 def main():

@@ -53,4 +53,4 @@ printf '%s\n' 'KAR17_STAGE:ACCOUNT_DROP'
 exec runuser -u "$account" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     HOME="$scope/browser-home" KAR17_SCOPE_DIR="$scope" \
     KAR17_HOST_UID="$hostuid" KAR17_BROWSER_UID="$uid" KAR17_BROWSER_GID="$gid" \
-    /bin/bash -c 'printf "%s\n" "KAR17_STAGE:DBUS_START"; exec /usr/bin/dbus-run-session --dbus-daemon="$KAR17_SCOPE_DIR/firefox-dbus-daemon.sh" -- /usr/bin/python3 -B "$KAR17_SCOPE_DIR/firefox_session.py" >/dev/null'
+    /bin/bash -c 'printf "%s\n" "KAR17_STAGE:DBUS_START"; exec /usr/bin/dbus-run-session --dbus-daemon="$KAR17_SCOPE_DIR/firefox-dbus-daemon.sh" -- /usr/bin/python3 -B "$KAR17_SCOPE_DIR/firefox-code/firefox_session.py" >/dev/null'
