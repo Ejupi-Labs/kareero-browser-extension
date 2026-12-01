@@ -949,6 +949,20 @@ class Driver:
         callback = getattr(self, 'install_progress', None)
         if callback is not None: callback(value)
 
+    def mark_chooser_progress(self, value):
+        callback = getattr(self, 'chooser_progress', None)
+        if callback is not None: callback(value)
+
+    def chooser_step(self, reason, operation):
+        # A fixed call-level classification does not claim which internal
+        # native or accessibility operation failed, and never retries it.
+        try: return operation()
+        except Stop as exc:
+            if str(exc) != 'NATIVE_INPUT_UNAVAILABLE': raise
+            raise Stop(reason) from None
+        except Exception:
+            raise Stop(reason) from None
+
     def original_parent_ready(self, parent_window, chooser_window):
         need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
         need(process_start(self.pid, self.scope['binaryPath'], self.scope['profileDir']) == self.start,
@@ -1084,17 +1098,38 @@ class Driver:
         dialog, window = self.wait_owned_chooser(parent_window, parent_title)
         need(self.owned_chooser(parent_window, parent_title) == (dialog, window), 'CHOOSER_FOREGROUND_UNAVAILABLE')
         self.mark_install_progress('CHOOSER_BOUND')
-        self.key('ctrl+l', window=window)
-        location = self.wait_chooser_location(dialog, window, parent_window, parent_title)
-        self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location, allow_prefill=True)
+        self.mark_chooser_progress('CTRL_L_ENTERED')
+        self.chooser_step('CHOOSER_CTRL_L_CALL_UNAVAILABLE', lambda: self.key('ctrl+l', window=window))
+        self.mark_chooser_progress('CTRL_L_DISPATCHED')
+        self.mark_chooser_progress('LOCATION_WAIT_ENTERED')
+        location = self.chooser_step('CHOOSER_LOCATION_WAIT_CALL_UNAVAILABLE',
+                                     lambda: self.wait_chooser_location(dialog, window, parent_window, parent_title))
+        self.mark_chooser_progress('LOCATION_BOUND')
+        self.mark_chooser_progress('LOCATION_RECHECK_ENTERED')
+        self.chooser_step('CHOOSER_LOCATION_RECHECK_CALL_UNAVAILABLE',
+                          lambda: self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location, allow_prefill=True))
+        self.mark_chooser_progress('LOCATION_RECHECK_BOUND')
         if location[4] > 0:
-            self.key('ctrl+a', window=window)
-            self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
-                                  allow_prefill=True, require_selection=True)
-            self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
-                                  allow_prefill=True, require_selection=True)
-        self.type_text(self.scope['xpiPath'], window)
-        self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location)
+            self.mark_chooser_progress('SELECT_ALL_ENTERED')
+            self.chooser_step('CHOOSER_SELECT_ALL_CALL_UNAVAILABLE', lambda: self.key('ctrl+a', window=window))
+            self.mark_chooser_progress('SELECT_ALL_DISPATCHED')
+            self.mark_chooser_progress('SELECTION_CHECK_1_ENTERED')
+            self.chooser_step('CHOOSER_SELECTION_CHECK_CALL_UNAVAILABLE',
+                              lambda: self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
+                                                            allow_prefill=True, require_selection=True))
+            self.mark_chooser_progress('SELECTION_CHECK_1_BOUND')
+            self.mark_chooser_progress('SELECTION_CHECK_2_ENTERED')
+            self.chooser_step('CHOOSER_SELECTION_CHECK_CALL_UNAVAILABLE',
+                              lambda: self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location,
+                                                            allow_prefill=True, require_selection=True))
+            self.mark_chooser_progress('SELECTION_CHECK_2_BOUND')
+        self.mark_chooser_progress('TYPE_ENTERED')
+        self.chooser_step('CHOOSER_TYPE_CALL_UNAVAILABLE', lambda: self.type_text(self.scope['xpiPath'], window))
+        self.mark_chooser_progress('TYPE_DISPATCHED')
+        self.mark_chooser_progress('READBACK_ENTERED')
+        self.chooser_step('CHOOSER_READBACK_CALL_UNAVAILABLE',
+                          lambda: self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location))
+        self.mark_chooser_progress('READBACK_BOUND')
         self.mark_install_progress('XPI_TEXT_EXACT')
         self.key('Return', window=window)
         self.mark_install_progress('CHOOSER_RETURN_DISPATCHED')
@@ -1135,6 +1170,7 @@ class Driver:
 def run(scope, ax, facts, driver_type=Driver):
     driver = driver_type(scope, ax)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
+    driver.chooser_progress = lambda value: facts.__setitem__('chooserProgress', value)
     driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
     facts['stage'] = 'TEMPORARY_INSTALL'
     uuid = driver.install(); driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
@@ -1192,6 +1228,9 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'POST_CHOOSER_DOCUMENT_DUPLICATE','POST_CHOOSER_DOCUMENT_REPLACED',
     'POST_CHOOSER_PARENT_UNAVAILABLE','POST_CHOOSER_DOCUMENT_UNAVAILABLE','POST_CHOOSER_FRAME_UNAVAILABLE',
     'CHOOSER_X_GEOMETRY_UNAVAILABLE','CHOOSER_AX_RECT_UNAVAILABLE','CHOOSER_RECT_MISMATCH',
+    'CHOOSER_CTRL_L_CALL_UNAVAILABLE','CHOOSER_LOCATION_WAIT_CALL_UNAVAILABLE',
+    'CHOOSER_LOCATION_RECHECK_CALL_UNAVAILABLE','CHOOSER_SELECT_ALL_CALL_UNAVAILABLE',
+    'CHOOSER_SELECTION_CHECK_CALL_UNAVAILABLE','CHOOSER_TYPE_CALL_UNAVAILABLE','CHOOSER_READBACK_CALL_UNAVAILABLE',
     'CHOOSER_LOC_BEFORE_NO_FOCUS','CHOOSER_LOC_BEFORE_AMBIGUOUS','CHOOSER_LOC_BEFORE_ROLE','CHOOSER_LOC_BEFORE_STATE','CHOOSER_LOC_BEFORE_WITNESS','CHOOSER_LOC_BEFORE_OWNER','CHOOSER_LOC_BEFORE_GEOMETRY','CHOOSER_LOC_BEFORE_VALUE','CHOOSER_LOC_BEFORE_CHANGED','CHOOSER_LOC_BEFORE_AX',
     'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
     'CHOOSER_LOC_BEFORE_TEXT','CHOOSER_LOC_BEFORE_COUNT','CHOOSER_LOC_BEFORE_NONEMPTY','CHOOSER_LOC_BEFORE_SELECTION',
