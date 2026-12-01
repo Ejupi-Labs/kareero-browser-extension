@@ -114,6 +114,9 @@ INSTALL_PROGRESS=('SELECTED_DEBUG_BOUND','CHOOSER_BOUND','XPI_TEXT_EXACT','CHOOS
                   'ORIGINAL_PARENT_FOREGROUND_BOUND','TEMPORARY_CARD_BOUND')
 
 CARD_DIAGNOSTIC_ENUMS = {
+    'listPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
+    'emptyPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
+    'cardPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
     'anchorAttributes': {'UNOBSERVED','AVAILABLE','UNAVAILABLE'},
     'anchorTag': {'UNOBSERVED','UNAVAILABLE','DIV','OTHER'},
     'anchorClass': {'UNOBSERVED','UNAVAILABLE','SOURCE_CLASSES','OTHER'},
@@ -143,7 +146,7 @@ def project_card_diagnostic(value):
     if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
     if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
     if value['manifest'] in ('MATCH','MISMATCH') and value['uuid']!='VALID':return None
-    topology=('wrapper','listTopology','listMarkerRole','emptyTopology','emptyMarkerRole','emptyCue')
+    topology=('wrapper','listTopology','listPath','listMarkerRole','emptyTopology','emptyPath','emptyMarkerRole','emptyCue')
     if value['anchor']!='UNIQUE':
         if any(value[key]!='UNOBSERVED' for key in ('anchorAttributes','anchorTag','anchorClass','anchorBranch',*topology)):return None
     else:
@@ -151,18 +154,25 @@ def project_card_diagnostic(value):
         if value['anchorAttributes']=='UNAVAILABLE' and (value['anchorTag']!='UNOBSERVED' or value['anchorClass']!='UNOBSERVED'):return None
         if value['anchorAttributes']=='AVAILABLE' and (value['anchorTag']=='UNOBSERVED' or value['anchorClass']=='UNOBSERVED'):return None
         if value['anchorTag']!='DIV' and value['anchorBranch']!='UNOBSERVED':return None
-        if value['anchorBranch']!='CLOSED' and any(value[key]!='UNOBSERVED' for key in topology):return None
-        if value['anchorBranch']=='CLOSED' and (value['anchorAttributes']!='AVAILABLE' or value['anchorTag']!='DIV'):return None
-    for key,role in (('listTopology','listMarkerRole'),('emptyTopology','emptyMarkerRole')):
+        if value['anchorBranch']=='UNOBSERVED' and any(value[key]!='UNOBSERVED' for key in topology):return None
+        if value['anchorBranch']!='UNOBSERVED' and (value['anchorAttributes']!='AVAILABLE' or value['anchorTag']!='DIV' or value['anchorClass']!='SOURCE_CLASSES'):return None
+    for key,path,role in (('listTopology','listPath','listMarkerRole'),('emptyTopology','emptyPath','emptyMarkerRole')):
         if value[key] in ('UNOBSERVED','AMBIGUOUS'):
             if value[role]!='UNOBSERVED':return None
-        elif value[role]=='UNOBSERVED':return None
+        elif value[role]=='UNOBSERVED' or value[path] not in ('CLEAN','AMBIGUOUS'):return None
+        if value[path] in ('UNOBSERVED','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH') and value[key]!='UNOBSERVED':return None
+        if value[key]=='AMBIGUOUS' and value[path]!='AMBIGUOUS':return None
         if value[key]=='WRAPPED_SHOWING' and value['wrapper']!='SHOWING':return None
         if value[key]=='WRAPPED_NOT_SHOWING' and value['wrapper'] not in ('SHOWING','NOT_SHOWING'):return None
+    if value['listPath']=='AMBIGUOUS' and value['listTopology'] not in ('UNOBSERVED','AMBIGUOUS') and value['emptyPath']!='AMBIGUOUS':return None
+    if value['emptyPath']=='AMBIGUOUS' and value['emptyTopology'] not in ('UNOBSERVED','AMBIGUOUS') and value['listPath']!='AMBIGUOUS':return None
+    if value['list']!='UNIQUE' and value['cardPath']!='UNOBSERVED':return None
+    if value['card']=='UNIQUE' and value['cardPath']!='CLEAN':return None
+    if value['anchor']=='UNIQUE' and value['list']=='UNIQUE' and (value['listPath']!='CLEAN' or value['listTopology']!='DIRECT_SHOWING' or value['listMarkerRole']!='LIST' or value['emptyPath']!='UNOBSERVED'):return None
     if value['emptyCue']!='UNOBSERVED':
-        if value['anchor']!='UNIQUE' or value['anchorBranch']!='CLOSED' or value['emptyTopology'] not in ('DIRECT_SHOWING','WRAPPED_SHOWING'):return None
-        if value['emptyCue']=='VISIBLE_FIXED' and (value['listTopology']!='UNOBSERVED' or value['emptyMarkerRole'] not in ('PARAGRAPH','TEXT','STATIC')):return None
-        if value['emptyCue']=='AMBIGUOUS' and value['listTopology']=='UNOBSERVED':return None
+        if value['anchor']!='UNIQUE' or value['emptyTopology'] not in ('DIRECT_SHOWING','WRAPPED_SHOWING'):return None
+        if value['emptyCue']=='VISIBLE_FIXED' and (value['emptyPath']!='CLEAN' or value['listPath']!='UNOBSERVED' or value['emptyMarkerRole'] not in ('PARAGRAPH','TEXT','STATIC')):return None
+        if value['emptyCue']=='AMBIGUOUS' and (value['listPath']!='AMBIGUOUS' or value['emptyPath']!='AMBIGUOUS'):return None
     return dict(value)
 
 

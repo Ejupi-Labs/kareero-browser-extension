@@ -589,8 +589,9 @@ class Driver:
         # All values are fixed enums; raw labels, paths, IDs and error details
         # are used only for local comparisons and are never returned.
         result = {'anchor':'UNOBSERVED', 'anchorAttributes':'UNOBSERVED', 'anchorTag':'UNOBSERVED', 'anchorClass':'UNOBSERVED',
-                  'anchorBranch':'UNOBSERVED', 'wrapper':'UNOBSERVED', 'listTopology':'UNOBSERVED',
-                  'listMarkerRole':'UNOBSERVED', 'emptyTopology':'UNOBSERVED', 'emptyMarkerRole':'UNOBSERVED',
+                  'anchorBranch':'UNOBSERVED', 'wrapper':'UNOBSERVED', 'listTopology':'UNOBSERVED', 'listPath':'UNOBSERVED',
+                  'listMarkerRole':'UNOBSERVED', 'emptyTopology':'UNOBSERVED', 'emptyPath':'UNOBSERVED', 'emptyMarkerRole':'UNOBSERVED',
+                  'cardPath':'UNOBSERVED',
                   'emptyCue':'UNOBSERVED', 'heading':'UNOBSERVED', 'pane':'UNOBSERVED', 'list':'UNOBSERVED', 'card':'UNOBSERVED',
                   'extensionId':'UNOBSERVED', 'location':'UNOBSERVED', 'uuid':'UNOBSERVED',
                   'manifest':'UNOBSERVED', 'installError':'UNOBSERVED'}
@@ -603,6 +604,18 @@ class Driver:
                 value=node.get_attributes()
                 return value if type(value) is dict else {}
             except Exception: return {}
+        def closed_descendants(root):
+            for entry in self.nodes(root):
+                try: a = entry.get_attributes()
+                except Exception: a = None
+                if type(a) is not dict: return 'ATTRIBUTES_UNAVAILABLE'
+                if a.get('id'): return 'FOREIGN_ID'
+                count = entry.get_child_count()
+                need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                for i in range(count):
+                    child = entry.get_child_at_index(i)
+                    if child is None or child.get_parent() != entry: return 'ANCESTRY_MISMATCH'
+            return 'CLEAN'
         def summary_role(node):
             return (node.get_role() in {getattr(role, name) for name in ('HEADING','TOGGLE_BUTTON') if hasattr(role,name)}
                     or (node.get_role() in header_roles and attrs(node).get('tag') == 'summary'))
@@ -662,8 +675,8 @@ class Driver:
         target_list = None
         if len(anchors) == 1:
             candidate = anchors[0]
-            # Never expose attributes or names: this is a closed source-branch
-            # classification, with no traversal through a nested foreign ID.
+            # Keep the whole-branch observation distinct from path-scoped proof:
+            # a sibling's ID is not a property of a direct source-marked child.
             try: anchor_attrs = candidate.get_attributes()
             except Exception: anchor_attrs = None
             result['anchorAttributes'] = 'AVAILABLE' if type(anchor_attrs) is dict else 'UNAVAILABLE'
@@ -674,70 +687,87 @@ class Driver:
                 required = {'debug-target-pane__collapsable','qa-debug-target-pane__collapsable'}
                 result['anchorClass'] = ('UNAVAILABLE' if not isinstance(classes,str) or not classes else
                                          'SOURCE_CLASSES' if required.issubset(set(classes.split())) else 'OTHER')
-            if candidate != document and result['anchorTag'] == 'DIV':
+            if (candidate != document and result['anchorTag'] == 'DIV'
+                    and result['anchorClass'] == 'SOURCE_CLASSES'):
                 branch = list(self.nodes(candidate))
-                closed = True
+                result['anchorBranch'] = 'CLOSED'
                 for node in branch:
                     try: a = node.get_attributes()
                     except Exception: a = None
                     if type(a) is not dict:
-                        result['anchorBranch'] = 'ATTRIBUTES_UNAVAILABLE'; closed = False; break
+                        result['anchorBranch'] = 'ATTRIBUTES_UNAVAILABLE'; break
                     if node != candidate and a.get('id'):
-                        result['anchorBranch'] = 'FOREIGN_ID'; closed = False; break
-                if closed:
-                    result['anchorBranch'] = 'CLOSED'
-                    anchor = candidate
-                    result['installError'] = error_observation(anchor)
-                    count = anchor.get_child_count()
-                    need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
-                    direct = [n for i in range(count) if (n := anchor.get_child_at_index(i)) is not None]
-                    wrapper_classes = {'debug-target-pane__collapsable','qa-debug-target-pane__collapsable'}
-                    wrappers = [n for n in direct if attrs(n).get('tag') == 'div'
-                                and isinstance(attrs(n).get('class'),str)
-                                and set(attrs(n)['class'].split()) == wrapper_classes]
-                    if len(wrappers) > 1: result['wrapper'] = 'AMBIGUOUS'
-                    elif len(wrappers) == 1:
-                        result['wrapper'] = 'SHOWING' if self.shown(wrappers[0]) else 'NOT_SHOWING'
-                    def children(node):
-                        amount = node.get_child_count()
-                        need(0 <= amount <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
-                        return [n for i in range(amount) if (n := node.get_child_at_index(i)) is not None]
-                    positions = [(n,'DIRECT') for n in direct]
-                    if len(wrappers) == 1:
-                        positions.extend((n,'WRAPPED') for n in children(wrappers[0]))
-                    def marker(node, tag_name, required):
-                        a = attrs(node); classes = a.get('class')
-                        return a.get('tag') == tag_name and isinstance(classes,str) and required.issubset(set(classes.split()))
-                    list_markers = [(n,where) for n,where in positions
-                                    if marker(n,'ul',{'debug-target-list','qa-debug-target-list'})]
-                    empty_markers = [(n,where) for n,where in positions
-                                     if marker(n,'p',{'debug-target-list__empty-notice','qa-debug-target-list-empty'})]
-                    def topology(markers, key, role_key, known_roles):
-                        if len(markers) > 1:
-                            result[key] = 'AMBIGUOUS'; return None
-                        if not markers: return None
-                        node, where = markers[0]
-                        visible = self.shown(node) and (where == 'DIRECT' or self.shown(wrappers[0]))
-                        result[key] = where + ('_SHOWING' if visible else '_NOT_SHOWING')
-                        available = [name for name in known_roles if hasattr(role,name)]
-                        names = [name for name in available if node.get_role() == getattr(role,name)]
-                        result[role_key] = 'UNAVAILABLE' if not available else names[0] if len(names) == 1 else 'OTHER'
-                        return node
-                    topology(list_markers, 'listTopology', 'listMarkerRole', ('LIST',))
-                    empty_node = topology(empty_markers, 'emptyTopology', 'emptyMarkerRole', ('PARAGRAPH','TEXT','STATIC'))
-                    if empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING') and list_markers:
+                        # This historical label means only a nonempty descendant ID.
+                        result['anchorBranch'] = 'FOREIGN_ID'; break
+                anchor = candidate
+                if result['anchorBranch'] == 'CLOSED': result['installError'] = error_observation(anchor)
+                count = anchor.get_child_count()
+                need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                direct = [n for i in range(count) if (n := anchor.get_child_at_index(i)) is not None]
+                wrapper_classes = {'debug-target-pane__collapsable','qa-debug-target-pane__collapsable'}
+                wrappers = [n for n in direct if attrs(n).get('tag') == 'div'
+                            and isinstance(attrs(n).get('class'),str)
+                            and set(attrs(n)['class'].split()) == wrapper_classes]
+                if len(wrappers) > 1: result['wrapper'] = 'AMBIGUOUS'
+                elif len(wrappers) == 1:
+                    result['wrapper'] = 'SHOWING' if self.shown(wrappers[0]) else 'NOT_SHOWING'
+                def children(node):
+                    amount = node.get_child_count()
+                    need(0 <= amount <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                    return [n for i in range(amount) if (n := node.get_child_at_index(i)) is not None]
+                positions = [(n,'DIRECT',anchor) for n in direct]
+                if len(wrappers) == 1:
+                    positions.extend((n,'WRAPPED',wrappers[0]) for n in children(wrappers[0]))
+                def marker(node, tag_name, required):
+                    a = attrs(node); classes = a.get('class')
+                    return a.get('tag') == tag_name and isinstance(classes,str) and required.issubset(set(classes.split()))
+                list_markers = [(n,where,parent) for n,where,parent in positions
+                                if marker(n,'ul',{'debug-target-list','qa-debug-target-list'})]
+                empty_markers = [(n,where,parent) for n,where,parent in positions
+                                 if marker(n,'p',{'debug-target-list__empty-notice','qa-debug-target-list-empty'})]
+                def clean_path(node, parent, include_subtree=False):
+                    if parent != anchor and parent.get_parent() != anchor: return 'ANCESTRY_MISMATCH'
+                    if node.get_parent() != parent: return 'ANCESTRY_MISMATCH'
+                    check = [parent, node] if parent != anchor else [node]
+                    for entry in check:
+                        try: a = entry.get_attributes()
+                        except Exception: a = None
+                        if type(a) is not dict: return 'ATTRIBUTES_UNAVAILABLE'
+                        if a.get('id'): return 'FOREIGN_ID'
+                    return closed_descendants(node) if include_subtree else 'CLEAN'
+                def topology(markers, key, path_key, role_key, known_roles, include_subtree=False):
+                    if len(markers) > 1:
+                        result[key] = 'AMBIGUOUS'; result[path_key] = 'AMBIGUOUS'; return None
+                    if not markers: return None
+                    node, where, parent = markers[0]
+                    path = clean_path(node,parent,include_subtree)
+                    result[path_key] = path
+                    if path != 'CLEAN': return None
+                    visible = self.shown(node) and (where == 'DIRECT' or self.shown(parent))
+                    result[key] = where + ('_SHOWING' if visible else '_NOT_SHOWING')
+                    available = [name for name in known_roles if hasattr(role,name)]
+                    names = [name for name in available if node.get_role() == getattr(role,name)]
+                    result[role_key] = 'UNAVAILABLE' if not available else names[0] if len(names) == 1 else 'OTHER'
+                    return node
+                list_node = topology(list_markers, 'listTopology', 'listPath', 'listMarkerRole', ('LIST',))
+                empty_node = topology(empty_markers, 'emptyTopology', 'emptyPath', 'emptyMarkerRole',
+                                      ('PARAGRAPH','TEXT','STATIC'), include_subtree=True)
+                if list_markers and empty_markers:
+                    result['listPath'] = 'AMBIGUOUS'; result['emptyPath'] = 'AMBIGUOUS'
+                    if empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING'):
                         result['emptyCue'] = 'AMBIGUOUS'
-                    elif empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING'):
-                        static_roles = {getattr(role,name) for name in ('TEXT','STATIC') if hasattr(role,name)}
-                        direct_cue = empty_node.get_name() == 'Nothing yet.'
-                        child_cue = any(n != empty_node and self.shown(n) and n.get_role() in static_roles
-                                        and n.get_name() == 'Nothing yet.' for n in self.nodes(empty_node))
-                        if direct_cue or child_cue: result['emptyCue'] = 'VISIBLE_FIXED'
-                    # Installation-related diagnostic remains limited to the old
-                    # direct list rule; topology observations do not promote it.
-                    lists = [n for n in direct if list_role is not None and self.shown(n) and n.get_role() == list_role]
-                    if len(lists) > 1: result['list'] = 'AMBIGUOUS'
-                    elif len(lists) == 1: target_list = lists[0]
+                elif empty_node is not None and result['emptyTopology'] in ('DIRECT_SHOWING', 'WRAPPED_SHOWING'):
+                    static_roles = {getattr(role,name) for name in ('TEXT','STATIC') if hasattr(role,name)}
+                    direct_cue = empty_node.get_name() == 'Nothing yet.'
+                    child_cue = any(n != empty_node and self.shown(n) and n.get_role() in static_roles
+                                    and n.get_name() == 'Nothing yet.' for n in self.nodes(empty_node))
+                    if direct_cue or child_cue: result['emptyCue'] = 'VISIBLE_FIXED'
+                # Diagnostic card evidence requires the single exact source
+                # marker directly under this anchor; acceptance is untouched.
+                if (list_node is not None and not empty_markers and result['listPath'] == 'CLEAN'
+                        and result['listTopology'] == 'DIRECT_SHOWING' and list_role is not None
+                        and list_node.get_role() == list_role):
+                    target_list = list_node
         elif not anchors and result['pane'] == 'QUALIFIED':
             result['installError'] = error_observation(pane)
             if len(legacy_lists) > 1: result['list'] = 'AMBIGUOUS'
@@ -750,6 +780,13 @@ class Driver:
         items=[n for n in items if n is not None and self.shown(n) and n.get_role() == role.LIST_ITEM]
         targets=[]
         for item in items:
+            # A card's own full branch must be closed; unrelated anchor siblings
+            # cannot supply names or fields and do not invalidate this path.
+            if item.get_parent() != target_list:
+                result['cardPath']='ANCESTRY_MISMATCH'; return result
+            path = closed_descendants(item)
+            if path != 'CLEAN':
+                result['cardPath']=path; return result
             names=[n for n in self.nodes(item) if self.shown(n) and
                    'debug-target-item__name' in (attrs(n).get('class') or '').split() and
                    n.get_name() == identity.EXTENSION_NAME]
@@ -759,7 +796,7 @@ class Driver:
         if not targets: return result
         if len(targets) != 1:
             result['card']='AMBIGUOUS'; return result
-        result['card']='UNIQUE'; item=targets[0]
+        result['card']='UNIQUE'; result['cardPath']='CLEAN'; item=targets[0]
         labels={'extensionId':'Extension ID','location':'Location','uuid':'Internal UUID','manifest':'Manifest URL'}
         item_nodes=[n for n in self.nodes(item) if self.shown(n)]
         private_values={}

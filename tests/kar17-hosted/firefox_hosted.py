@@ -59,6 +59,9 @@ INSTALL_PROGRESS=('SELECTED_DEBUG_BOUND','CHOOSER_BOUND','XPI_TEXT_EXACT','CHOOS
                   'ORIGINAL_PARENT_FOREGROUND_BOUND','TEMPORARY_CARD_BOUND')
 
 CARD_DIAGNOSTIC_ENUMS = {
+    'listPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
+    'emptyPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
+    'cardPath': {'UNOBSERVED','CLEAN','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH','AMBIGUOUS'},
     'anchorAttributes': {'UNOBSERVED','AVAILABLE','UNAVAILABLE'},
     'anchorTag': {'UNOBSERVED','UNAVAILABLE','DIV','OTHER'},
     'anchorClass': {'UNOBSERVED','UNAVAILABLE','SOURCE_CLASSES','OTHER'},
@@ -88,7 +91,7 @@ def project_card_diagnostic(value):
     if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
     if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
     if value['manifest'] in ('MATCH','MISMATCH') and value['uuid']!='VALID':return None
-    topology=('wrapper','listTopology','listMarkerRole','emptyTopology','emptyMarkerRole','emptyCue')
+    topology=('wrapper','listTopology','listPath','listMarkerRole','emptyTopology','emptyPath','emptyMarkerRole','emptyCue')
     if value['anchor']!='UNIQUE':
         if any(value[key]!='UNOBSERVED' for key in ('anchorAttributes','anchorTag','anchorClass','anchorBranch',*topology)):return None
     else:
@@ -96,18 +99,25 @@ def project_card_diagnostic(value):
         if value['anchorAttributes']=='UNAVAILABLE' and (value['anchorTag']!='UNOBSERVED' or value['anchorClass']!='UNOBSERVED'):return None
         if value['anchorAttributes']=='AVAILABLE' and (value['anchorTag']=='UNOBSERVED' or value['anchorClass']=='UNOBSERVED'):return None
         if value['anchorTag']!='DIV' and value['anchorBranch']!='UNOBSERVED':return None
-        if value['anchorBranch']!='CLOSED' and any(value[key]!='UNOBSERVED' for key in topology):return None
-        if value['anchorBranch']=='CLOSED' and (value['anchorAttributes']!='AVAILABLE' or value['anchorTag']!='DIV'):return None
-    for key,role in (('listTopology','listMarkerRole'),('emptyTopology','emptyMarkerRole')):
+        if value['anchorBranch']=='UNOBSERVED' and any(value[key]!='UNOBSERVED' for key in topology):return None
+        if value['anchorBranch']!='UNOBSERVED' and (value['anchorAttributes']!='AVAILABLE' or value['anchorTag']!='DIV' or value['anchorClass']!='SOURCE_CLASSES'):return None
+    for key,path,role in (('listTopology','listPath','listMarkerRole'),('emptyTopology','emptyPath','emptyMarkerRole')):
         if value[key] in ('UNOBSERVED','AMBIGUOUS'):
             if value[role]!='UNOBSERVED':return None
-        elif value[role]=='UNOBSERVED':return None
+        elif value[role]=='UNOBSERVED' or value[path] not in ('CLEAN','AMBIGUOUS'):return None
+        if value[path] in ('UNOBSERVED','FOREIGN_ID','ATTRIBUTES_UNAVAILABLE','ANCESTRY_MISMATCH') and value[key]!='UNOBSERVED':return None
+        if value[key]=='AMBIGUOUS' and value[path]!='AMBIGUOUS':return None
         if value[key]=='WRAPPED_SHOWING' and value['wrapper']!='SHOWING':return None
         if value[key]=='WRAPPED_NOT_SHOWING' and value['wrapper'] not in ('SHOWING','NOT_SHOWING'):return None
+    if value['listPath']=='AMBIGUOUS' and value['listTopology'] not in ('UNOBSERVED','AMBIGUOUS') and value['emptyPath']!='AMBIGUOUS':return None
+    if value['emptyPath']=='AMBIGUOUS' and value['emptyTopology'] not in ('UNOBSERVED','AMBIGUOUS') and value['listPath']!='AMBIGUOUS':return None
+    if value['list']!='UNIQUE' and value['cardPath']!='UNOBSERVED':return None
+    if value['card']=='UNIQUE' and value['cardPath']!='CLEAN':return None
+    if value['anchor']=='UNIQUE' and value['list']=='UNIQUE' and (value['listPath']!='CLEAN' or value['listTopology']!='DIRECT_SHOWING' or value['listMarkerRole']!='LIST' or value['emptyPath']!='UNOBSERVED'):return None
     if value['emptyCue']!='UNOBSERVED':
-        if value['anchor']!='UNIQUE' or value['anchorBranch']!='CLOSED' or value['emptyTopology'] not in ('DIRECT_SHOWING','WRAPPED_SHOWING'):return None
-        if value['emptyCue']=='VISIBLE_FIXED' and (value['listTopology']!='UNOBSERVED' or value['emptyMarkerRole'] not in ('PARAGRAPH','TEXT','STATIC')):return None
-        if value['emptyCue']=='AMBIGUOUS' and value['listTopology']=='UNOBSERVED':return None
+        if value['anchor']!='UNIQUE' or value['emptyTopology'] not in ('DIRECT_SHOWING','WRAPPED_SHOWING'):return None
+        if value['emptyCue']=='VISIBLE_FIXED' and (value['emptyPath']!='CLEAN' or value['listPath']!='UNOBSERVED' or value['emptyMarkerRole'] not in ('PARAGRAPH','TEXT','STATIC')):return None
+        if value['emptyCue']=='AMBIGUOUS' and (value['listPath']!='AMBIGUOUS' or value['emptyPath']!='AMBIGUOUS'):return None
     return dict(value)
 
 
@@ -223,8 +233,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '45a1f0e0140afd3e850673c05d6a704c8af390dfe8f9698645930c1f256bc715',
-    'firefox-journey.py': '15813939fbbb3958f11b709eca768cd091ff3da8f7859fbb45c2d3b9d135f050',
+    'firefox_session.py': '734d51a584c39d27bb3fb3d2bf8ec2a82a03aee23846e6518df0f4765ab16087',
+    'firefox-journey.py': '37d12d10b03eb9df807c90d31775a5e871829f28232c5d56a5cf49ae0a2c7b81',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
