@@ -1,0 +1,20 @@
+name: KAR-17 isolated Firefox verification
+
+on:
+  push:
+    branches: [kar17-hosted-firefox-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  firefox:
+    name: ARM64 scoped Firefox
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run one scoped Firefox attempt
+        run: python3 -B tests/kar17-hosted/firefox_hosted.py --run-owned

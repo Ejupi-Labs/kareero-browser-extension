@@ -1,0 +1,423 @@
+"""Draft separate Firefox hosted controller; no work occurs on import."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+import firefox_identity
+import firefox_runtime
+
+BASE=Path(__file__).parent
+SPEC=importlib.util.spec_from_file_location('kar17_hosted_common',BASE/'hosted.py')
+common=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(common)
+
+XPI_SHA=firefox_identity.XPI_SHA256
+STAGES={'PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'}
+FACTS={'packageChannel':'ABOUT_DEBUGGING_TEMPORARY_XPI','initialPreview':'EMPTY_OBSERVED',
+       'firstEscape':'LISTING_CONTEXT_OBSERVED','keyboardOpen':'NAMED_ACTION_AND_POPUP_OBSERVED',
+       'readFocus':'NAMED_FOCUS_OBSERVED','readEnter':'NATIVE_DISPATCH_RETURNED',
+       'preview':'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED','secondEscape':'LISTING_CONTEXT_OBSERVED'}
+SESSION_REASONS={'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILABLE','NETWORK_SCOPE_UNAVAILABLE',
+ 'PACKAGE_BINDING_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','XPI_UNAVAILABLE','HOST_ABSENCE_UNAVAILABLE',
+ 'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
+ 'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
+ 'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
+ 'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE',
+ 'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
+DRIVER_REASONS={'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILABLE','DISPLAY_SCOPE_UNAVAILABLE',
+ 'XPI_UNAVAILABLE','FIREFOX_IDENTITY_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','NATIVE_INPUT_UNAVAILABLE',
+ 'FOREGROUND_FIREFOX_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','JOURNEY_DEADLINE','ACCESSIBILITY_TREE_UNAVAILABLE',
+ 'ACCESSIBILITY_BUS_UNAVAILABLE','FIREFOX_ACCESSIBILITY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+ 'NATIVE_GEOMETRY_UNAVAILABLE','NAMED_KEY_FOCUS_UNAVAILABLE','NAMED_ACTION_BINDING_UNAVAILABLE',
+ 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE','ADDRESS_BAR_FOCUS_UNAVAILABLE','DEBUGGING_DOCUMENT_UNAVAILABLE',
+ 'TOOLBAR_BINDING_UNAVAILABLE','NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
+ 'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE',
+ 'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
+ 'EXPLICIT_LINUX_SCOPE_REQUIRED','DEPENDENCY_UNAVAILABLE','HOSTED_INTERACTION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE'}
+
+
+def project_session(value):
+    out={'outcome':'INCOMPLETE','stage':'PREFLIGHT'}
+    if type(value) is not dict or value.get('schema')!='kar17-firefox-session-v1':
+        return out
+    if type(value.get('stage')) is str and value['stage'] in ('PREFLIGHT','JOURNEY','HANDOFF'):
+        out['sessionStage']=value['stage']
+    if type(value.get('reason')) is str and value['reason'] in SESSION_REASONS:
+        out['sessionReason']=value['reason']
+    expected={'dbus':'OWNED_PATH_SOCKET','accessibility':'GNOME_ACCESSIBILITY_REQUESTED','network':'LOOPBACK_ONLY','dockerSocket':'HIDDEN',
+              'fixture':'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE','hostAbsent':'SCOPED_DISCOVERY_EMPTY',
+              'nativeMessaging':'NOT_REQUESTED','outerBinding':'OWNER_SCOPE_VERIFIED',
+              'content':'HOST_CONTENT_SECCOMP_2','contentAfter':'HOST_CONTENT_SECCOMP_2',
+              'cleanup':'DIRECT_CHILDREN_JOINED'}
+    for key,item in expected.items():
+        if value.get(key)==item:out[key]=item
+    driver=value.get('journey') if type(value.get('journey')) is dict else {}
+    if type(driver.get('stage')) is str and driver['stage'] in STAGES:out['stage']=driver['stage']
+    if type(driver.get('reason')) is str and driver['reason'] in DRIVER_REASONS:out['driverReason']=driver['reason']
+    for key,item in FACTS.items():
+        if driver.get(key)==item:out[key]=item
+    for key in ('popupNativeWidth','popupNativeHeight'):
+        if type(driver.get(key)) is int and 0<driver[key]<=8192:out[key]=driver[key]
+    if (value.get('outcome')=='JOURNEY_OBSERVED_CLEANUP_PENDING' and driver.get('outcome')=='READ_PREVIEW_OBSERVED'
+            and driver.get('stage')=='COMPLETE' and set(expected)<=out.keys() and set(FACTS)<=out.keys()):
+        out['outcome']='OBSERVED_PENDING_OUTER_CUSTODY'
+    return out
+
+
+def scope_result(code, result, phase, previous):
+    if (code!=0 or phase not in ('pre','post') or type(result) is not dict
+            or set(result)!={'outcome','binding'} or result['outcome']!='FIREFOX_SCOPE_MATCHED'
+            or type(result['binding']) is not str or re.fullmatch(r'[0-9a-f]{64}',result['binding']) is None):
+        return 'UNAVAILABLE'
+    if phase=='post' and result['binding']!=previous:return 'CHANGED'
+    return 'MATCHED'
+
+
+def xpi_result(result):
+    return (result['binding'] if type(result) is dict and set(result)=={'outcome','binding'}
+            and result['outcome']=='XPI_BOUND' and type(result['binding']) is str
+            and re.fullmatch(r'[0-9a-f]{64}',result['binding']) else None)
+
+
+def prepare_public_source(work):
+    source=work/'public-source'
+    common.run(['/usr/bin/git','clone','--no-checkout',common.PUBLIC_REPO,str(source)],'PUBLIC_SOURCE_UNAVAILABLE',timeout=180)
+    common.run(['/usr/bin/git','-C',str(source),'fetch','--depth=1','origin',common.PUBLIC_COMMIT],'PUBLIC_SOURCE_UNAVAILABLE',timeout=180)
+    common.run(['/usr/bin/git','-C',str(source),'-c','core.hooksPath=/dev/null','checkout','--detach',common.PUBLIC_COMMIT],
+               'PUBLIC_SOURCE_UNAVAILABLE',timeout=30)
+    head=common.run(['/usr/bin/git','-C',str(source),'rev-parse','HEAD'],'PUBLIC_SOURCE_UNAVAILABLE',output=True).strip()
+    status=common.run(['/usr/bin/git','-C',str(source),'status','--porcelain','--untracked-files=all'],
+                      'PUBLIC_SOURCE_UNAVAILABLE',output=True)
+    common.need(head==common.PUBLIC_COMMIT.encode() and not status,'PUBLIC_SOURCE_MISMATCH')
+    output=work/'packages';output.mkdir(mode=0o700)
+    common.run(['/usr/bin/pwsh','-NoLogo','-NoProfile','-File',str(source/'tools/package.ps1'),
+                '-OutputDirectory',str(output)],'PACKAGE_BUILD_UNAVAILABLE',timeout=60)
+    raw=common.run([sys.executable,'-I','-B',str(BASE/'package-evidence.py'),'firefox'],
+                   'PACKAGE_EVIDENCE_UNAVAILABLE',cwd=output,output=True)
+    result=json.loads(raw)
+    common.need(type(result) is dict and result.get('outcome')=='APPROVED_ARCHIVE' and result.get('engine')=='firefox'
+                and result.get('sha256')==XPI_SHA,'PACKAGE_EVIDENCE_MISMATCH')
+    archive=(output/'approved-kareero-firefox.xpi').read_bytes()
+    common.need(firefox_identity.approved_xpi(archive),'PACKAGE_EVIDENCE_MISMATCH')
+    return archive
+
+# Pinned by the final carrier; this draft cannot run until exact review.
+PINS={
+    'hosted.py': '2259f5b560f1c3aa54132d5b231457a888c37926d6fe9e3062638857779c8f88',
+    'scope-probe.py': '2ee8f5d9b0fbd5574a87da8cfd35dc315c6e0b42f748e36c34c9514659a1f5af',
+    'browser_common.py': 'a55a1b2d17ad5a79b62831138d1c76e1231815148923d2ff6dbc8595b48f1da1',
+    'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
+    'fixture.compose.yml': '9d693843d6e12b098274283c17dd07128ff53b46d0e173b0fe5d42462216988e',
+    'fixture-gateway.conf': 'e1ebe3486349bb8b14272e56b9cc0a918d1e042ddb03dbeb0acf4451fc0a3b15',
+    'fixture-bootstrap.sql': '2f312857bd7a81a92c5fff9412294ad9de0bdc36ffe6a5ae0bf18d6fc6fa6e92',
+    'fixture-seed.py': '2f3bba3762795bfb22b02dc1eba8a516ec298a26357f7ed0364129e48d77bfd3',
+    'fixture-config.py': 'ffa1e8bdb14801139f680a0600349b26e9cb2028d91e3661adf1ce24e005fbd2',
+    'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
+    'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
+    'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
+    'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
+    'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
+    'firefox-browser-namespace.sh': '16e73d87442edfb47709d31d7e16f5bd1198086fd46b48eeec66d729a37ae785',
+    'firefox-dbus-daemon.sh': '6f312440a2846d616a9ac4ad6c5c49a29f92e1654c64ad8f9c0478d649d06609',
+    'firefox_session.py': 'eb755b02d35711b4586cb6f0293988f0323e2705e0ec175cbf2be85e254294d5',
+    'firefox-journey.py': '535b517991f9139a357ceefed1f74faa360703f0df1f94b28f4c22a8e19519b9',
+    'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
+    'firefox_runtime.py': 'd8c321be5cc3e6373054172cc9a8e39b88ff3f01be4c242b66800521ee145451',
+    'firefox_scope_probe.py': '5ca5387d61149663ed7e1a71d335f29d15b991774f8920bbe4516e7c6fd6d7a6',
+}
+
+
+def pinned_inputs():
+    common.need(bool(PINS),'SOURCE_PIN_MISMATCH')
+    for name,digest in PINS.items():
+        path=BASE/name;item=path.lstat()
+        common.need(stat.S_ISREG(item.st_mode) and not path.is_symlink() and common.file_hash(path)==digest,
+                    'SOURCE_PIN_MISMATCH')
+
+
+def root_call(token,uid,operation):
+    raw=common.run(['/usr/bin/python3','-B',str(BASE/'firefox_scope_probe.py'),operation,token,str(uid)],
+                   'FIREFOX_SCOPE_UNAVAILABLE',privileged=True,output=True,timeout=15)
+    return json.loads(raw)
+
+
+def write_config(scope,gid,package):
+    target=scope/'firefox-config.json'
+    data={'binaryPath':package['binaryPath'],'sha256':package['sha256']}
+    fd=os.open(target,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o640)
+    with os.fdopen(fd,'wb') as stream:stream.write(json.dumps(data,separators=(',',':')).encode())
+    os.chmod(target,0o640);info=target.lstat()
+    common.need(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid and info.st_nlink==1,
+                'PACKAGE_BINDING_UNAVAILABLE',unknown=True)
+
+
+def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed):
+    session = facts.get('session')
+    return (facts.get('stage')=='POSTFLIGHT' and type(session) is dict
+            and session.get('outcome')=='OBSERVED_PENDING_OUTER_CUSTODY'
+            and facts.get('firefoxScope')=='PRE_AND_POST_MATCHED' and facts.get('package')=='APPROVED_XPI'
+            and facts.get('firefoxPackage')=='RUNNER_DISTRIBUTION_BOUND' and facts.get('wrapperStage')=='DBUS_START'
+            and facts.get('wrapperExit')=='EXIT_ZERO' and facts.get('privateForwarding') in ('ALREADY_DISABLED','CHANGED_TO_DISABLED')
+            and session_terminal and scope_joined and scope_rechecked
+            and browser_closed and fixture_closed and facts.get('cgroupCleanup')=='CLOSED'
+            and facts.get('browserCleanup')=='CGROUP_AND_UID_EMPTY' and facts.get('xpiCustody')=='EXACT_PACKAGE_BEFORE_AFTER'
+            and facts.get('hostForwarding')=='UNCHANGED' and facts.get('relayCleanup')=='JOINED'
+            and facts.get('scopeCleanup')=='CLOSED' and facts.get('accountCleanup')=='REMOVED'
+            and facts.get('workCleanup')=='CLOSED')
+
+
+def main(args):
+    import grp
+    import pwd
+    import platform
+    import secrets
+    import shutil
+    import tempfile
+    import time
+    facts={'schema':'kar17-hosted-firefox-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
+           'fixtureCleanup':'NOT_STARTED','browserCleanup':'NOT_STARTED','chrome':'NOT_RUN'}
+    fixture=fixture_module=relay=relay_fd=None
+    work=scope=cgroup=None
+    uid=gid=None;account=None;account_attempted=False
+    host_network_before=None;session_terminal=scope_joined=scope_rechecked=browser_closed=fixture_closed=False
+    scope_binding=deferred_failure=None
+    try:
+        common.need(args==['--run-owned'] and sys.platform=='linux' and platform.machine() in ('aarch64','arm64')
+            and os.geteuid()>0 and os.environ.get('GITHUB_ACTIONS')=='true'
+            and os.environ.get('GITHUB_REPOSITORY')=='Ejupi-Labs/kareero-browser-extension'
+            and os.environ.get('GITHUB_EVENT_NAME')=='push'
+            and os.environ.get('GITHUB_REF')=='refs/heads/kar17-hosted-firefox-verify'
+            and re.fullmatch(r'[0-9a-f]{40}',os.environ.get('GITHUB_SHA','')) is not None,'HOST_SCOPE_UNAVAILABLE')
+        head=common.run(['/usr/bin/git','-C',str(BASE),'rev-parse','HEAD'],'HOST_SOURCE_UNAVAILABLE',output=True).strip()
+        clean=common.run(['/usr/bin/git','-C',str(BASE),'status','--porcelain','--untracked-files=all'],
+                         'HOST_SOURCE_UNAVAILABLE',output=True)
+        common.need(head==os.environ['GITHUB_SHA'].encode() and not clean,'HOST_SOURCE_MISMATCH')
+        facts['sourceCommit']=os.environ['GITHUB_SHA'];pinned_inputs()
+        parent=Path(os.environ['RUNNER_TEMP']).resolve(strict=True);info=parent.stat()
+        common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid(),'RUNNER_TEMP_UNAVAILABLE')
+        work=Path(tempfile.mkdtemp(prefix='kar17-firefox-work-',dir=parent));os.chmod(work,0o700)
+        work_identity=(work.stat().st_dev,work.stat().st_ino)
+        facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
+        facts['stage']='FIREFOX_PACKAGE'
+        binary=os.path.realpath('/usr/lib/firefox/firefox')
+        try:package=firefox_runtime.inspect_package(binary)
+        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        common.need(type(package.get('version')) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,80}',package['version'])
+                    and package.get('architecture')=='arm64' and type(package.get('sha256')) is str
+                    and re.fullmatch(r'[0-9a-f]{64}',package['sha256']) is not None, 'FIREFOX_PACKAGE_UNAVAILABLE')
+        facts.update(firefoxPackage='RUNNER_DISTRIBUTION_BOUND',firefoxVersion=package['version'],
+                     architecture='arm64',firefoxSha256=package['sha256'],xpiSha256=XPI_SHA,
+                     packageVerification=package['packageVerification'])
+        common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
+                   'APT_UNAVAILABLE',privileged=True,timeout=420)
+        common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
+                    'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
+                    'at-spi2-core','dbus-x11','iproute2'],'APT_UNAVAILABLE',privileged=True,timeout=600)
+        try:package_after=firefox_runtime.inspect_package(binary)
+        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
+        spec=importlib.util.spec_from_file_location('fixture_owner',BASE/'fixture-owner.py')
+        fixture_module=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture_module)
+        facts['stage']='FRESH_FIXTURE';fixture=fixture_module.FixtureOwner(parent);fixture.start()
+        if fixture.role_observation=='APP_TCP_READ_MATCHED':facts['fixtureRole']='APP_TCP_READ_MATCHED'
+        if fixture.sql_read_observation=='POSTGRES_UID_SQL_READ_MATCHED':facts['fixtureSqlRead']='POSTGRES_UID_SQL_READ_MATCHED'
+        facts['fixture']='OWNED_PRIVATE_GATEWAY_MATCHED'
+        common.need(common.gateway_reachable(fixture.inventory['gatewayEndpoint']),'FIXTURE_GATEWAY_REACHABILITY_UNAVAILABLE')
+        common.need(fixture.snapshot()==fixture.inventory,'FIXTURE_REBIND_UNAVAILABLE')
+        facts['gatewayReachability']='HOST_TCP_CONNECTED';token=secrets.token_hex(16);account='kar17'+token[:16]
+        try:pwd.getpwnam(account);raise common.Stop('ACCOUNT_CONFLICT')
+        except KeyError:pass
+        try:grp.getgrnam(account);raise common.Stop('ACCOUNT_CONFLICT')
+        except KeyError:pass
+        facts['stage']='DEDICATED_ACCOUNT';selected=common.select_unused_uid();account_attempted=True
+        common.run(['/usr/sbin/useradd','--system','--uid',str(selected),'--no-create-home','--shell','/usr/sbin/nologin',
+                    '--user-group',account],'ACCOUNT_SETUP_UNAVAILABLE',privileged=True,timeout=20)
+        record=pwd.getpwnam(account)
+        common.need(record.pw_uid==selected and pwd.getpwuid(selected).pw_name==account,'ACCOUNT_SETUP_UNAVAILABLE',unknown=True)
+        uid,gid=record.pw_uid,record.pw_gid
+        common.need(uid>0 and gid>0 and uid!=os.geteuid() and grp.getgrnam(account).gr_gid==gid,
+                    'ACCOUNT_SETUP_UNAVAILABLE',unknown=True)
+        common.need(not any(account in group.gr_mem and group.gr_gid!=gid for group in grp.getgrall()),
+                    'ACCOUNT_GROUP_CONFLICT',unknown=True)
+        state=common.uid_result(uid);facts['accountUidScan']=state
+        common.need(state=='UID_EMPTY','ACCOUNT_UID_CONFLICT' if state=='UID_PRESENT' else 'ACCOUNT_UID_SCAN_UNAVAILABLE',unknown=True)
+        scope=Path('/run')/('kar17-hosted-'+token);common.need(not os.path.lexists(scope),'SCOPE_CONFLICT')
+        common.run(['/usr/bin/install','-d','-o',str(os.geteuid()),'-g',str(gid),'-m','2710',str(scope)],
+                   'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
+        info=scope.lstat();common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid
+                    and stat.S_IMODE(info.st_mode)==0o2710,'SCOPE_SETUP_UNAVAILABLE',unknown=True)
+        scope_identity=(info.st_dev,info.st_ino)
+        leaves=('relay.py','fixture-evidence.py','netns-forward.py','scope-probe.py','browser_common.py',
+                'firefox-cgroup-launch.sh','firefox-browser-namespace.sh','firefox-dbus-daemon.sh',
+                'firefox_session.py','firefox-journey.py','firefox_identity.py','firefox_runtime.py','firefox_scope_probe.py')
+        for leaf in leaves:
+            target=scope/leaf;fd=os.open(target,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o644)
+            with os.fdopen(fd,'wb') as stream:stream.write((BASE/leaf).read_bytes())
+            os.chmod(target,0o755 if leaf=='firefox-dbus-daemon.sh' else 0o644)
+            common.need(common.file_hash(target)==PINS[leaf],'SCOPE_SOURCE_MISMATCH')
+        home=scope/'browser-home'
+        common.run(['/usr/bin/install','-d','-o',str(uid),'-g',str(gid),'-m','00700',str(home)],
+                   'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
+        temp=work/'approved.xpi';temp.write_bytes(archive)
+        common.run(['/usr/bin/install','-o',str(uid),'-g',str(gid),'-m','0400',str(temp),str(home/'approved.xpi')],
+                   'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
+        write_config(scope,gid,package);xpi_before=xpi_result(root_call(token,uid,'--xpi'))
+        common.need(xpi_before is not None,'XPI_CUSTODY_UNAVAILABLE')
+        cgroup=Path('/sys/fs/cgroup')/('kar17-'+token)
+        common.need(Path('/sys/fs/cgroup/cgroup.controllers').is_file() and not os.path.lexists(cgroup),'CGROUP_UNAVAILABLE')
+        common.run(['/usr/bin/mkdir',str(cgroup)],'CGROUP_UNAVAILABLE',privileged=True,timeout=15)
+        info=cgroup.lstat();common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==0,'CGROUP_UNAVAILABLE',unknown=True)
+        cgroup_identity=(info.st_dev,info.st_ino);common.need(common.cgroup_empty(cgroup,cgroup_identity),'CGROUP_UNAVAILABLE',unknown=True)
+        relay_env={'PATH':'/usr/bin:/bin','KAR17_SCOPE_DIR':str(scope),'KAR17_HOST_UID':str(os.geteuid()),
+                   'KAR17_BROWSER_UID':str(uid),'KAR17_BROWSER_GID':str(gid),
+                   'KAR17_GATEWAY_IPV4':fixture.inventory['gatewayEndpoint']['address']}
+        relay=subprocess.Popen([sys.executable,'-B',str(scope/'relay.py'),'host'],env=relay_env,stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
+        relay_fd=os.pidfd_open(relay.pid);deadline=time.monotonic()+10
+        while True:
+            common.need(relay.poll() is None and time.monotonic()<deadline,'HOST_RELAY_UNAVAILABLE')
+            try:
+                info=(scope/'ingress.sock').lstat()
+                if stat.S_ISSOCK(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid and stat.S_IMODE(info.st_mode)==0o620:
+                    relay_identity=(info.st_dev,info.st_ino);break
+            except FileNotFoundError:pass
+            time.sleep(.1)
+        common.need(fixture.snapshot()==fixture.inventory,'FIXTURE_REBIND_UNAVAILABLE');facts['stage']='BROWSER_SESSION'
+        try:host_network_before=common.host_network_state()
+        except (OSError,ValueError,UnicodeError):raise common.Stop('HOST_NETWORK_UNAVAILABLE',unknown=True)
+        host_net=str(host_network_before[0])+':'+str(host_network_before[1])
+        with tempfile.TemporaryFile(dir=work) as output:
+            proc=subprocess.Popen(['/usr/bin/sudo','-n','/bin/bash',str(scope/'firefox-cgroup-launch.sh'),token,str(scope),account,host_net],
+                                  stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,close_fds=True)
+            facts['browserCleanup']='ATTEMPTED_UNCONFIRMED';deadline=time.monotonic()+270
+            while proc.poll() is None:
+                if time.monotonic()>=deadline:
+                    common.need(cgroup.lstat().st_ino==cgroup_identity[1],'CGROUP_IDENTITY_UNAVAILABLE',unknown=True)
+                    common.run(['/usr/bin/tee',str(cgroup/'cgroup.kill')],'CGROUP_CLEANUP_UNAVAILABLE',
+                               input_bytes=b'1\n',privileged=True,timeout=10)
+                    try:proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:raise common.Stop('SESSION_TERMINAL_UNKNOWN',unknown=True)
+                    raise common.Stop('SESSION_DEADLINE')
+                if not scope_rechecked and deferred_failure is None:
+                    phase='post' if scope_joined else 'pre'
+                    try:
+                        code,raw=common.run(['/usr/bin/python3','-B',str(BASE/'firefox_scope_probe.py'),token,str(uid),phase],
+                                 'FIREFOX_SCOPE_UNAVAILABLE',privileged=True,output=True,timeout=15,accepted=(0,2),with_status=True)
+                        result=json.loads(raw);state=scope_result(code,result,phase,scope_binding)
+                        if state=='CHANGED':deferred_failure='SCOPE_BINDING_CHANGED'
+                        elif state=='MATCHED':
+                            facts.pop('contentObservation',None)
+                            deferred_failure=common.preinput_gate(fixture,fixture_module.FixtureUnavailable,
+                                                 lambda:common.write_attestation(scope,gid,phase))
+                            if deferred_failure is None:
+                                if phase=='pre':scope_binding=result['binding'];scope_joined=True;facts['firefoxScope']='PRE_MATCHED'
+                                else:scope_rechecked=True;facts['firefoxScope']='PRE_AND_POST_MATCHED'
+                        elif code==2 and type(result) is dict and result=={'outcome':'UNAVAILABLE','reason':'FIREFOX_CONTENT_NOT_OBSERVED'}:
+                            facts['contentObservation']='NOT_OBSERVED'
+                    except common.Stop as exc:
+                        if exc.unknown:raise
+                    except (ValueError,UnicodeError):pass
+                time.sleep(.25)
+            session_terminal=True;facts['wrapperExit']=common.wrapper_exit(proc.returncode);output.seek(0)
+            stage,wrapper_error,_,forwarding=common.parse_wrapper_output(output.read(65537));facts['wrapperStage']=stage
+            if forwarding is not None:facts['privateForwarding']=forwarding
+            common.need(stage=='DBUS_START' and wrapper_error=='SESSION_RECEIPT_MISSING'
+                        and forwarding in ('ALREADY_DISABLED','CHANGED_TO_DISABLED'), 'WRAPPER_OUTPUT_UNAVAILABLE')
+        common.need(common.cgroup_empty(cgroup,cgroup_identity) and common.uid_empty(uid),'BROWSER_FAMILY_UNAVAILABLE',unknown=True)
+        browser_closed=True;facts['browserCleanup']='CGROUP_AND_UID_EMPTY'
+        try:response=root_call(token,uid,'--receipt')
+        except (common.Stop,ValueError,UnicodeError):raise common.Stop('DBUS_OR_SESSION_RECEIPT_UNAVAILABLE')
+        common.need(type(response) is dict and set(response)=={'outcome','receipt'} and response['outcome']=='RECEIPT_READ',
+                    'SESSION_RECEIPT_UNAVAILABLE')
+        projected=project_session(response['receipt']);facts['session']=projected
+        common.need((proc.returncode==0)==(projected['outcome']=='OBSERVED_PENDING_OUTER_CUSTODY'),'SESSION_RECEIPT_UNAVAILABLE')
+        common.need(xpi_result(root_call(token,uid,'--xpi'))==xpi_before,'XPI_CUSTODY_UNAVAILABLE')
+        facts['xpiCustody']='EXACT_PACKAGE_BEFORE_AFTER'
+        try:package_after=firefox_runtime.inspect_package(binary)
+        except (OSError,ValueError,subprocess.SubprocessError):raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
+        common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
+        if deferred_failure is not None:raise common.Stop(deferred_failure)
+        common.need(projected['outcome']=='OBSERVED_PENDING_OUTER_CUSTODY','FIREFOX_JOURNEY_INCOMPLETE')
+        common.need(scope_joined and scope_rechecked,'FIREFOX_SCOPE_UNAVAILABLE')
+        common.need(relay.poll() is None and (scope/'ingress.sock').lstat().st_ino==relay_identity[1],'HOST_RELAY_UNAVAILABLE')
+        common.need(fixture.snapshot()==fixture.inventory,'FIXTURE_REBIND_UNAVAILABLE');facts['stage']='POSTFLIGHT'
+    except common.Stop as exc:facts['reason']=deferred_failure or exc.stage
+    except Exception as exc:
+        facts['reason']=deferred_failure or (exc.stage if fixture_module is not None and isinstance(exc,fixture_module.FixtureUnavailable)
+                                             and exc.stage in common.FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
+    finally:
+        if host_network_before is not None:
+            try:facts['hostForwarding']='UNCHANGED' if common.host_network_state()==host_network_before else 'CHANGED'
+            except (OSError,ValueError,UnicodeError):facts['hostForwarding']='UNAVAILABLE'
+            if facts['hostForwarding']!='UNCHANGED' and 'reason' not in facts:facts['reason']='HOST_FORWARDING_UNCONFIRMED'
+        if fixture is not None:
+            if fixture.role_observation=='APP_TCP_READ_MATCHED':facts['fixtureRole']='APP_TCP_READ_MATCHED'
+            if fixture.sql_read_observation=='POSTGRES_UID_SQL_READ_MATCHED':facts['fixtureSqlRead']='POSTGRES_UID_SQL_READ_MATCHED'
+            if fixture.db_observation is not None:facts['fixtureDatabase']=common.public_database(fixture.db_observation)
+        if cgroup is not None:
+            try:
+                if common.cgroup_empty(cgroup,cgroup_identity):
+                    common.run(['/usr/bin/rmdir',str(cgroup)],'CGROUP_CLEANUP_UNAVAILABLE',privileged=True,timeout=10);facts['cgroupCleanup']='CLOSED'
+                else:facts['cgroupCleanup']='UNKNOWN';facts['browserCleanup']='UNKNOWN'
+            except Exception:facts['cgroupCleanup']='UNKNOWN';facts['browserCleanup']='UNKNOWN'
+        if relay is not None:
+            try:
+                import signal
+                common.need(cgroup is None or facts.get('cgroupCleanup')=='CLOSED','RELAY_CLEANUP_UNAVAILABLE',unknown=True)
+                common.need(relay_fd is not None,'RELAY_CLEANUP_UNAVAILABLE',unknown=True)
+                if relay.poll() is None:signal.pidfd_send_signal(relay_fd,signal.SIGTERM)
+                relay.wait(timeout=5);os.close(relay_fd);facts['relayCleanup']='JOINED'
+            except Exception:facts['relayCleanup']='UNKNOWN'
+        if fixture is not None:
+            try:
+                common.need(cgroup is None or facts.get('cgroupCleanup')=='CLOSED','FIXTURE_CLEANUP_UNAVAILABLE',unknown=True)
+                common.need(relay is None or facts.get('relayCleanup')=='JOINED','FIXTURE_CLEANUP_UNAVAILABLE',unknown=True)
+                closed=fixture.close();common.need(closed in ('FIXTURE_CLOSED','FIXTURE_RECOVERY_CLOSED'),'FIXTURE_CLEANUP_UNAVAILABLE',unknown=True)
+                fixture_closed=closed=='FIXTURE_CLOSED';facts['fixtureCleanup']='CLOSED' if fixture_closed else 'RECOVERY_CLOSED'
+            except Exception:facts['fixtureCleanup']='UNKNOWN'
+        if scope is not None and uid is not None:
+            try:
+                common.need(cgroup is None or facts.get('cgroupCleanup')=='CLOSED','SCOPE_CLEANUP_UNAVAILABLE',unknown=True)
+                common.need(relay is None or facts.get('relayCleanup')=='JOINED','SCOPE_CLEANUP_UNAVAILABLE',unknown=True)
+                current=scope.lstat();common.need((current.st_dev,current.st_ino)==scope_identity and common.uid_empty(uid),
+                                                   'SCOPE_CLEANUP_UNAVAILABLE',unknown=True)
+                common.run(['/usr/bin/rm','-rf','--one-file-system','--',str(scope)],'SCOPE_CLEANUP_UNAVAILABLE',privileged=True,timeout=20)
+                common.need(not os.path.lexists(scope),'SCOPE_CLEANUP_UNAVAILABLE',unknown=True);facts['scopeCleanup']='CLOSED'
+            except Exception:facts['scopeCleanup']='UNKNOWN'
+        if account is not None and uid is not None:
+            try:
+                common.need(scope is None or facts.get('scopeCleanup')=='CLOSED','ACCOUNT_CLEANUP_UNAVAILABLE',unknown=True)
+                current=pwd.getpwnam(account);common.need(current.pw_uid==uid and current.pw_gid==gid and common.uid_empty(uid),
+                                                          'ACCOUNT_CLEANUP_UNAVAILABLE',unknown=True)
+                common.run(['/usr/sbin/userdel',account],'ACCOUNT_CLEANUP_UNAVAILABLE',privileged=True,timeout=15)
+                try:current_group=grp.getgrnam(account)
+                except KeyError:current_group=None
+                if current_group is not None:
+                    common.need(current_group.gr_gid==gid and not current_group.gr_mem,'ACCOUNT_CLEANUP_UNAVAILABLE',unknown=True)
+                    common.run(['/usr/sbin/groupdel',account],'ACCOUNT_CLEANUP_UNAVAILABLE',privileged=True,timeout=15)
+                try:pwd.getpwnam(account);raise common.Stop('ACCOUNT_CLEANUP_UNAVAILABLE',unknown=True)
+                except KeyError:pass
+                facts['accountCleanup']='REMOVED'
+            except Exception:facts['accountCleanup']='UNKNOWN'
+        elif account_attempted:facts['accountCleanup']='UNKNOWN'
+        if fixture is None and facts.get('stage')=='FRESH_FIXTURE':facts['fixtureCleanup']='UNKNOWN'
+        if work is not None:
+            try:
+                common.need(cgroup is None or facts.get('cgroupCleanup')=='CLOSED','WORK_CLEANUP_UNAVAILABLE',unknown=True)
+                current=work.lstat();common.need((current.st_dev,current.st_ino)==work_identity and work.parent==parent,'WORK_CLEANUP_UNAVAILABLE')
+                shutil.rmtree(work)
+            except Exception:facts['workCleanup']='UNKNOWN'
+            else:facts['workCleanup']='CLOSED'
+    if complete_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed):
+        facts['outcome']='FIREFOX_READ_PREVIEW_OBSERVED'
+    print(json.dumps(facts,sort_keys=True,separators=(',',':')))
+    return 0 if facts['outcome']=='FIREFOX_READ_PREVIEW_OBSERVED' else 1
+
+
+if __name__=='__main__':sys.exit(main(sys.argv[1:]))

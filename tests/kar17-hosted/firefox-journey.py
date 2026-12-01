@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Owned Firefox action-popup verification; no browser is launched here."""
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import subprocess
+import sys
+import time
+
+try:
+    import firefox_identity as identity
+except Exception:
+    identity = None
+
+SCOPE_KEYS = frozenset({'firefoxPid', 'profileDir', 'xpiPath', 'display', 'xauthority', 'binaryPath'})
+XDO = '/usr/bin/xdotool'
+XPROP = '/usr/bin/xprop'
+LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
+TITLE = 'Kareero Fixture — Synthetic Research Associate'
+EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
+UTC_READ = re.compile(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z \(UTC\)\Z')
+MAX_NODES = 3200
+
+
+class Stop(Exception):
+    pass
+
+
+def need(condition, reason):
+    if not condition:
+        raise Stop(reason)
+
+
+def unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def session_bus_path(value):
+    match = re.fullmatch(r'unix:path=([^,;]+)(?:,guid=[0-9a-fA-F]{32})?', value or '')
+    if not match or not PurePosixPath(match[1]).is_absolute():
+        return None
+    return match[1]
+
+
+def owned_file(path, limit, private=False):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as leaf:
+            info = os.fstat(leaf.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                 and 0 < info.st_size <= limit and (not private or stat.S_IMODE(info.st_mode) == 0o600),
+                 'SCOPED_FILE_UNAVAILABLE')
+            value = leaf.read(limit + 1)
+    except OSError as exc:
+        raise Stop('SCOPED_FILE_UNAVAILABLE') from exc
+    need(len(value) == info.st_size, 'SCOPED_FILE_UNAVAILABLE')
+    return value
+
+
+def checked_xpi(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as leaf:
+            before = os.fstat(leaf.fileno())
+            need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.geteuid()
+                 and not stat.S_IMODE(before.st_mode) & 0o022 and 0 < before.st_size <= 131072, 'XPI_UNAVAILABLE')
+            raw = leaf.read(131073); after = os.fstat(leaf.fileno())
+        current = Path(path).lstat()
+        signature = lambda x: (x.st_dev,x.st_ino,x.st_size,x.st_mtime_ns,x.st_ctime_ns,x.st_uid,x.st_mode,x.st_nlink)
+        need(signature(before) == signature(after) == signature(current) and len(raw) == before.st_size
+             and identity.approved_xpi(raw), 'XPI_UNAVAILABLE')
+        return signature(before)
+    except OSError as exc:
+        raise Stop('XPI_UNAVAILABLE') from exc
+
+
+def checked_scope(path):
+    need(os.geteuid() > 0 and Path(path).is_absolute(), 'NONROOT_SCOPE_UNAVAILABLE')
+    try: scope = json.loads(owned_file(path, 4096, private=True), object_pairs_hook=unique_json)
+    except (ValueError, UnicodeError) as exc: raise Stop('SCOPE_UNAVAILABLE') from exc
+    need(type(scope) is dict and scope.keys() == SCOPE_KEYS and type(scope['firefoxPid']) is int
+         and scope['firefoxPid'] > 0, 'SCOPE_UNAVAILABLE')
+    for key in ('profileDir', 'xpiPath', 'xauthority', 'binaryPath'):
+        value = scope[key]
+        need(type(value) is str and Path(value).is_absolute() and os.path.realpath(value) == value,
+             'SCOPE_UNAVAILABLE')
+    need(re.fullmatch(r'/[A-Za-z0-9_./-]+\.xpi', scope['xpiPath']) is not None
+         and '//' not in scope['xpiPath'] and '/./' not in scope['xpiPath']
+         and '/../' not in scope['xpiPath'], 'SCOPE_UNAVAILABLE')
+    bus = session_bus_path(os.getenv('DBUS_SESSION_BUS_ADDRESS'))
+    need(type(scope['display']) is str and re.fullmatch(r':[0-9]{1,4}', scope['display'])
+         and os.getenv('DISPLAY') == scope['display'] and os.getenv('XAUTHORITY') == scope['xauthority']
+         and bus is not None and os.path.realpath(bus) == bus,
+         'DISPLAY_SCOPE_UNAVAILABLE')
+    try: bus_info = Path(bus).lstat()
+    except OSError as exc: raise Stop('DISPLAY_SCOPE_UNAVAILABLE') from exc
+    need(stat.S_ISSOCK(bus_info.st_mode) and bus_info.st_uid == os.geteuid(), 'DISPLAY_SCOPE_UNAVAILABLE')
+    try: folder = Path(scope['profileDir']).lstat()
+    except OSError as exc: raise Stop('SCOPE_UNAVAILABLE') from exc
+    need(stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.geteuid() and stat.S_IMODE(folder.st_mode) & 0o077 == 0, 'SCOPE_UNAVAILABLE')
+    try: binary = Path(scope['binaryPath']).stat()
+    except OSError as exc: raise Stop('FIREFOX_IDENTITY_UNAVAILABLE') from exc
+    need(stat.S_ISREG(binary.st_mode), 'FIREFOX_IDENTITY_UNAVAILABLE')
+    owned_file(scope['xauthority'], 4096, private=True)
+    checked_xpi(scope['xpiPath'])
+    return scope
+
+
+def valid_argv(arguments, binary, profile):
+    expected = [os.fsencode(binary), b'--new-instance', b'--profile', os.fsencode(profile), os.fsencode(LISTING)]
+    return type(arguments) is list and arguments == expected
+
+
+def process_start(pid, binary, profile):
+    proc = Path('/proc') / str(pid)
+    try:
+        need(proc.stat().st_uid == os.geteuid() and os.path.realpath(os.readlink(proc / 'exe')) == binary,
+             'FIREFOX_IDENTITY_UNAVAILABLE')
+        executable, expected = (proc / 'exe').stat(), Path(binary).stat()
+        need((executable.st_dev, executable.st_ino) == (expected.st_dev, expected.st_ino),
+             'FIREFOX_IDENTITY_UNAVAILABLE')
+        raw = (proc / 'cmdline').read_bytes()
+        need(raw.endswith(b'\0') and valid_argv(raw[:-1].split(b'\0'), binary, profile), 'FIREFOX_IDENTITY_UNAVAILABLE')
+        fields = (proc / 'stat').read_text(encoding='ascii').rsplit(')', 1)[1].split()
+        need(len(fields) > 19 and fields[0] != 'Z', 'FIREFOX_IDENTITY_UNAVAILABLE')
+        return fields[19]
+    except (OSError, UnicodeError, IndexError) as exc:
+        raise Stop('FIREFOX_IDENTITY_UNAVAILABLE') from exc
+
+
+def native(arguments, seconds=2):
+    try:
+        child = subprocess.run([XDO, *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               check=False, timeout=seconds)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Stop('NATIVE_INPUT_UNAVAILABLE') from exc
+    need(child.returncode == 0 and len(child.stdout) <= 1024, 'NATIVE_INPUT_UNAVAILABLE')
+    return child.stdout.decode('utf-8', 'strict').strip()
+
+
+def chooser_names(parent_title):
+    need(type(parent_title) is str and 0 < len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title),
+         'NATIVE_CHOOSER_UNAVAILABLE')
+    cue = 'Select manifest.json file or .xpi/.zip archive'
+    return {cue, cue + ' - ' + parent_title}
+
+
+def transient_for(window, parent):
+    try:
+        child = subprocess.run([XPROP, '-id', window, 'WM_TRANSIENT_FOR'], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, check=False, timeout=2)
+        if child.returncode != 0 or len(child.stdout) > 1024: return False
+        value = child.stdout.decode('ascii', 'strict').strip()
+        match = re.fullmatch(r'WM_TRANSIENT_FOR\(WINDOW\): window id # (0x[0-9a-fA-F]+)', value)
+        return bool(match and int(match.group(1), 16) == int(parent))
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def select_card(cards, expected_path):
+    """Input is a bounded private list of same-card AX observations."""
+    matches = []
+    for card in cards:
+        if not isinstance(card, dict) or set(card) != {'name', 'extensionId', 'location', 'uuid', 'manifestUrl', 'temporary'}:
+            continue
+        if card['temporary'] is True and identity.qualified_card(card['name'], card['extensionId'],
+                card['location'], expected_path, card['uuid'], card['manifestUrl']):
+            matches.append(card['uuid'])
+    need(len(matches) == 1 and len(cards) == 1, 'TEMPORARY_CARD_UNAVAILABLE')
+    return matches[0]
+
+
+def primary_action(name):
+    return name == identity.EXTENSION_NAME
+
+
+def picker_location_owned(captured, selected, dialog, ancestors, window, foreground, transient):
+    return (captured is not None and selected == captured and window == foreground
+            and transient is True and any(parent is dialog or parent == dialog for parent in ancestors))
+
+
+class Driver:
+    def __init__(self, scope, ax):
+        self.scope, self.ax, self.pid = scope, ax, scope['firefoxPid']
+        self.start = process_start(self.pid, scope['binaryPath'], scope['profileDir'])
+        self.xpi_signature = checked_xpi(scope['xpiPath'])
+        self.expires = time.monotonic() + 100
+        self.popup_uri = None
+
+    def bound_window(self):
+        need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+        need(process_start(self.pid, self.scope['binaryPath'], self.scope['profileDir']) == self.start,
+             'FIREFOX_IDENTITY_CHANGED')
+        active = native(['getactivewindow'])
+        focused = native(['getwindowfocus'])
+        need(active.isascii() and active.isdecimal() and int(active) > 0 and active == focused
+             and native(['getwindowpid', active]) == str(self.pid), 'FOREGROUND_FIREFOX_UNAVAILABLE')
+        return active
+
+    def key(self, key, window=None):
+        current = self.bound_window()
+        need(window is None or current == window, 'FOREGROUND_FIREFOX_CHANGED')
+        native(['key', '--clearmodifiers', key])
+
+    def type_text(self, value, window):
+        need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+        native(['type', '--clearmodifiers', '--', value], seconds=5)
+
+    def shown(self, node):
+        return node.get_state_set().contains(self.ax.StateType.SHOWING)
+
+    def nodes(self, root):
+        pending, total = [root], 0
+        while pending:
+            need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+            node = pending.pop(); total += 1
+            count = node.get_child_count()
+            need(total <= MAX_NODES and 0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+            yield node
+            pending.extend(child for index in reversed(range(count))
+                           if (child := node.get_child_at_index(index)) is not None)
+
+    def roots(self):
+        desktop = self.ax.get_desktop(0)
+        need(desktop is not None and 0 <= desktop.get_child_count() <= 40, 'ACCESSIBILITY_BUS_UNAVAILABLE')
+        owned = [app for i in range(desktop.get_child_count())
+                 if (app := desktop.get_child_at_index(i)) is not None and app.get_process_id() == self.pid]
+        need(len(owned) == 1, 'FIREFOX_ACCESSIBILITY_UNAVAILABLE')
+        owned[0].clear_cache()
+        return owned[0]
+
+    def ancestors(self, node):
+        for _ in range(24):
+            if node is None:
+                return
+            yield node
+            node = node.get_parent()
+
+    def rect(self, node):
+        component = node.get_component_iface()
+        need(component is not None, 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+        r = component.get_extents(self.ax.CoordType.SCREEN)
+        need(0 <= r.x <= 8192 and 0 <= r.y <= 8192 and 0 < r.width <= 8192 and 0 < r.height <= 8192,
+             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE')
+        return r
+
+    def matches_window(self, node, window):
+        geometry = native(['getwindowgeometry', '--shell', window]); fields = {}
+        for line in geometry.splitlines():
+            if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
+                fields[match[1]] = int(match[2])
+        need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
+             and fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
+        for parent in self.ancestors(node):
+            if parent.get_role() not in {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG} or not self.shown(parent):
+                continue
+            if not parent.get_state_set().contains(self.ax.StateType.ACTIVE):
+                continue
+            try: r = self.rect(parent)
+            except Stop: continue
+            if all(abs(a - b) <= 2 for a, b in ((r.x, fields['X']), (r.y, fields['Y']),
+                                                  (r.width, fields['WIDTH']), (r.height, fields['HEIGHT']))):
+                return True
+        return False
+
+    def matching(self, names, roles, root=None):
+        return [node for node in self.nodes(self.roots() if root is None else root)
+                if self.shown(node) and node.get_role() in roles and node.get_name() in names]
+
+    def selected(self, names, roles):
+        found = [n for n in self.matching(names, roles) if n.get_state_set().contains(self.ax.StateType.FOCUSED)]
+        return found[0] if len(found) == 1 else None
+
+    def await_value(self, fn, reason, seconds=5):
+        end = time.monotonic() + seconds
+        while True:
+            value = fn()
+            if value: return value
+            need(time.monotonic() < end, reason)
+            time.sleep(.15)
+
+    def focus(self, names, roles, step='Tab', attempts=24, document=None):
+        for i in range(attempts + 1):
+            window = self.bound_window(); node = self.selected(names, roles)
+            if (node is not None and self.matches_window(node, window) and self.bound_window() == window
+                    and (document is None or self.document_ancestor(node) == document)):
+                return node, window
+            if i < attempts: self.key(step, window=window); time.sleep(.10)
+        raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
+
+    def chrome_panel(self, node):
+        panel_roles = {getattr(self.ax.Role, name) for name in ('PANEL', 'POPUP_MENU', 'MENU') if hasattr(self.ax.Role, name)}
+        panels, frame = [], None
+        for parent in self.ancestors(node):
+            if parent.get_role() == self.ax.Role.FRAME: frame = parent; break
+            if parent is not node and parent.get_role() in panel_roles and self.shown(parent): panels.append(parent)
+        if frame is None: return False
+        try:
+            f, item = self.rect(frame), self.rect(node)
+            return any((lambda p: p.width < f.width and p.height < f.height and
+                        f.x <= p.x <= item.x and f.y <= p.y <= item.y and
+                        item.x + item.width <= p.x + p.width <= f.x + f.width and
+                        item.y + item.height <= p.y + p.height <= f.y + f.height)(self.rect(panel)) for panel in panels)
+        except Stop: return False
+
+    def activate(self, captured, names, roles, document=None, document_uri=None, chrome=False, panel=False):
+        previous, window = captured
+        need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+        matches = self.matching(names, roles)
+        current = self.selected(names, roles)
+        need(len(matches) == 1 and current is not None and current == previous and current == matches[0] and self.matches_window(current, window),
+             'NAMED_ACTION_BINDING_UNAVAILABLE')
+        if chrome:
+            need(self.document_ancestor(current) is None, 'TOOLBAR_BINDING_UNAVAILABLE')
+        if panel:
+            need(self.chrome_panel(current), 'TOOLBAR_BINDING_UNAVAILABLE')
+        if document is not None:
+            binding = self.popup() if document_uri is None else self.document(document_uri)
+            need(binding == (document, window) and self.document_ancestor(current) == document,
+                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        self.key('Return', window=window)
+
+    def goto(self, url):
+        self.key('ctrl+l')
+        roles = {self.ax.Role.ENTRY, self.ax.Role.TEXT}
+        def focused_entry():
+            window = self.bound_window()
+            nodes = [n for n in self.nodes(self.roots()) if self.shown(n) and n.get_role() in roles
+                     and n.get_state_set().contains(self.ax.StateType.FOCUSED) and self.matches_window(n, window)]
+            return (nodes[0], window) if len(nodes) == 1 and self.bound_window() == window else None
+        _, window = self.await_value(focused_entry, 'ADDRESS_BAR_FOCUS_UNAVAILABLE')
+        self.type_text(url, window); self.key('Return', window=window)
+
+    def document_ancestor(self, node):
+        return next((p for p in self.ancestors(node) if p.get_role() == self.ax.Role.DOCUMENT_WEB), None)
+
+    def documents(self, uri):
+        found = []
+        for node in self.nodes(self.roots()):
+            if node.get_role() == self.ax.Role.DOCUMENT_WEB and self.shown(node):
+                document = node.get_document_iface()
+                if document is not None and document.get_document_attribute_value('DocURL') == uri:
+                    found.append(node)
+        return found
+
+    def document(self, uri):
+        window = self.bound_window(); documents = self.documents(uri)
+        if len(documents) != 1 or not self.matches_window(documents[0], window): return None
+        return (documents[0], window) if self.bound_window() == window else None
+
+    def popup(self):
+        if not self.popup_uri: return None
+        bound = self.document(self.popup_uri)
+        if bound is None: return None
+        node, window = bound
+        # A plain extension tab is not a toolbar panel. Require a showing
+        # popup-like ancestor below the browser's active frame.
+        listing = self.document(LISTING)
+        if not listing or listing[1] != window or not self.matching({TITLE}, {self.ax.Role.HEADING}, root=listing[0]):
+            return None
+        panel_roles = {getattr(self.ax.Role, name) for name in ('PANEL', 'POPUP_MENU', 'MENU') if hasattr(self.ax.Role, name)}
+        panels, frame = [], None
+        for parent in self.ancestors(node):
+            if parent.get_role() == self.ax.Role.FRAME: frame = parent; break
+            if parent is not node and parent.get_role() in panel_roles and self.shown(parent): panels.append(parent)
+        if frame is None: return None
+        try:
+            frame_rect, doc_rect = self.rect(frame), self.rect(node)
+            for panel in panels:
+                if any(parent == panel for parent in self.ancestors(listing[0])): continue
+                p = self.rect(panel)
+                if (p.width < frame_rect.width and p.height < frame_rect.height and
+                    frame_rect.x <= p.x <= doc_rect.x and frame_rect.y <= p.y <= doc_rect.y and
+                    doc_rect.x + doc_rect.width <= p.x + p.width <= frame_rect.x + frame_rect.width and
+                    doc_rect.y + doc_rect.height <= p.y + p.height <= frame_rect.y + frame_rect.height):
+                    return (node, window) if self.bound_window() == window else None
+        except Stop: return None
+        return None
+
+    def text(self, root):
+        values = []
+        for node in self.nodes(root):
+            if self.shown(node):
+                name = node.get_name()
+                if name:
+                    need(len(name) <= 4096, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                    values.append(name.strip())
+        return values
+
+    def card_candidates(self, document):
+        heading_roles = {self.ax.Role.HEADING, self.ax.Role.LABEL, self.ax.Role.TEXT}
+        if hasattr(self.ax.Role, 'STATIC'): heading_roles.add(self.ax.Role.STATIC)
+        headings = self.matching({identity.EXTENSION_NAME}, heading_roles, root=document)
+        need(len(headings) <= 1, 'TEMPORARY_CARD_UNAVAILABLE')
+        cards = []
+        for heading in headings:
+            card = None
+            for parent in self.ancestors(heading):
+                if parent == document: break
+                if parent.get_role() == self.ax.Role.LIST_ITEM: card = parent; break
+            if card is None or len(self.matching({'Remove'}, {self.ax.Role.PUSH_BUTTON}, root=card)) != 1: continue
+            # A common ancestor's text cannot establish which section owns the card.
+            section_roles = {getattr(self.ax.Role, name) for name in ('SECTION', 'PANEL', 'GROUPING')
+                             if hasattr(self.ax.Role, name)}
+            header_roles = heading_roles | {getattr(self.ax.Role, name) for name in ('TOGGLE_BUTTON',)
+                                            if hasattr(self.ax.Role, name)}
+            list_role = getattr(self.ax.Role, 'LIST', None)
+            owned_list, in_section = None, False
+            for parent in self.ancestors(card.get_parent()):
+                if parent == document: break
+                role = parent.get_role()
+                if role == list_role and list_role is not None:
+                    if owned_list is not None: break
+                    owned_list = parent
+                if role not in section_roles: continue
+                # The closest explicit section must itself expose the header and
+                # a unique list. Collapsed or competing section boundaries fail closed.
+                if owned_list is None: break
+                count = parent.get_child_count()
+                need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                children = [parent.get_child_at_index(i) for i in range(count)]
+                headers = [n for n in children if n is not None and self.shown(n)
+                           and n.get_role() in header_roles
+                           and re.fullmatch(r'Temporary Extensions \([1-9][0-9]*\)', n.get_name() or '')]
+                section_nodes = [n for n in self.nodes(parent) if self.shown(n)]
+                lists = [n for n in section_nodes if n.get_role() == list_role]
+                list_nodes = list(self.nodes(owned_list))
+                outside = [n for n in section_nodes if n not in list_nodes and n not in headers and n != parent]
+                competing = any(n.get_role() == self.ax.Role.HEADING or
+                                re.fullmatch(r'.*Extensions \([0-9]+\)', n.get_name() or '')
+                                for n in outside)
+                in_section = len(headers) == 1 and len(lists) == 1 and lists[0] == owned_list and not competing
+                break
+            if not in_section: continue
+            labels = ('Extension ID', 'Location', 'Internal UUID', 'Manifest URL')
+            def field(label, predicate):
+                label_nodes = [n for n in self.nodes(card) if self.shown(n) and n.get_name() == label]
+                if len(label_nodes) != 1: return None
+                for parent in self.ancestors(label_nodes[0].get_parent()):
+                    if parent == card: break
+                    values = self.text(parent)
+                    if values.count(label) != 1 or any(other in values for other in labels if other != label): continue
+                    matches = [v for v in values if predicate(v)]
+                    if len(matches) == 1: return matches[0]
+                return None
+            ext = field('Extension ID', lambda v: v == identity.EXTENSION_ID)
+            path = field('Location', lambda v: v == self.scope['xpiPath'])
+            uuid = field('Internal UUID', lambda v: bool(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', v)))
+            manifest = field('Manifest URL', lambda v: v.startswith('moz-extension://') and v.endswith('/manifest.json'))
+            if all((ext, path, uuid, manifest)):
+                cards.append({'name':identity.EXTENSION_NAME, 'extensionId':ext, 'location':path,
+                              'uuid':uuid, 'manifestUrl':manifest, 'temporary':True})
+        return cards
+
+    def debugging(self):
+        candidates = []
+        for uri in ('about:debugging', 'about:debugging#/setup', 'about:debugging#/runtime/this-firefox'):
+            bound = self.document(uri)
+            if bound: candidates.append((uri, bound))
+        need(len(candidates) <= 1, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
+        return candidates[0] if candidates else None
+
+    def install(self):
+        self.goto('about:debugging')
+        debug_uri, debug = self.await_value(self.debugging, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
+        roles = {self.ax.Role.LINK, self.ax.Role.PUSH_BUTTON}
+        this_firefox = self.focus({'This Firefox'}, roles, document=debug[0])
+        self.activate(this_firefox, {'This Firefox'}, roles, document=debug[0], document_uri=debug_uri)
+        debug_uri, debug = self.await_value(self.debugging, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
+        install_roles = {self.ax.Role.PUSH_BUTTON}
+        button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0])
+        parent_window = button[1]
+        need(self.bound_window() == parent_window, 'FOREGROUND_FIREFOX_CHANGED')
+        parent_title = native(['getwindowname', parent_window])
+        need(bool(parent_title) and len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title),
+             'NATIVE_CHOOSER_UNAVAILABLE')
+        self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri)
+        chooser_roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
+        def chooser():
+            w = self.bound_window()
+            names = chooser_names(parent_title)
+            found = self.matching(names, chooser_roles)
+            if len(found) != 1 or w == parent_window or not self.matches_window(found[0], w): return None
+            if not found[0].get_state_set().contains(self.ax.StateType.MODAL): return None
+            if not transient_for(w, parent_window): return None
+            return (found[0], w)
+        dialog, window = self.await_value(chooser, 'NATIVE_CHOOSER_UNAVAILABLE')
+        self.key('ctrl+l', window=window)
+        location_names, location_roles = {'Location', 'Location:'}, {self.ax.Role.ENTRY, self.ax.Role.TEXT}
+        location = self.focus(location_names, location_roles)
+        need(location[1] == window and picker_location_owned(location[0], self.selected(location_names, location_roles), dialog,
+             self.ancestors(location[0]), window, self.bound_window(), transient_for(window, parent_window)), 'NATIVE_CHOOSER_UNAVAILABLE')
+        self.type_text(self.scope['xpiPath'], window)
+        need(picker_location_owned(location[0], self.selected(location_names | {self.scope['xpiPath']}, location_roles), dialog,
+             self.ancestors(location[0]), window, self.bound_window(), transient_for(window, parent_window)), 'NATIVE_CHOOSER_UNAVAILABLE')
+        self.key('Return', window=window)
+        def card():
+            observed = self.debugging()
+            if not observed: return None
+            candidates = self.card_candidates(observed[1][0])
+            if not candidates: return None
+            return select_card(candidates, self.scope['xpiPath'])
+        value = self.await_value(card, 'TEMPORARY_CARD_UNAVAILABLE', seconds=8)
+        need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
+        return value
+
+    def open_popup(self):
+        need(not self.documents(self.popup_uri), 'POPUP_PREEXISTING_UNAVAILABLE')
+        self.key('ctrl+l')
+        roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
+        extensions = self.focus({'Extensions'}, roles)
+        self.activate(extensions, {'Extensions'}, roles, chrome=True)
+        action = None
+        for step in ('Tab', 'Right', 'Down'):
+            try: action = self.focus({identity.EXTENSION_NAME}, roles, step=step, attempts=8); break
+            except Stop as exc:
+                if str(exc) != 'NAMED_KEY_FOCUS_UNAVAILABLE': raise
+        need(action is not None and primary_action(action[0].get_name()), 'PRIMARY_ACTION_UNAVAILABLE')
+        self.activate(action, {identity.EXTENSION_NAME}, roles, chrome=True, panel=True)
+        return self.await_value(self.popup, 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+
+    def listing_returned(self):
+        listing = self.document(LISTING)
+        return not self.documents(self.popup_uri) and listing is not None and bool(
+            self.matching({TITLE}, {self.ax.Role.HEADING}, root=listing[0]))
+
+    def read_focus(self, bound):
+        node, window = self.focus({'Read this listing'}, {self.ax.Role.PUSH_BUTTON}, document=bound[0])
+        need(window == bound[1] and self.popup() == bound and self.document_ancestor(node) == bound[0],
+             'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        return node, window
+
+
+def run(scope, ax, facts, driver_type=Driver):
+    driver = driver_type(scope, ax)
+    facts['stage'] = 'TEMPORARY_INSTALL'
+    uuid = driver.install(); driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
+    facts['packageChannel'] = 'ABOUT_DEBUGGING_TEMPORARY_XPI'
+    facts['stage'] = 'OWNED_LISTING'
+    driver.goto(LISTING)
+    driver.await_value(lambda: driver.listing_returned(), 'OWNED_LISTING_UNAVAILABLE')
+    facts['stage'] = 'FIRST_TOOLBAR_OPEN'
+    first = driver.open_popup(); driver.read_focus(first)
+    names = driver.text(first[0])
+    need('Listing preview' in names and TITLE not in names and EXCERPT not in names, 'INITIAL_POPUP_UNAVAILABLE')
+    facts['initialPreview'] = 'EMPTY_OBSERVED'
+    need(driver.popup() == first, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    driver.key('Escape', window=first[1]); driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['firstEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
+    active = driver.open_popup(); facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
+    control = driver.read_focus(active); facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
+    driver.activate(control, {'Read this listing'}, {ax.Role.PUSH_BUTTON}, document=active[0])
+    facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
+    required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
+    def preview():
+        if driver.popup() != active: return None
+        names = driver.text(active[0])
+        return required.issubset(names) and any(UTC_READ.fullmatch(item) for item in names) and driver.popup() == active
+    driver.await_value(preview, 'PREVIEW_FIELDS_UNAVAILABLE', seconds=8)
+    facts['preview'] = 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
+    try:
+        rect = driver.rect(active[0]); facts['popupNativeWidth'], facts['popupNativeHeight'] = rect.width, rect.height
+    except Exception: pass
+    need(driver.popup() == active, 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+    driver.key('Escape', window=active[1]); driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
+    facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
+    facts['stage'], facts['outcome'] = 'COMPLETE', 'READ_PREVIEW_OBSERVED'
+
+
+REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILABLE','DISPLAY_SCOPE_UNAVAILABLE',
+    'XPI_UNAVAILABLE','FIREFOX_IDENTITY_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED',
+    'NATIVE_INPUT_UNAVAILABLE','FOREGROUND_FIREFOX_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','JOURNEY_DEADLINE',
+    'ACCESSIBILITY_TREE_UNAVAILABLE','ACCESSIBILITY_BUS_UNAVAILABLE','FIREFOX_ACCESSIBILITY_UNAVAILABLE',
+    'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE','NAMED_KEY_FOCUS_UNAVAILABLE',
+    'NAMED_ACTION_BINDING_UNAVAILABLE','POPUP_DOCUMENT_FOCUS_UNAVAILABLE','ADDRESS_BAR_FOCUS_UNAVAILABLE',
+    'DEBUGGING_DOCUMENT_UNAVAILABLE','TOOLBAR_BINDING_UNAVAILABLE',
+    'NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
+    'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
+    'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
+    'DEPENDENCY_UNAVAILABLE'})
+
+
+def main(argv):
+    facts = {'schema':'kar17-firefox-journey-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
+             'compact':'NOT_MEASURED','cssViewport':'NOT_MEASURED','paintedFocus':'NOT_MEASURED',
+             'unsupported':'NOT_RUN','denial':'NOT_RUN'}
+    try:
+        need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
+        need(identity is not None, 'DEPENDENCY_UNAVAILABLE')
+        scope = checked_scope(argv[0])
+        import gi
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi
+        need(Atspi.init() in (0, 1), 'ACCESSIBILITY_BUS_UNAVAILABLE')
+        Atspi.set_timeout(700, 1200)
+        run(scope, Atspi, facts)
+    except Stop as exc:
+        facts['reason'] = str(exc) if str(exc) in REASONS else 'HOSTED_INTERACTION_UNAVAILABLE'
+    except (Exception, KeyboardInterrupt):
+        facts['reason'] = 'HOSTED_INTERACTION_UNAVAILABLE'
+    print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
+    return 0 if facts['outcome'] == 'READ_PREVIEW_OBSERVED' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

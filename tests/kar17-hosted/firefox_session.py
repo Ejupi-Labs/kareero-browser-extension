@@ -1,0 +1,294 @@
+"""Draft owned Firefox session. Outer cgroup and package custody remain mandatory."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import tempfile
+import secrets
+import stat
+import subprocess
+import sys
+import time
+
+import browser_common as common
+import firefox_identity as identity
+
+LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
+DISPLAY = ':83'
+STAGES = {'PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'}
+FACTS = {'packageChannel':'ABOUT_DEBUGGING_TEMPORARY_XPI','initialPreview':'EMPTY_OBSERVED',
+         'firstEscape':'LISTING_CONTEXT_OBSERVED','keyboardOpen':'NAMED_ACTION_AND_POPUP_OBSERVED',
+         'readFocus':'NAMED_FOCUS_OBSERVED','readEnter':'NATIVE_DISPATCH_RETURNED',
+         'preview':'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED','secondEscape':'LISTING_CONTEXT_OBSERVED'}
+REASONS = {'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILABLE','DISPLAY_SCOPE_UNAVAILABLE',
+    'XPI_UNAVAILABLE','FIREFOX_IDENTITY_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','NATIVE_INPUT_UNAVAILABLE',
+    'FOREGROUND_FIREFOX_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','JOURNEY_DEADLINE','ACCESSIBILITY_TREE_UNAVAILABLE',
+    'ACCESSIBILITY_BUS_UNAVAILABLE','FIREFOX_ACCESSIBILITY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+    'NATIVE_GEOMETRY_UNAVAILABLE','NAMED_KEY_FOCUS_UNAVAILABLE','NAMED_ACTION_BINDING_UNAVAILABLE',
+    'POPUP_DOCUMENT_FOCUS_UNAVAILABLE','ADDRESS_BAR_FOCUS_UNAVAILABLE','DEBUGGING_DOCUMENT_UNAVAILABLE',
+    'TOOLBAR_BINDING_UNAVAILABLE','NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
+    'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE',
+    'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
+    'EXPLICIT_LINUX_SCOPE_REQUIRED','DEPENDENCY_UNAVAILABLE','HOSTED_INTERACTION_UNAVAILABLE'}
+
+
+def need(ok, reason):
+    if not ok:
+        raise common.Stop(reason)
+
+
+def unique_pairs(pairs):
+    output = {}
+    for key, value in pairs:
+        if key in output:
+            raise ValueError('duplicate')
+        output[key] = value
+    return output
+
+
+def read_file(path, uid, mode, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as leaf:
+        first = os.fstat(leaf.fileno())
+        need(stat.S_ISREG(first.st_mode) and first.st_uid == uid and first.st_nlink == 1
+             and stat.S_IMODE(first.st_mode) == mode and 0 < first.st_size <= limit, 'SCOPED_FILE_UNAVAILABLE')
+        raw = leaf.read(limit + 1)
+        last = os.fstat(leaf.fileno())
+        signature = lambda x:(x.st_dev,x.st_ino,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+        need(len(raw) == first.st_size and signature(first) == signature(last) == signature(path.lstat()), 'SCOPED_FILE_UNAVAILABLE')
+        return raw,signature(first)
+
+
+def xpi_binding(path, uid):
+    raw,signature = read_file(path,uid,0o400,131072)
+    need(identity.approved_xpi(raw), 'XPI_UNAVAILABLE')
+    return signature,hashlib.sha256(raw).hexdigest()
+
+
+def host_absent(home):
+    paths = (Path('/usr/lib/mozilla/native-messaging-hosts'),Path('/usr/lib64/mozilla/native-messaging-hosts'),
+             home / '.mozilla/native-messaging-hosts')
+    for path in paths:
+        if os.path.realpath(path) != str(path):
+            return False
+        try:
+            info=path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        entries=list(path.iterdir())
+        if len(entries)>256 or any(item.name.casefold().endswith('.json') for item in entries):
+            return False
+    return True
+
+
+def project_driver(value):
+    if (type(value) is not dict or value.get('schema') != 'kar17-firefox-journey-v1'
+            or type(value.get('stage')) is not str or value['stage'] not in STAGES):
+        return {'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
+    result={'outcome':'INCOMPLETE','stage':value['stage']}
+    for key, expected in FACTS.items():
+        if value.get(key)==expected:
+            result[key]=expected
+    if value.get('outcome')=='READ_PREVIEW_OBSERVED' and value['stage']=='COMPLETE' and all(result.get(k)==v for k,v in FACTS.items()):
+        result['outcome']='READ_PREVIEW_OBSERVED'
+    else:
+        reason=value.get('reason')
+        result['reason']=reason if type(reason) is str and reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    for key in ('popupNativeWidth','popupNativeHeight'):
+        if type(value.get(key)) is int and 0<value[key]<=8192:
+            result[key]=value[key]
+    return result
+
+
+def config(scope, host_uid, gid):
+    path=scope/'firefox-config.json'
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as leaf:
+        info=os.fstat(leaf.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid==host_uid and info.st_gid==gid and info.st_nlink==1
+             and stat.S_IMODE(info.st_mode)==0o640 and 0<info.st_size<=4096,'PACKAGE_BINDING_UNAVAILABLE')
+        raw=leaf.read(4097)
+    data=json.loads(raw,object_pairs_hook=unique_pairs)
+    need(len(raw)==info.st_size and type(data) is dict and set(data)=={'binaryPath','sha256'}
+         and type(data['binaryPath']) is str and data['binaryPath'].startswith('/usr/lib/firefox/')
+         and os.path.realpath(data['binaryPath'])==data['binaryPath'] and type(data['sha256']) is str
+         and re.fullmatch(r'[0-9a-f]{64}',data['sha256']) is not None,'PACKAGE_BINDING_UNAVAILABLE')
+    return data
+
+
+def owned_bus(home, uid):
+    value=os.getenv('DBUS_SESSION_BUS_ADDRESS','')
+    match=re.fullmatch(r'unix:path=([^,;]+)(?:,guid=[0-9a-fA-F]{32})?',value)
+    if not match or match.group(1)!=str(home/'firefox-session-bus'):
+        return False
+    path=Path(match.group(1))
+    try:info=path.lstat()
+    except OSError:return False
+    return stat.S_ISSOCK(info.st_mode) and info.st_uid==uid and os.path.realpath(path)==str(path)
+
+
+SESSION_REASONS = {'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILABLE','NETWORK_SCOPE_UNAVAILABLE',
+    'PACKAGE_BINDING_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','XPI_UNAVAILABLE','HOST_ABSENCE_UNAVAILABLE',
+    'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
+    'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
+    'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
+    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE',
+    'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
+
+
+def settle_driver_timeout(child, pidfd):
+    for sig in (signal.SIGTERM,signal.SIGKILL):
+        try:running=child.poll() is None
+        except OSError as exc:raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN') from exc
+        if running:
+            try:signal.pidfd_send_signal(pidfd,sig)
+            except OSError:pass
+        try:
+            child.wait(timeout=3)
+            raise common.Stop('DRIVER_DEADLINE')
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as exc:
+            raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN') from exc
+    raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN')
+
+
+def run_driver(path, scope, home, env):
+    with tempfile.TemporaryFile(dir=home) as output:
+        def limit_output():
+            resource.setrlimit(resource.RLIMIT_FSIZE,(16384,16384))
+        child=subprocess.Popen(['/usr/bin/python3','-B',str(scope/'firefox-journey.py'),str(path)],env=env,
+             stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,close_fds=True,preexec_fn=limit_output)
+        try:
+            pidfd=os.pidfd_open(child.pid)
+        except OSError:
+            try:child.wait(timeout=2)
+            except (subprocess.TimeoutExpired,OSError):raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN')
+            raise common.Stop('OWNED_PROCESS_UNAVAILABLE')
+        try:
+            try: child.wait(timeout=130)
+            except subprocess.TimeoutExpired:settle_driver_timeout(child,pidfd)
+            except OSError as exc:raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN') from exc
+            need(output.tell()<=8192 and child.returncode in (0,1),'DRIVER_RECEIPT_UNAVAILABLE')
+            output.seek(0)
+            return child.returncode,output.read(8193)
+        finally:
+            try:os.close(pidfd)
+            except OSError as exc:raise common.Stop('OWNED_PROCESS_CUSTODY_UNKNOWN') from exc
+
+
+def write_receipt(scope, uid, facts):
+    home = scope / 'browser-home'
+    info = home.lstat()
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
+         and os.path.realpath(home) == str(home), 'RECEIPT_UNAVAILABLE')
+    raw = json.dumps(facts,sort_keys=True,separators=(',',':')).encode('utf-8')
+    need(0 < len(raw) <= 16384, 'RECEIPT_UNAVAILABLE')
+    target = home / 'firefox-session-receipt.json'
+    fd = os.open(target,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'wb') as stream:
+        stream.write(raw);stream.flush()
+        info=os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid==uid and info.st_nlink==1
+             and stat.S_IMODE(info.st_mode)==0o600 and info.st_size==len(raw),'RECEIPT_UNAVAILABLE')
+
+
+def main():
+    facts={'schema':'kar17-firefox-session-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT','cleanup':'UNKNOWN'}
+    children={};root=None;scope=None;uid=None
+    try:
+        scope=Path(os.environ['KAR17_SCOPE_DIR']); uid,gid=os.geteuid(),os.getegid();host_uid=int(os.environ['KAR17_HOST_UID'])
+        need(uid>0 and uid==int(os.environ['KAR17_BROWSER_UID']) and gid==int(os.environ['KAR17_BROWSER_GID'])
+             and not (set(os.getgroups())-{gid}), 'ACCOUNT_UNAVAILABLE')
+        need(re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}',str(scope)) is not None,'SCOPE_UNAVAILABLE')
+        home=scope/'browser-home'
+        need(owned_bus(home,uid),'DBUS_PATH_UNAVAILABLE')
+        facts['dbus']='OWNED_PATH_SOCKET'
+        env=dict(os.environ)
+        links=json.loads(common.direct(['/usr/sbin/ip','-j','link','show'],env=env))
+        addresses=json.loads(common.direct(['/usr/sbin/ip','-j','address','show','dev','lo'],env=env))
+        r4=json.loads(common.direct(['/usr/sbin/ip','-j','-4','route','show','table','all'],env=env))
+        r6=json.loads(common.direct(['/usr/sbin/ip','-j','-6','route','show','table','all'],env=env))
+        need(common.loopback_only(links,addresses,r4,r6) and not Path('/run/docker.sock').exists()
+             and not Path('/var/run/docker.sock').exists(),'NETWORK_SCOPE_UNAVAILABLE')
+        facts.update(network='LOOPBACK_ONLY',dockerSocket='HIDDEN')
+        data=config(scope,host_uid,gid);binary=data['binaryPath'];item=Path(binary).stat()
+        need(stat.S_ISREG(item.st_mode) and item.st_uid==0 and not stat.S_IMODE(item.st_mode)&0o022,'PACKAGE_BINDING_UNAVAILABLE')
+        xpi=home/'approved.xpi';xpi_before=xpi_binding(xpi,uid)
+        need(host_absent(home),'HOST_ABSENCE_UNAVAILABLE')
+        facts.update(hostAbsent='SCOPED_DISCOVERY_EMPTY',nativeMessaging='NOT_REQUESTED')
+        profile=home/'profile';profile.mkdir(mode=0o700);auth=home/'Xauthority'
+        cookie=secrets.token_hex(16);old=os.umask(0o077)
+        try: common.direct(['/usr/bin/xauth','-f',str(auth)],env=env,input_bytes=('add '+DISPLAY+' . '+cookie+'\n').encode())
+        finally: os.umask(old)
+        need(auth.stat().st_uid==uid and stat.S_IMODE(auth.stat().st_mode)==0o600,'XAUTH_UNAVAILABLE')
+        env.update(DISPLAY=DISPLAY,XAUTHORITY=str(auth),HOME=str(home))
+        children['xvfb']=common.start(['/usr/bin/Xvfb',DISPLAY,'-screen','0','1280x800x24','-nolisten','tcp','-auth',str(auth)],env)
+        deadline=time.monotonic()+10
+        while True:
+            try: common.direct(['/usr/bin/xdpyinfo'],env=env,timeout=1);break
+            except (common.Stop,subprocess.TimeoutExpired):
+                need(time.monotonic()<deadline and children['xvfb'][0].poll() is None,'DISPLAY_UNAVAILABLE');time.sleep(.1)
+        children['wm']=common.start(['/usr/bin/openbox'],env)
+        children['relay']=common.start(['/usr/bin/python3','-B',str(scope/'relay.py'),'browser'],env)
+        deadline=time.monotonic()+10
+        while True:
+            need(children['relay'][0].poll() is None and time.monotonic()<deadline,'RELAY_LISTENER_UNAVAILABLE')
+            try:
+                if common.owned_loopback_listener(children['relay'][0].pid,18669):break
+            except (OSError,ValueError,IndexError):pass
+            time.sleep(.1)
+        common.run_evidence(scope,env);facts['fixture']='STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'
+        firefox_env=dict(env);firefox_env['GNOME_ACCESSIBILITY']='1'
+        children['firefox']=common.start([binary,'--new-instance','--profile',str(profile),LISTING],firefox_env);root=children['firefox'][0]
+        facts['accessibility']='GNOME_ACCESSIBILITY_REQUESTED'
+        descriptor={'firefoxPid':root.pid,'profileDir':str(profile),'xpiPath':str(xpi),
+                    'display':DISPLAY,'xauthority':str(auth),'binaryPath':binary}
+        path=home/'driver-scope.json';fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as stream:json.dump(descriptor,stream,separators=(',',':'))
+        deadline=time.monotonic()+25
+        while not common.outer_attested(scope,host_uid,gid):
+            need(root.poll() is None,'FIREFOX_PROCESS_EXITED')
+            need(time.monotonic()<deadline,'OUTER_SCOPE_ATTESTATION_UNAVAILABLE');time.sleep(.1)
+        facts.update(outerBinding='OWNER_SCOPE_VERIFIED',content='HOST_CONTENT_SECCOMP_2');facts['stage']='JOURNEY'
+        driver_code,driver_output=run_driver(path,scope,home,env)
+        projected=project_driver(json.loads(driver_output,object_pairs_hook=unique_pairs))
+        if (driver_code==0)!=(projected['outcome']=='READ_PREVIEW_OBSERVED'):
+            projected={'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
+        facts['journey']=projected
+        request=home/'post-attestation-request';fd=os.open(request,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'wb') as stream:stream.write(b'POST_DRIVER\n')
+        deadline=time.monotonic()+25
+        while not common.outer_attested(scope,host_uid,gid,'post'):
+            need(root.poll() is None,'FIREFOX_PROCESS_EXITED')
+            need(time.monotonic()<deadline,'FIREFOX_RECHECK_UNAVAILABLE');time.sleep(.1)
+        facts['contentAfter']='HOST_CONTENT_SECCOMP_2'
+        need(xpi_binding(xpi,uid)==xpi_before,'XPI_RECHECK_UNAVAILABLE')
+        need(projected['outcome']=='READ_PREVIEW_OBSERVED','JOURNEY_INCOMPLETE')
+        facts.update(stage='HANDOFF',outcome='JOURNEY_OBSERVED_CLEANUP_PENDING')
+    except common.Stop as exc:
+        reason=str(exc)
+        facts['reason']=reason if reason in SESSION_REASONS else 'SESSION_UNAVAILABLE'
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        facts['reason']='SESSION_UNAVAILABLE'
+    finally:
+        closed=facts.get('reason')!='OWNED_PROCESS_CUSTODY_UNKNOWN'
+        for role in ('firefox','relay','wm','xvfb'):
+            if role in children:
+                try:common.stop_owned(*children[role])
+                except (OSError,subprocess.SubprocessError):closed=False
+        facts['cleanup']='DIRECT_CHILDREN_JOINED' if closed else 'UNKNOWN'
+    try:
+        need(scope is not None and type(uid) is int and uid > 0,'RECEIPT_UNAVAILABLE')
+        write_receipt(scope,uid,facts)
+    except (OSError,ValueError,TypeError,common.Stop):
+        return 1
+    return 0 if facts['outcome']=='JOURNEY_OBSERVED_CLEANUP_PENDING' and facts['cleanup']=='DIRECT_CHILDREN_JOINED' else 1
+
+
+if __name__=='__main__':sys.exit(main())

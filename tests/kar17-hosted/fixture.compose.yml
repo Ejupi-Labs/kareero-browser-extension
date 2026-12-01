@@ -1,0 +1,59 @@
+services:
+  db:
+    image: docker.io/library/postgres@sha256:a5891b08b971e6763d167887261f5586089a91ca57443437ba73cfbf72ac7776
+    platform: linux/arm64
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/bootstrap_password
+    secrets: [bootstrap_password, app_password]
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./fixture-bootstrap.sql:/docker-entrypoint-initdb.d/10-kar17.sql:ro
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U postgres -d postgres']
+      interval: 2s
+      timeout: 2s
+      retries: 45
+    logging:
+      driver: none
+    restart: 'no'
+  app:
+    image: docker.io/library/odoo@sha256:f8b1ed5936de5b71c3be7a244fcd179ad1b9baae2b3054e76c2272607645124b
+    platform: linux/arm64
+    volumes:
+      - odoo:/var/lib/odoo
+      - addons:/mnt/extra-addons:ro
+      - ./runtime/odoo.conf:/etc/odoo/odoo.conf:ro
+    networks: [backend]
+    depends_on:
+      db:
+        condition: service_healthy
+    logging:
+      driver: none
+    restart: 'no'
+  gateway:
+    image: docker.io/library/nginx@sha256:4bd7abff67b3541b9f2ff905196b1f29d204c167c238af6f05f49f2fb061788f
+    platform: linux/arm64
+    volumes:
+      - ./fixture-gateway.conf:/etc/nginx/nginx.conf:ro
+    networks: [backend, ingress]
+    depends_on: [app]
+    logging:
+      driver: none
+    restart: 'no'
+networks:
+  backend:
+    internal: true
+  ingress:
+    internal: true
+volumes:
+  database: {}
+  odoo: {}
+  addons: {}
+secrets:
+  bootstrap_password:
+    file: ./runtime/bootstrap-password
+  app_password:
+    file: ./runtime/app-password
