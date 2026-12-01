@@ -1750,12 +1750,47 @@ class Driver:
         focused=unique(node for node in self.nodes(self.roots()) if self.shown(node)
                        and node.get_state_set().contains(self.ax.StateType.FOCUSED))
         if not focused:result['focus']='NONE';return finish(control,None)
-        if len(focused)!=1:result['focus']='AMBIGUOUS';return finish(control,None)
-        current=focused[0]
-        if current==control:result['focus']='TARGET'
-        elif self.document_ancestor(current)==popup and not current.get_state_set().contains(self.ax.StateType.EDITABLE):result['focus']='OTHER_POPUP'
-        else:result['focus']='OUTSIDE'
-        return finish(control,current)
+        if any(self.document_ancestor(node)!=popup for node in focused):
+            result['focus']='OUTSIDE';return finish(control,None)
+        paths=[]
+        for node in focused:
+            path=self._menu_path(node)
+            need(path is not None and any(item==popup for item in path),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            for child,parent in zip(path,path[1:]):
+                if child==popup:break
+                count=parent.get_child_count()
+                need(0<=count<=512 and sum(parent.get_child_at_index(i)==child for i in range(count))==1,
+                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                if parent==popup:break
+            paths.append((node,tuple(path)))
+        paths.sort(key=lambda item:len(item[1]),reverse=True)
+        if any(not any(node==ancestor for ancestor in paths[0][1]) for node,_ in paths):
+            result['focus']='POPUP_CONFLICT';return finish(control,None)
+        structural={getattr(self.ax.Role,name) for name in
+                    ('DOCUMENT_WEB','PANEL','SECTION','FILLER','GROUPING','SCROLL_PANE','VIEWPORT','LABEL','PARAGRAPH')
+                    if hasattr(self.ax.Role,name)}
+        if any(node.get_state_set().contains(self.ax.StateType.EDITABLE) for node,_ in paths):
+            result['focus']='POPUP_CONFLICT';return finish(control,None)
+        nonstructural=[]
+        for node,_ in paths:
+            if node.get_role() not in structural:
+                nonstructural.append(node);continue
+            interfaces=node.get_interfaces()
+            need(isinstance(interfaces,(list,tuple)) and len(interfaces)<=64
+                 and all(type(item) is str for item in interfaces),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            if 'Action' in interfaces:
+                count=self.ax.Action.get_n_actions(node)
+                need(type(count) is int and 0<=count<=64,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                if count:nonstructural.append(node)
+        if len(nonstructural)>1 or (nonstructural and nonstructural[0]!=paths[0][0]
+                                   and nonstructural[0]!=control):
+            result['focus']='POPUP_CONFLICT';return finish(control,None)
+        target=any(node==control for node,_ in paths)
+        if target and any(node!=control for node in nonstructural):
+            result['focus']='POPUP_CONFLICT';return finish(control,None)
+        result['focus']=('TARGET' if len(paths)==1 else 'TARGET_CHAIN') if target else (
+                         'OTHER_POPUP' if len(paths)==1 else 'OTHER_POPUP_CHAIN')
+        return finish(control,tuple(paths))
 
     def focus_unpinned_read(self, bound, facts):
         popup,window=bound;returned=0
@@ -1766,12 +1801,12 @@ class Driver:
         for index in range(23):
             sample,control,current=observe('SAMPLE')
             if sample['candidate']!='ONE' or sample['state']!='ENABLED':break
-            if sample['focus']=='TARGET':
+            if sample['focus'] in ('TARGET','TARGET_CHAIN'):
                 again,other,focused=observe('SAMPLE')
                 need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
                 facts['readFocusDiagnostic']['phase']='TARGET_FOCUSED'
                 return control,window
-            if sample['focus']!='OTHER_POPUP' or index>=22:break
+            if sample['focus'] not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or index>=22:break
             def guard():
                 again,other,focused=observe('TAB_ENTERED')
                 need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -1784,8 +1819,9 @@ class Driver:
         control,window=captured
         def guard():
             sample,current,focused=self.unpinned_read_sample(bound)
-            need(sample=={'candidate':'ONE','state':'ENABLED','focus':'TARGET'}
-                 and current==control and focused==control,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            need(sample['candidate']=='ONE' and sample['state']=='ENABLED'
+                 and sample['focus'] in ('TARGET','TARGET_CHAIN') and current==control
+                 and focused is not None and any(node==control for node,_ in focused),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             facts['readFocusDiagnostic'].update(phase='RETURN_ENTERED',**sample)
         guard();self.key('Return',window=window,pre_dispatch=guard)
         facts['readFocusDiagnostic']['phase']='RETURN_RETURNED'

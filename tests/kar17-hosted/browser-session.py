@@ -238,11 +238,11 @@ def project_read_focus(value,progress,stage):
     phase=value['phase'];count=value['tabReturned'];candidate=value['candidate'];state=value['state'];focus=value['focus'];n=len(progress)
     if stage not in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') or n<9:return None
     if type(count) is not int or not 0<=count<=22 or phase not in ('SAMPLE','TAB_ENTERED','TAB_RETURNED','TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
-    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','OTHER_POPUP','NONE','AMBIGUOUS','OUTSIDE'):return None
+    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','TARGET_CHAIN','OTHER_POPUP','OTHER_POPUP_CHAIN','POPUP_CONFLICT','NONE','AMBIGUOUS','OUTSIDE'):return None
     if candidate!='ONE' and (state!='NOT_SAMPLED' or focus!='NOT_SAMPLED'):return None
     if state!='ENABLED' and focus!='NOT_SAMPLED':return None
-    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus!='OTHER_POPUP' or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
-    if phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED') and (candidate,state,focus)!=('ONE','ENABLED','TARGET'):return None
+    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
+    if phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('TARGET','TARGET_CHAIN')):return None
     if (n>=11)!=(phase=='RETURN_RETURNED'):return None
     if n==10 and phase not in ('TARGET_FOCUSED','RETURN_ENTERED'):return None
     if n==9 and phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
