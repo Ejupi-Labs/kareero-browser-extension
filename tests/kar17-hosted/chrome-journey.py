@@ -102,6 +102,7 @@ class Driver:
         self.start = process_start(self.pid, scope['profileDir'])
         self.expires = time.monotonic() + 70
         self.popup_uri = None
+        self.application = None
 
     def bound_window(self):
         need(process_start(self.pid, self.scope['profileDir']) == self.start, 'CHROME_IDENTITY_CHANGED')
@@ -142,6 +143,10 @@ class Driver:
         need(desktop is not None and 0 <= desktop.get_child_count() <= 40, 'ACCESSIBILITY_BUS_UNAVAILABLE')
         owned = [app for index in range(desktop.get_child_count())
                  if (app := desktop.get_child_at_index(index)) is not None and app.get_process_id() == self.pid]
+        if self.application is not None:
+            # A native dialog can add another same-process application to the
+            # registry. Never replace the originally bound browser application.
+            owned = [app for app in owned if app == self.application]
         need(len(owned) <= 1, 'CHROME_ACCESSIBILITY_AMBIGUOUS')
         if allow_absent and not owned:
             return None
@@ -154,6 +159,7 @@ class Driver:
         application = self.await_value(lambda: self.roots(allow_absent=True),
                                        'CHROME_ACCESSIBILITY_UNAVAILABLE', seconds=8)
         need(self.bound_window() == window, 'FOREGROUND_CHROME_CHANGED')
+        self.application = application
         return application
 
     def native_rect(self, node):
