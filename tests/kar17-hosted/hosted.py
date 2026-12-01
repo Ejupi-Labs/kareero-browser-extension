@@ -34,7 +34,8 @@ MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0
 PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
-    'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
+    'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
+    'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
     'browser-session.py': 'be9df3a93161bb14051b2c2ee37d163ecbcc19f3f559de3d950a22cdf554d895',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
@@ -561,13 +562,17 @@ def main(args):
              and stat.S_IMODE(info.st_mode) == 0o2710, 'SCOPE_SETUP_UNAVAILABLE', unknown=True)
         scope_identity = (info.st_dev, info.st_ino)
         for leaf in ('relay.py', 'browser-namespace.sh', 'browser-session.py', 'fixture-evidence.py',
-                     'chrome-journey.py', 'cgroup-launch.sh', 'netns-forward.py'):
+                     'chrome-journey.py', 'cgroup-launch.sh', 'netns-forward.py', 'chrome-dbus-daemon.sh'):
             target = scope / leaf
+            mode = 0o755 if leaf == 'chrome-dbus-daemon.sh' else 0o644
             fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write((BASE / leaf).read_bytes())
-            os.chmod(target, 0o644)
-            need(file_hash(target) == PINS[leaf], 'SCOPE_SOURCE_MISMATCH')
+            os.chmod(target, mode)
+            info = target.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                 and stat.S_IMODE(info.st_mode) == mode and file_hash(target) == PINS[leaf],
+                 'SCOPE_SOURCE_MISMATCH')
         for path, mode in ((scope / 'browser-home', '00700'), (scope / 'extension', '00500'), (scope / 'extension/icons', '00500')):
             run(['/usr/bin/install', '-d', '-o', str(uid), '-g', str(gid), '-m', mode, str(path)],
                 'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
