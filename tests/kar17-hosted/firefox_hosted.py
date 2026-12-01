@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 import firefox_identity
 import firefox_runtime
@@ -285,6 +286,66 @@ def project_diagnostic(value):
     return {'markers':dict(value['markers']),'receipt':value['receipt']}
 
 
+def cgroup_sample(path,identity):
+    """Read only the owned cgroup's bounded populated state, preserving uncertainty."""
+    try:
+        before=path.lstat()
+        if not stat.S_ISDIR(before.st_mode) or (before.st_dev,before.st_ino)!=identity:
+            return 'IDENTITY_CHANGED'
+        fd=os.open(path/'cgroup.events',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as leaf:raw=leaf.read(4097)
+        after=path.lstat()
+        if not stat.S_ISDIR(after.st_mode) or (after.st_dev,after.st_ino)!=identity:
+            return 'IDENTITY_CHANGED'
+        if len(raw)>4096:return 'UNAVAILABLE'
+        rows=[line.split() for line in raw.splitlines()]
+        if any(len(row)!=2 for row in rows):return 'UNAVAILABLE'
+        populated=[row[1] for row in rows if row[0]==b'populated']
+        if populated==[b'0']:return 'EMPTY'
+        if populated==[b'1']:return 'POPULATED'
+    except (OSError,ValueError):pass
+    return 'UNAVAILABLE'
+
+
+def bounded_uid_sample(uid,timeout):
+    try:
+        code,output=common.run(['/usr/bin/python3','-B',str(BASE/'scope-probe.py'),'--uid-empty',str(uid)],
+                               'UID_SCAN_UNAVAILABLE',privileged=True,output=True,timeout=timeout,
+                               accepted=(0,1,2),with_status=True)
+        data=json.loads(output);expected={0:'UID_EMPTY',1:'UID_PRESENT',2:'UID_SCAN_UNAVAILABLE'}
+        if type(data) is dict and data=={'outcome':expected[code]}:return expected[code]
+    except (common.Stop,ValueError,UnicodeError,KeyError,TypeError):pass
+    return 'UID_SCAN_UNAVAILABLE'
+
+
+def settle_family(path,identity,uid,*,seconds=20):
+    """Resample without signals; each UID scan fits inside the remaining budget."""
+    deadline=time.monotonic()+seconds
+    last={'outcome':'TIMED_OUT','cgroup':'NOT_SAMPLED','uid':'NOT_SAMPLED'}
+    while True:
+        last['uid']='NOT_SAMPLED'
+        first=cgroup_sample(path,identity);last['cgroup']=first
+        if first=='IDENTITY_CHANGED':last['outcome']='IDENTITY_CHANGED';return last
+        if first=='UNAVAILABLE':last['outcome']='UNAVAILABLE'
+        elif first=='POPULATED':last['outcome']='TIMED_OUT'
+        elif first=='EMPTY':
+            remaining=deadline-time.monotonic()
+            # Reserve seven seconds for the privileged helper's bounded cleanup.
+            if remaining<15:return last
+            last['uid']=bounded_uid_sample(uid,min(15,remaining-7))
+            after=cgroup_sample(path,identity);last['cgroup']=after
+            if after=='IDENTITY_CHANGED':last['outcome']='IDENTITY_CHANGED';return last
+            if after=='UNAVAILABLE' or last['uid']=='UID_SCAN_UNAVAILABLE':last['outcome']='UNAVAILABLE'
+            elif after=='EMPTY' and last['uid']=='UID_EMPTY' and time.monotonic()<=deadline:
+                last['outcome']='SETTLED';return last
+            else:last['outcome']='TIMED_OUT'
+        else:
+            last['cgroup']='UNAVAILABLE';last['outcome']='UNAVAILABLE'
+        remaining=deadline-time.monotonic()
+        if remaining<=0:return last
+        time.sleep(min(.2,remaining))
+
+
 def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed):
     session = facts.get('session')
     return (facts.get('stage')=='POSTFLIGHT' and type(session) is dict
@@ -294,6 +355,7 @@ def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, bro
             and facts.get('sessionDiagnostic')=={'markers':{k:'PRESENT' for k in ('daemonEntered','daemonExec','pythonEntered','receiptWritten')},'receipt':'VALID'}
             and facts.get('firefoxPackage')=='EXACT_DEB_EXECUTABLE_BOUND' and facts.get('firefoxArchive')=='EXACT_DEB_REINSTALLED' and facts.get('wrapperStage')=='DBUS_START'
             and facts.get('wrapperExit')=='EXIT_ZERO' and facts.get('privateForwarding') in ('ALREADY_DISABLED','CHANGED_TO_DISABLED')
+            and facts.get('familySettlement')=={'outcome':'SETTLED','cgroup':'EMPTY','uid':'UID_EMPTY'}
             and session_terminal and scope_joined and scope_rechecked
             and browser_closed and fixture_closed and facts.get('cgroupCleanup')=='CLOSED'
             and facts.get('browserCleanup')=='CGROUP_AND_UID_EMPTY' and facts.get('xpiCustody')=='EXACT_PACKAGE_BEFORE_AFTER'
@@ -461,7 +523,8 @@ def main(args):
             if forwarding is not None:facts['privateForwarding']=forwarding
             common.need(stage=='DBUS_START' and wrapper_error=='SESSION_RECEIPT_MISSING'
                         and forwarding in ('ALREADY_DISABLED','CHANGED_TO_DISABLED'), 'WRAPPER_OUTPUT_UNAVAILABLE')
-        common.need(common.cgroup_empty(cgroup,cgroup_identity) and common.uid_empty(uid),'BROWSER_FAMILY_UNAVAILABLE',unknown=True)
+        settlement=settle_family(cgroup,cgroup_identity,uid);facts['familySettlement']=settlement
+        common.need(settlement['outcome']=='SETTLED','BROWSER_FAMILY_UNAVAILABLE',unknown=True)
         browser_closed=True;facts['browserCleanup']='CGROUP_AND_UID_EMPTY'
         try:
             common.need(code_inventory(scope,gid)==code_before,'FIREFOX_CODE_CUSTODY_UNAVAILABLE')
