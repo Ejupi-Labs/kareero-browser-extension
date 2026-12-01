@@ -57,6 +57,29 @@ DRIVER_REASONS={'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNA
 INSTALL_PROGRESS=('SELECTED_DEBUG_BOUND','CHOOSER_BOUND','XPI_TEXT_EXACT','CHOOSER_RETURN_DISPATCHED',
                   'ORIGINAL_PARENT_FOREGROUND_BOUND','TEMPORARY_CARD_BOUND')
 
+CARD_DIAGNOSTIC_ENUMS = {
+    'anchor': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'heading': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'pane': {'UNOBSERVED','QUALIFIED','AMBIGUOUS'},
+    'list': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'card': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'extensionId': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','MATCH','MISMATCH'},
+    'location': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','MATCH','MISMATCH'},
+    'uuid': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','VALID','MISMATCH'},
+    'manifest': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','VALUE_ASSOCIATED','MATCH','MISMATCH'},
+    'installError': {'UNOBSERVED','VISIBLE','AMBIGUOUS'},
+}
+
+def project_card_diagnostic(value):
+    if type(value) is not dict or set(value)!=set(CARD_DIAGNOSTIC_ENUMS):return None
+    if any(type(value[key]) is not str or value[key] not in choices for key,choices in CARD_DIAGNOSTIC_ENUMS.items()):return None
+    if value['list']!='UNIQUE' and value['card']!='UNOBSERVED':return None
+    if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
+    if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
+    if value['manifest'] in ('MATCH','MISMATCH') and value['uuid']!='VALID':return None
+    return dict(value)
+
+
 def qualified_install_progress(value,stage):
     progress=value.get('installProgress')
     if type(progress) is not str or progress not in INSTALL_PROGRESS:return None
@@ -95,6 +118,10 @@ def project_session(value):
     if type(driver.get('reason')) is str and driver['reason'] in DRIVER_REASONS:out['driverReason']=driver['reason']
     progress=qualified_install_progress(driver,out['stage'])
     if progress is not None:out['installProgress']=progress
+    if (driver.get('outcome')=='INCOMPLETE' and out['stage']=='TEMPORARY_INSTALL'
+            and progress=='ORIGINAL_PARENT_FOREGROUND_BOUND' and driver.get('reason')=='TEMPORARY_CARD_UNAVAILABLE'):
+        diagnostic=project_card_diagnostic(driver.get('cardDiagnostic'))
+        if diagnostic is not None:out['cardDiagnostic']=diagnostic
     if progress=='TEMPORARY_CARD_BOUND':
         for key,item in FACTS.items():
             if driver.get(key)==item:out[key]=item
@@ -161,8 +188,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '2a5a38efc9c020ad14bde53735f44c77edb0567ec28529dad11aa004b337cda1',
-    'firefox-journey.py': '3965f902f983b133eb5ba6abff8244f849de1789accffcde6ae570498430eeb9',
+    'firefox_session.py': '28777a527c2ecb9b16dcaa591a93302c80f92ff5300dea6b16e82407752097dd',
+    'firefox-journey.py': 'd6b5298e57d3c29ba85ff0e953e35f8c9c3a7dbc1fee03ee0c01d0a27ffab164',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',

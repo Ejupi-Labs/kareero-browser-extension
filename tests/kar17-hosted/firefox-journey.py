@@ -585,6 +585,154 @@ class Driver:
                               'uuid':uuid, 'manifestUrl':manifest, 'temporary':True})
         return cards
 
+    def temporary_card_diagnostic(self, document):
+        # All values are fixed enums; raw labels, paths, IDs and error details
+        # are used only for local comparisons and are never returned.
+        result = {'anchor':'UNOBSERVED', 'heading':'UNOBSERVED', 'pane':'UNOBSERVED', 'list':'UNOBSERVED', 'card':'UNOBSERVED',
+                  'extensionId':'UNOBSERVED', 'location':'UNOBSERVED', 'uuid':'UNOBSERVED',
+                  'manifest':'UNOBSERVED', 'installError':'UNOBSERVED'}
+        role = self.ax.Role
+        section_roles = {getattr(role, name) for name in ('SECTION','PANEL','GROUPING') if hasattr(role,name)}
+        header_roles = {getattr(role, name) for name in ('HEADING','LABEL','TEXT','STATIC','TOGGLE_BUTTON') if hasattr(role,name)}
+        list_role = getattr(role, 'LIST', None)
+        def attrs(node):
+            try:
+                value=node.get_attributes()
+                return value if type(value) is dict else {}
+            except Exception: return {}
+        def summary_role(node):
+            return (node.get_role() in {getattr(role, name) for name in ('HEADING','TOGGLE_BUTTON') if hasattr(role,name)}
+                    or (node.get_role() in header_roles and attrs(node).get('tag') == 'summary'))
+        def error_observation(container):
+            errors=[]
+            for n in self.nodes(container):
+                if not self.shown(n): continue
+                a=attrs(n)
+                if a.get('tag') != 'aside' or 'qa-tmp-extension-install-error' not in (a.get('class') or '').split(): continue
+                fixed='There was an error during the temporary add-on installation.'
+                summaries=[]
+                static_roles={getattr(role, name) for name in ('TEXT','STATIC') if hasattr(role,name)}
+                for p in self.nodes(n):
+                    if not self.shown(p) or attrs(p).get('tag') != 'p': continue
+                    if 'technical-text' in (attrs(p).get('class') or '').split(): continue
+                    direct_name = p.get_name() == fixed
+                    child_name = any(child != p and self.shown(child) and child.get_role() in static_roles
+                                     and child.get_name() == fixed for child in self.nodes(p))
+                    if direct_name or child_name: summaries.append(p)
+                if len(summaries) != 1: continue
+                for parent in self.ancestors(n.get_parent()):
+                    if parent == container or parent == document: break
+                    if parent.get_role() not in section_roles: continue
+                    if len(self.matching({'Load Temporary Add-on…'}, {role.PUSH_BUTTON}, root=parent)) == 1:
+                        errors.append(n)
+                    break
+            return 'VISIBLE' if len(errors) == 1 else 'AMBIGUOUS' if len(errors) > 1 else 'UNOBSERVED'
+        nodes = [n for n in self.nodes(document) if self.shown(n)]
+        anchors = [n for n in nodes if attrs(n).get('id') == 'debug-target-pane-temporaryExtension']
+        anchor = None
+        if len(anchors) == 1: result['anchor'] = 'UNIQUE'
+        elif len(anchors) > 1: result['anchor'] = 'AMBIGUOUS'
+        if list_role is None: return result
+        headers = [n for n in nodes if summary_role(n) and
+                   re.fullmatch(r'Temporary Extensions \([0-9]+\)', n.get_name() or '')]
+        if len(headers) == 1: result['heading'] = 'UNIQUE'
+        elif len(headers) > 1: result['heading'] = 'AMBIGUOUS'
+
+        # Observe the legacy summary topology independently of the source ID.
+        pane = headers[0].get_parent() if len(headers) == 1 else None
+        legacy_lists = []
+        if pane is not None and pane != document and pane.get_role() in section_roles:
+            pane_nodes = [n for n in self.nodes(pane) if self.shown(n)]
+            all_lists = [n for n in pane_nodes if n.get_role() == list_role]
+            list_members = [child for listing in all_lists for child in self.nodes(listing)]
+            outside = [n for n in pane_nodes if n != headers[0] and n != pane and n not in list_members]
+            if any(summary_role(n) and re.fullmatch(r'.*Extensions \([0-9]+\)', n.get_name() or '') for n in outside):
+                result['pane'] = 'AMBIGUOUS'
+            else:
+                result['pane'] = 'QUALIFIED'
+                def nearest_section(node):
+                    for parent in self.ancestors(node.get_parent()):
+                        if parent == document: break
+                        if parent.get_role() in section_roles: return parent
+                    return None
+                legacy_lists = [n for n in pane_nodes if n.get_role() == list_role and nearest_section(n) == pane]
+
+        target_list = None
+        if len(anchors) == 1:
+            candidate = anchors[0]
+            # The exact source div must be a closed, bounded branch. Unknown
+            # attributes or any descendant ID make ownership unprovable here.
+            if candidate != document and attrs(candidate).get('tag') == 'div':
+                branch = list(self.nodes(candidate))
+                closed = True
+                for node in branch:
+                    try: a = node.get_attributes()
+                    except Exception: closed = False; break
+                    if type(a) is not dict or (node != candidate and a.get('id')):
+                        closed = False; break
+                if closed:
+                    anchor = candidate
+                    result['installError'] = error_observation(anchor)
+                    count = anchor.get_child_count()
+                    need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+                    lists = [n for i in range(count) if (n := anchor.get_child_at_index(i)) is not None
+                             and self.shown(n) and n.get_role() == list_role]
+                    if len(lists) > 1: result['list'] = 'AMBIGUOUS'
+                    elif len(lists) == 1: target_list = lists[0]
+        elif not anchors and result['pane'] == 'QUALIFIED':
+            result['installError'] = error_observation(pane)
+            if len(legacy_lists) > 1: result['list'] = 'AMBIGUOUS'
+            elif len(legacy_lists) == 1: target_list = legacy_lists[0]
+        if target_list is None: return result
+        result['list'] = 'UNIQUE'
+        count=target_list.get_child_count()
+        need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+        items=[target_list.get_child_at_index(i) for i in range(count)]
+        items=[n for n in items if n is not None and self.shown(n) and n.get_role() == role.LIST_ITEM]
+        targets=[]
+        for item in items:
+            names=[n for n in self.nodes(item) if self.shown(n) and
+                   'debug-target-item__name' in (attrs(n).get('class') or '').split() and
+                   n.get_name() == identity.EXTENSION_NAME]
+            if len(names) == 1: targets.append(item)
+            elif len(names) > 1:
+                result['card']='AMBIGUOUS'; return result
+        if not targets: return result
+        if len(targets) != 1:
+            result['card']='AMBIGUOUS'; return result
+        result['card']='UNIQUE'; item=targets[0]
+        labels={'extensionId':'Extension ID','location':'Location','uuid':'Internal UUID','manifest':'Manifest URL'}
+        item_nodes=[n for n in self.nodes(item) if self.shown(n)]
+        private_values={}
+        for key,label in labels.items():
+            found=[n for n in item_nodes if n.get_name() == label]
+            if len(found)>1: result[key]='AMBIGUOUS'; continue
+            if not found: continue
+            result[key]='LABEL_ONLY'; term=found[0]; pair=term.get_parent()
+            if pair is None or attrs(term).get('tag') != 'dt': continue
+            count=pair.get_child_count()
+            need(0 <= count <= 512, 'ACCESSIBILITY_TREE_UNAVAILABLE')
+            direct=[n for i in range(count) if (n := pair.get_child_at_index(i)) is not None and self.shown(n)]
+            terms=[n for n in direct if attrs(n).get('tag') == 'dt']
+            values=[n for n in direct if attrs(n).get('tag') == 'dd']
+            if len(direct) != 2 or len(terms) != 1 or terms[0] != term or len(values) != 1: continue
+            leaves=[n.get_name() for n in self.nodes(values[0]) if self.shown(n) and n.get_child_count()==0 and n.get_name()]
+            if len(leaves) != 1: continue
+            value=leaves[0]
+            if len(value)>4096: continue
+            private_values[key]=value
+            result[key]='VALUE_ASSOCIATED'
+        if 'extensionId' in private_values:
+            result['extensionId']='MATCH' if private_values['extensionId'] == identity.EXTENSION_ID else 'MISMATCH'
+        if 'location' in private_values:
+            result['location']='MATCH' if private_values['location'] == self.scope['xpiPath'] else 'MISMATCH'
+        uuid=private_values.get('uuid')
+        valid_uuid=bool(uuid and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', uuid))
+        if uuid is not None: result['uuid']='VALID' if valid_uuid else 'MISMATCH'
+        if 'manifest' in private_values and valid_uuid:
+            result['manifest']='MATCH' if private_values['manifest'] == 'moz-extension://' + uuid + '/manifest.json' else 'MISMATCH'
+        return result
+
     def debugging(self):
         window = self.bound_window()
         candidates = []
@@ -888,14 +1036,28 @@ class Driver:
                 return None
             last_issue = 'TEMPORARY_CARD_UNAVAILABLE'
             candidates = self.card_candidates(observed)
-            if not candidates: return None
-            value = select_card(candidates, self.scope['xpiPath'])
-            try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+            if candidates:
+                value = select_card(candidates, self.scope['xpiPath'])
+                try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+                except Stop as exc:
+                    if str(exc) not in pending: raise
+                    last_issue = str(exc)
+                    return None
+                return value
+            diagnostic = None
+            try: diagnostic = self.temporary_card_diagnostic(observed)
             except Stop as exc:
-                if str(exc) not in pending: raise
-                last_issue = str(exc)
-                return None
-            return value
+                if str(exc) == 'JOURNEY_DEADLINE': raise
+            except Exception: pass
+            if diagnostic is not None:
+                try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+                except Stop as exc:
+                    if str(exc) not in pending: raise
+                    last_issue = str(exc)
+                    return None
+                callback = getattr(self, 'card_diagnostic', None)
+                if callback is not None: callback(diagnostic)
+            return None
         try: return self.await_value(card, 'TEMPORARY_CARD_UNAVAILABLE', seconds=seconds)
         except Stop as exc:
             if str(exc) == 'TEMPORARY_CARD_UNAVAILABLE' and last_issue != str(exc):
@@ -973,6 +1135,7 @@ class Driver:
 def run(scope, ax, facts, driver_type=Driver):
     driver = driver_type(scope, ax)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
+    driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
     facts['stage'] = 'TEMPORARY_INSTALL'
     uuid = driver.install(); driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
     facts['packageChannel'] = 'ABOUT_DEBUGGING_TEMPORARY_XPI'

@@ -112,6 +112,29 @@ def host_absent(home):
 INSTALL_PROGRESS=('SELECTED_DEBUG_BOUND','CHOOSER_BOUND','XPI_TEXT_EXACT','CHOOSER_RETURN_DISPATCHED',
                   'ORIGINAL_PARENT_FOREGROUND_BOUND','TEMPORARY_CARD_BOUND')
 
+CARD_DIAGNOSTIC_ENUMS = {
+    'anchor': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'heading': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'pane': {'UNOBSERVED','QUALIFIED','AMBIGUOUS'},
+    'list': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'card': {'UNOBSERVED','UNIQUE','AMBIGUOUS'},
+    'extensionId': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','MATCH','MISMATCH'},
+    'location': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','MATCH','MISMATCH'},
+    'uuid': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','VALID','MISMATCH'},
+    'manifest': {'UNOBSERVED','LABEL_ONLY','AMBIGUOUS','VALUE_ASSOCIATED','MATCH','MISMATCH'},
+    'installError': {'UNOBSERVED','VISIBLE','AMBIGUOUS'},
+}
+
+def project_card_diagnostic(value):
+    if type(value) is not dict or set(value)!=set(CARD_DIAGNOSTIC_ENUMS):return None
+    if any(type(value[key]) is not str or value[key] not in choices for key,choices in CARD_DIAGNOSTIC_ENUMS.items()):return None
+    if value['list']!='UNIQUE' and value['card']!='UNOBSERVED':return None
+    if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
+    if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
+    if value['manifest'] in ('MATCH','MISMATCH') and value['uuid']!='VALID':return None
+    return dict(value)
+
+
 def qualified_install_progress(value,stage):
     progress=value.get('installProgress')
     if type(progress) is not str or progress not in INSTALL_PROGRESS:return None
@@ -145,6 +168,10 @@ def project_driver(value):
     else:
         reason=value.get('reason')
         result['reason']=reason if type(reason) is str and reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    if (value.get('outcome')=='INCOMPLETE' and value['stage']=='TEMPORARY_INSTALL'
+            and progress=='ORIGINAL_PARENT_FOREGROUND_BOUND' and value.get('reason')=='TEMPORARY_CARD_UNAVAILABLE'):
+        diagnostic=project_card_diagnostic(value.get('cardDiagnostic'))
+        if diagnostic is not None:result['cardDiagnostic']=diagnostic
     for key in ('popupNativeWidth','popupNativeHeight'):
         if progress=='TEMPORARY_CARD_BOUND' and type(value.get(key)) is int and 0<value[key]<=8192:
             result[key]=value[key]
