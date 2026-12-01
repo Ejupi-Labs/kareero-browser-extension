@@ -189,6 +189,23 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+def project_menu_snapshot(value):
+    keys={'phase','menu','primary','sameWindow','focus'}
+    if type(value) is not dict or set(value)!=keys or value.get('phase')!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':
+        return None
+    if value.get('menu') not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):
+        return None
+    if value['menu']!='ONE':
+        return dict(value) if all(value.get(k)=='NOT_SAMPLED' for k in ('primary','sameWindow','focus')) else None
+    if value.get('primary') not in ('ONE','ZERO','MULTIPLE'):
+        return None
+    if value['primary']!='ONE':
+        return dict(value) if value.get('sameWindow')=='NOT_SAMPLED' and value.get('focus')=='NOT_SAMPLED' else None
+    if value.get('sameWindow') not in ('MATCHED','NOT_MATCHED') or value.get('focus') not in ('FOCUSED','NOT_FOCUSED'):
+        return None
+    return dict(value)
+
+
 def public_driver(result):
     """Project only bounded fixed labels; extension IDs and private paths stay local."""
     if not isinstance(result, dict) or result.get('schema') != 'kar17-chrome-journey-v1':
@@ -213,6 +230,9 @@ def public_driver(result):
     else:
         reason = result.get('reason')
         output['reason'] = reason if reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    snapshot = project_menu_snapshot(result.get('menuSnapshot'))
+    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE') and snapshot is not None:
+        output['menuSnapshot'] = snapshot
     toolbar_step = result.get('toolbarStep')
     if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
             and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',

@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'f3161eab33e73a39237d801ab4b60f0201afcc2917f5b0e9df4a18039a2422af',
+    'browser-session.py': '0aa204204b4f9cb51975c919208c0068872b85b8c4ab9dfef583de45af265cdc',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'b8dcbcbbf2190f0d7b2914639a66c201c924672f6115993158bdf5ef43fc62fa',
+    'chrome-journey.py': 'c6fa64f86762e6a72ac15b8f33f606e3afc7592df693efc95e9e4ff353391747',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -417,6 +417,23 @@ def renderer_observation(code, result):
     return {}
 
 
+def project_menu_snapshot(value):
+    keys={'phase','menu','primary','sameWindow','focus'}
+    if type(value) is not dict or set(value)!=keys or value.get('phase')!='AFTER_MENU_RETURN_BEFORE_TRAVERSAL':
+        return None
+    if value.get('menu') not in ('ONE','ZERO','MULTIPLE','UNAVAILABLE'):
+        return None
+    if value['menu']!='ONE':
+        return dict(value) if all(value.get(k)=='NOT_SAMPLED' for k in ('primary','sameWindow','focus')) else None
+    if value.get('primary') not in ('ONE','ZERO','MULTIPLE'):
+        return None
+    if value['primary']!='ONE':
+        return dict(value) if value.get('sameWindow')=='NOT_SAMPLED' and value.get('focus')=='NOT_SAMPLED' else None
+    if value.get('sameWindow') not in ('MATCHED','NOT_MATCHED') or value.get('focus') not in ('FOCUSED','NOT_FOCUSED'):
+        return None
+    return dict(value)
+
+
 def public_session(data):
     if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
@@ -446,6 +463,9 @@ def public_session(data):
                           ('preview', 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'), ('secondEscape', 'LISTING_CONTEXT_OBSERVED')):
         if journey.get(key) == expected:
             output[key] = expected
+    snapshot = project_menu_snapshot(journey.get('menuSnapshot'))
+    if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE') and snapshot is not None:
+        output['menuSnapshot'] = snapshot
     toolbar_step = journey.get('toolbarStep')
     if (stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE')
             and toolbar_step in ('TOOLBAR_ENTRY_FOCUS', 'EXTENSIONS_MENU_ACTION_FOCUS',

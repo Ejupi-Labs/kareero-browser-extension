@@ -306,7 +306,7 @@ class Driver:
                     found.append(node)
         return found
 
-    def matches_window(self, node, window):
+    def matches_window(self, node, window, *, allow_alert=False):
         geometry = native(['getwindowgeometry', '--shell', window])
         fields = {}
         for line in geometry.splitlines():
@@ -315,6 +315,7 @@ class Driver:
         need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'} and
              fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
         roles = {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG}
+        if allow_alert: roles.add(self.ax.Role.ALERT)
         for parent in self.ancestors(node):
             if (parent.get_role() not in roles or not self.shown(parent) or
                     not parent.get_state_set().contains(self.ax.StateType.ACTIVE)):
@@ -365,6 +366,50 @@ class Driver:
                 return True
         return False
 
+    def menu_snapshot(self):
+        """Brief passive observation after Return, before menu traversal."""
+        deadline=min(time.monotonic()+1.2,self.expires-.25)
+        while True:
+            sample=self._menu_sample()
+            if sample['menu'] in ('ONE','MULTIPLE'):return sample
+            remaining=deadline-time.monotonic()
+            if remaining<=0:return sample
+            time.sleep(min(.15,remaining))
+
+    def _menu_sample(self):
+        window=self.bound_window()
+        base={'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'ZERO','primary':'NOT_SAMPLED',
+              'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+        try:
+            menus=[]
+            for node in self.nodes(self.roots()):
+                if (node.get_role() not in (self.ax.Role.DIALOG,self.ax.Role.MENU,self.ax.Role.ALERT) or not self.shown(node)
+                        or self.document_ancestor(node) is not None):
+                    continue
+                manage=self.matching({'Manage extensions','Manage Extensions'},{self.ax.Role.PUSH_BUTTON},root=node)
+                if (len(manage)==1 and self.document_ancestor(manage[0]) is None
+                        and self.matches_window(manage[0],window,allow_alert=True)):
+                    menus.append(node)
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            if len(menus)!=1:
+                base['menu']='MULTIPLE' if len(menus)>1 else 'ZERO';return base
+            base['menu']='ONE'
+            primary=[item for item in self.matching(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON},root=menus[0])
+                     if self.document_ancestor(item) is None]
+            base['primary']='ONE' if len(primary)==1 else ('MULTIPLE' if len(primary)>1 else 'ZERO')
+            if len(primary)==1:
+                base['sameWindow']='MATCHED' if self.matches_window(primary[0],window,allow_alert=True) else 'NOT_MATCHED'
+                base['focus']='FOCUSED' if primary[0].get_state_set().contains(self.ax.StateType.FOCUSED) else 'NOT_FOCUSED'
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            return base
+        except Stop as exc:
+            if str(exc) not in ('NATIVE_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
+                raise
+            # A failed optional geometry read is not a positive observation.
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            return {'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'UNAVAILABLE','primary':'NOT_SAMPLED',
+                    'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
 
@@ -378,6 +423,7 @@ class Driver:
         self.activate_selected(entry, names, roles)
         if was_menu:
             facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
+            facts['menuSnapshot'] = self.menu_snapshot()
             menu_roles = {self.ax.Role.PUSH_BUTTON}
             extension = self.focus(EXTENSION_MENU_NAMES, menu_roles)
             self.activate_selected(extension, EXTENSION_MENU_NAMES, menu_roles, extension_menu=True)
