@@ -52,7 +52,7 @@ DRIVER_REASONS={'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNA
     'TEMPORARY_CARD_RECHECK_UNAVAILABLE',
     'CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
  'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
- 'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY',
+ 'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_SETTLEMENT_TIMEOUT','POINTER_PREVIEW_ONLY',
     'POINTER_XRES_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_PATH_CHANGED',
  'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
  'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
@@ -191,6 +191,32 @@ def project_pointer_gate(value,stage,reason,progress):
     return dict(value)
 
 
+def project_pointer_menu(value,stage,reason,progress):
+    # This is a fixed diagnostic, never a successful action or popup witness.
+    if type(value) is not dict or set(value)!={'panel','stage'}:return None
+    if stage!='FIRST_TOOLBAR_OPEN' or progress not in ('EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','PRIMARY_CLICK_RETURNED'):return None
+    panel=value.get('panel');target=value.get('stage')
+    if panel not in ('SHOWN','UNCONFIRMED') or target not in ('ACTION_UNAVAILABLE','SCOPE_MISMATCH','SOURCE_UNAVAILABLE','STATE_UNAVAILABLE','GEOMETRY_UNAVAILABLE','AX_NATIVE_UNAVAILABLE','TARGET_REBIND_UNAVAILABLE','READY'):return None
+    allowed=('POINTER_SETTLEMENT_TIMEOUT','POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
+             'POINTER_AX_UNAVAILABLE','POINTER_HIT_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE',
+             'POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED',
+             'NATIVE_INPUT_UNAVAILABLE','JOURNEY_DEADLINE','FOREGROUND_FIREFOX_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED',
+             'FIREFOX_IDENTITY_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','XPI_UNAVAILABLE','PROFILE_UUID_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','HOSTED_INTERACTION_UNAVAILABLE')
+    if type(reason) is not str or reason not in allowed:return None
+    if target=='READY' and panel!='UNCONFIRMED':return None
+    if target!='READY' and reason not in ('POINTER_SETTLEMENT_TIMEOUT','POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
+            'POINTER_AX_UNAVAILABLE','POINTER_HIT_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE',
+            'POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED'):return None
+    if reason=='TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE' and (progress!='PRIMARY_CLICK_RETURNED' or target!='READY'):return None
+    if reason=='POINTER_SETTLEMENT_TIMEOUT' and (progress!='EXTENSIONS_CLICK_RETURNED' or target=='TARGET_REBIND_UNAVAILABLE'):return None
+    if progress=='PRIMARY_CLICK_RETURNED' and target!='READY':return None
+    if progress=='PRIMARY_BOUND' and target not in ('READY','AX_NATIVE_UNAVAILABLE','GEOMETRY_UNAVAILABLE','TARGET_REBIND_UNAVAILABLE'):return None
+    if target=='TARGET_REBIND_UNAVAILABLE' and (progress not in ('EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND') or reason not in ('POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE')):return None
+    if target in ('ACTION_UNAVAILABLE','SCOPE_MISMATCH','SOURCE_UNAVAILABLE','STATE_UNAVAILABLE') and progress!='EXTENSIONS_CLICK_RETURNED':return None
+    if reason.startswith('POINTER_XRES_') and target not in ('READY','AX_NATIVE_UNAVAILABLE'):return None
+    return dict(value)
+
+
 def pointer_progress_valid(value,stage,origin):
     if value.get('inputVariant')!='POINTER' or value.get('outcome')!='INCOMPLETE':return False
     if any(k in value for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
@@ -202,6 +228,8 @@ def pointer_progress_valid(value,stage,origin):
         if gate is None or gate['phase']!='READY' or gate['xres']!='OWNED':return False
     if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and n!=0:return False
     if stage=='FIRST_TOOLBAR_OPEN' and n>6:return False
+    if stage=='FIRST_TOOLBAR_OPEN' and n>=4 and value.get('reason') in ('POINTER_TARGET_UNAVAILABLE','POINTER_HIT_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE','POINTER_SETTLEMENT_TIMEOUT','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED'):return False
+    if value.get('reason')=='POINTER_SETTLEMENT_TIMEOUT' and (stage!='FIRST_TOOLBAR_OPEN' or progress!='EXTENSIONS_CLICK_RETURNED'):return False
     if stage=='POINTER_READ' and n<6:return False
     if stage not in ('TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','POINTER_READ'):return False
     if (origin=='NAMED_POPUP_MATCH')!=(n>=5):return False
@@ -344,6 +372,9 @@ def project_session(value):
                 if key in driver:out[key]=driver[key]
             gate=project_pointer_gate(driver.get('pointerGateDiagnostic'),out['stage'],driver.get('reason'),driver.get('pointerProgress'))
             if gate is not None:out['pointerGateDiagnostic']=gate
+            if driver.get('outcome')=='INCOMPLETE':
+                menu=project_pointer_menu(driver.get('pointerMenuDiagnostic'),out['stage'],driver.get('reason'),driver.get('pointerProgress'))
+                if menu is not None:out['pointerMenuDiagnostic']=menu
     progress=qualified_install_progress(driver,out['stage'])
     if progress is not None:out['installProgress']=progress
     chooser=driver.get('chooserProgress')
@@ -422,8 +453,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '7faf640351203310a7bd0a9bbd02f7dc58555bc4e354e3b5d8fbc55ee4686ff5',
-    'firefox-journey.py': 'bace6e21e298aeee51fa5376fd7b354df70fb5dd78c36abd09b6d88950d52a94',
+    'firefox_session.py': 'feaaffa0327af95390acbc6b3c7757faeef806eab6ab2eb5032a35dd178eaac2',
+    'firefox-journey.py': '3b68ddc298656cde7ef3459d4aa72aa3087be77733d7b9893fe2a84148ad8936',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',

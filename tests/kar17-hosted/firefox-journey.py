@@ -2108,10 +2108,13 @@ class Driver:
         if kind in ('EXTENSIONS','PRIMARY'):
             roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
             names={'Extensions'} if kind=='EXTENSIONS' else {identity.EXTENSION_NAME}
+            if kind=='PRIMARY':self._primary_stage='ACTION_UNAVAILABLE'
             found=self.matching(names,roles)
             need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
+            if kind=='PRIMARY':self._primary_stage='SCOPE_MISMATCH'
             need(self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
             if kind=='PRIMARY':need(primary_action(node.get_name()) and self.chrome_panel(node),'POINTER_TARGET_UNAVAILABLE')
+            if kind=='PRIMARY':self._primary_stage='SOURCE_UNAVAILABLE'
             self.chrome_source(node,kind=='PRIMARY')
         elif kind=='READ':
             need(bound is not None and bound[1]==window and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -2119,11 +2122,13 @@ class Driver:
             need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0]
             need(self.document_ancestor(node)==bound[0] and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
         else:raise Stop('POINTER_TARGET_UNAVAILABLE')
+        if kind=='PRIMARY':self._primary_stage='STATE_UNAVAILABLE'
         need(hasattr(self.ax,'StateType') and hasattr(self.ax.StateType,'SENSITIVE') and hasattr(self.ax.StateType,'ENABLED'),'POINTER_AX_UNAVAILABLE')
         state=node.get_state_set()
         need(state is not None and state.contains(self.ax.StateType.SENSITIVE) and state.contains(self.ax.StateType.ENABLED),'POINTER_TARGET_UNAVAILABLE')
         diag=getattr(self,'_pointer_gate_diagnostic',None) if kind=='EXTENSIONS' else None
         if diag is not None:self._pointer_gate_target=(node,window);diag['phase']='TARGET_BOX'
+        if kind=='PRIMARY':self._primary_stage='GEOMETRY_UNAVAILABLE'
         r=self.rect(node);box=(r.x,r.y,r.width,r.height);client=address_client_geometry(window)
         if diag is not None:
             self._pointer_gate_geometry=(box,client)
@@ -2136,6 +2141,7 @@ class Driver:
         need(w>=4 and h>=4 and cx<=x and cy<=y and x+w<=cx+cw and y+h<=cy+ch,'POINTER_HIT_UNAVAILABLE')
         if diag is not None:diag['phase']='AX_HIT'
         point=(x+w//2,y+h//2)
+        if kind=='PRIMARY':self._primary_stage='AX_NATIVE_UNAVAILABLE'
         path=[];frame=None
         for entry in self.ancestors(node):
             need(self.shown(entry),'POINTER_AX_UNAVAILABLE');path.append(entry)
@@ -2153,13 +2159,16 @@ class Driver:
             index=path.index(hit);need(index<current_index,'POINTER_AX_UNAVAILABLE')
             current=hit;current_index=index
         need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+        if kind=='PRIMARY':self._primary_stage='READY'
         return (node,window,box,client,tuple(path),point)
 
-    def pointer_click(self, kind, bound=None):
+    def pointer_click(self, kind, bound=None, expected_snapshot=None):
         diagnostic={'phase':'TARGET_BOX','box':'UNAVAILABLE','point':'UNAVAILABLE','mask':'UNAVAILABLE','topology':'UNAVAILABLE','xres':'UNAVAILABLE'} if kind=='EXTENSIONS' else None
         self._pointer_gate_diagnostic=diagnostic;self._pointer_gate_target=None;self._pointer_gate_geometry=None;published=False
         try:
-            snapshot=self.pointer_target(kind,bound);node,window,box,client,ancestors,(x,y)=snapshot
+            snapshot=self.pointer_target(kind,bound)
+            if expected_snapshot is not None:need(snapshot==expected_snapshot,'POINTER_TARGET_UNAVAILABLE')
+            node,window,box,client,ancestors,(x,y)=snapshot
             need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
             need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
             if diagnostic is not None:diagnostic['phase']='NATIVE_OPEN'
@@ -2202,13 +2211,123 @@ class Driver:
         callback=getattr(self,'pointer_progress',None)
         if callback is not None:callback(value)
 
+    def pointer_menu_scope(self):
+        self.assert_pointer_listing()
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        self.assert_pointer_listing()
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+
+    def observed_extensions_panel(self,deadline=None):
+        # Absence from the AX tree is not evidence that the panel is closed.
+        try:
+            candidates=[];pending=[self.roots()];total=0
+            while pending:
+                need(time.monotonic()<self.expires and (deadline is None or time.monotonic()<deadline),'JOURNEY_DEADLINE')
+                node=pending.pop();total+=1;count=node.get_child_count()
+                need(total<=MAX_NODES and type(count) is int and 0<=count<=512,'ACCESSIBILITY_TREE_UNAVAILABLE')
+                attrs=node.get_attributes()
+                need(type(attrs) is dict,'ACCESSIBILITY_TREE_UNAVAILABLE')
+                if attrs.get('id')=='unified-extensions-panel' and self.shown(node):candidates.append(node)
+                for index in range(count):
+                    child=node.get_child_at_index(index)
+                    need(child is not None,'ACCESSIBILITY_TREE_UNAVAILABLE')
+                    pending.append(child)
+            if (len(candidates)==1 and self.document_ancestor(candidates[0]) is None and
+                self.matches_window(candidates[0],self.expected_window)):
+                return 'SHOWN'
+        except Exception:pass
+        return 'UNCONFIRMED'
+
+    def publish_pointer_menu(self,stage,*,required_scope=False,deadline=None):
+        callback=getattr(self,'pointer_menu_evidence',None)
+        if callback is None and not required_scope:return
+        allowed={'ACTION_UNAVAILABLE','SCOPE_MISMATCH','SOURCE_UNAVAILABLE','STATE_UNAVAILABLE',
+                 'GEOMETRY_UNAVAILABLE','AX_NATIVE_UNAVAILABLE','TARGET_REBIND_UNAVAILABLE','READY'}
+        def timely():
+            if deadline is not None:need(time.monotonic()<deadline,'POINTER_SETTLEMENT_TIMEOUT')
+        try:
+            timely();self.pointer_menu_scope();timely()
+            # A ready action is independently bound; avoid a whole-tree scan on
+            # the success path. Unconfirmed does not mean the panel is closed.
+            panel='UNCONFIRMED' if required_scope else self.observed_extensions_panel(deadline)
+            timely();self.pointer_menu_scope();timely()
+        except Exception:
+            if required_scope:raise
+            return
+        if callback is not None:
+            try:callback({'panel':panel,'stage':stage if stage in allowed else 'AX_NATIVE_UNAVAILABLE'})
+            except Exception:pass
+        if required_scope:timely()
+
+    def settle_pointer_primary(self,deadline=None):
+        # One trigger already returned; observe only and never retry input.
+        if deadline is None:deadline=min(time.monotonic()+3.0,self.expires)
+        retry={'POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
+               'POINTER_AX_UNAVAILABLE','POINTER_HIT_UNAVAILABLE',
+               'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE'}
+        last='POINTER_TARGET_UNAVAILABLE';last_stage=None
+        def timely():
+            if time.monotonic()<deadline:return
+            # Diagnostic only: a previously negative sample must already have
+            # passed its post-observation scope check. A separate bounded scan
+            # must rebind the same scope before and after; it cannot progress.
+            if last_stage is not None:
+                try:self.publish_pointer_menu(last_stage,deadline=min(time.monotonic()+1.0,self.expires))
+                except Exception:pass
+            raise Stop('POINTER_SETTLEMENT_TIMEOUT')
+        for attempt in range(16):
+            timely()
+            self.pointer_menu_scope()
+            timely()
+            self._primary_stage='ACTION_UNAVAILABLE'
+            try:
+                snapshot=self.pointer_target('PRIMARY')
+            except Stop as exc:
+                last=str(exc)
+                if last not in retry:raise
+                timely()
+                self.pointer_menu_scope()
+                timely()
+                last_stage=self._primary_stage
+                if attempt==15:
+                    self.publish_pointer_menu(last_stage,deadline=deadline)
+                    raise
+                time.sleep(min(.15,max(0,deadline-time.monotonic())))
+                continue
+            # A later positive supersedes an earlier negative observation.
+            last_stage=None
+            timely()
+            self.pointer_menu_scope()
+            timely()
+            # A failed required rebind is terminal, even if diagnostics are optional.
+            self.publish_pointer_menu('READY',required_scope=True,deadline=deadline)
+            timely()
+            return snapshot
+        raise Stop(last)
+
     def pointer_open_popup(self):
         need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
         need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
         need(not self.documents(self.popup_uri),'POPUP_PREEXISTING_UNAVAILABLE')
         self.pointer_click('EXTENSIONS')
-        self.pointer_click('PRIMARY')
+        deadline=min(time.monotonic()+3.0,self.expires)
+        candidate=self.settle_pointer_primary(deadline)
+        need(time.monotonic()<deadline,'POINTER_SETTLEMENT_TIMEOUT')
+        try:
+            self.pointer_click('PRIMARY',expected_snapshot=candidate)
+        except Stop as exc:
+            reason=str(exc)
+            if reason in {'POINTER_TARGET_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE'}:
+                self.publish_pointer_menu('TARGET_REBIND_UNAVAILABLE')
+            elif reason in {'POINTER_HIT_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE'}:
+                self.publish_pointer_menu('GEOMETRY_UNAVAILABLE' if self._primary_stage=='GEOMETRY_UNAVAILABLE' else 'AX_NATIVE_UNAVAILABLE')
+            elif reason in {'POINTER_AX_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE',
+                            'POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED'}:
+                self.publish_pointer_menu('AX_NATIVE_UNAVAILABLE')
+            raise
         observed=self.await_value(self.popup,'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
         need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_profile_uuid()==self.expected_uuid and self.popup()==observed,'PROFILE_UUID_UNAVAILABLE')
@@ -2263,6 +2382,7 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     driver = driver_type(scope, ax)
     driver.pointer_progress=lambda value: facts.__setitem__('pointerProgress',value)
     driver.pointer_gate_evidence=lambda value: facts.__setitem__('pointerGateDiagnostic',value)
+    driver.pointer_menu_evidence=lambda value: facts.__setitem__('pointerMenuDiagnostic',value)
     driver.popup_phase='FIRST'
     driver.popup_progress=lambda value: facts.__setitem__('firstPopupProgress' if driver.popup_phase=='FIRST' else 'reopenPopupProgress',value)
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
@@ -2371,7 +2491,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
-    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
+    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE','POINTER_SETTLEMENT_TIMEOUT','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
 
