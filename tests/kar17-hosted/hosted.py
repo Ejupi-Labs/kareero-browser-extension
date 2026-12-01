@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '1d74220ed768b8928df521115278cb8b12c153ed340a9fd4a267b67afb1403b6',
+    'browser-session.py': 'da05a96dbf62f6074cbb8399803d6f85d1c2eac6e478a418e522a076ee65a7b1',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '799a2479f44aa05979aa903dfa374fbcdc7bccddabc172760fb8e4d95762435f',
+    'chrome-journey.py': '0f7547310161ca708d9c1dee4daa1754acdba5efa32f199ca216a3edc8aca529',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -421,6 +421,16 @@ def renderer_observation(code, result):
     return {}
 
 
+def project_post_key_drift(value):
+    keys={'comparison','heading','popupGeometry','clientGeometry'}
+    if type(value) is not dict or set(value)!=keys:return None
+    if value['comparison'] not in ('FIRST','SECOND'):return None
+    fields=('heading','popupGeometry','clientGeometry')
+    if any(type(value[k]) is not str or value[k] not in ('MATCHED','CHANGED') for k in fields):return None
+    if 'CHANGED' not in (value[k] for k in fields):return None
+    return dict(value)
+
+
 def project_excerpt_observation(value):
     if type(value) is not dict or set(value)!={'heading','paragraph','geometry','content'} or any(type(v) is not str for v in value.values()):return None
     if value['heading'] not in ('UNOBSERVED','OBSERVED','AMBIGUOUS','UNAVAILABLE'):return None
@@ -592,6 +602,11 @@ def public_session(data):
             if ((binding=='MATCHED' and focus in ('SAME_SHOWING','SAME_NOT_SHOWING','UNAVAILABLE','DIFFERENT','AMBIGUOUS'))
                     or (binding in ('UNAVAILABLE','CHANGED') and focus=='NOT_SAMPLED')):
                 output['postKeyBinding']=binding;output['postKeyFocus']=focus
+                if (stage=='POINTER_READ_PREVIEW' and journey.get('outcome')=='INCOMPLETE'
+                        and journey.get('reason')=='POST_KEY_BINDING_CHANGED' and binding=='CHANGED'
+                        and focus=='NOT_SAMPLED' and output.get('keyScope')=={'phase':'COMPLETE','result':'MATCHED'}):
+                    drift=project_post_key_drift(journey.get('postKeyDrift'))
+                    if drift is not None:output['postKeyDrift']=drift
         attempt=journey.get('previewScrollAttempt');phase=journey.get('previewScrollPhase')
         if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','POST_KEY_BINDING','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase

@@ -193,6 +193,16 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+def project_post_key_drift(value):
+    keys={'comparison','heading','popupGeometry','clientGeometry'}
+    if type(value) is not dict or set(value)!=keys:return None
+    if value['comparison'] not in ('FIRST','SECOND'):return None
+    fields=('heading','popupGeometry','clientGeometry')
+    if any(type(value[k]) is not str or value[k] not in ('MATCHED','CHANGED') for k in fields):return None
+    if 'CHANGED' not in (value[k] for k in fields):return None
+    return dict(value)
+
+
 def project_excerpt_observation(value):
     if type(value) is not dict or set(value)!={'heading','paragraph','geometry','content'} or any(type(v) is not str for v in value.values()):return None
     if value['heading'] not in ('UNOBSERVED','OBSERVED','AMBIGUOUS','UNAVAILABLE'):return None
@@ -372,6 +382,11 @@ def public_driver(result):
             if ((binding=='MATCHED' and focus in ('SAME_SHOWING','SAME_NOT_SHOWING','UNAVAILABLE','DIFFERENT','AMBIGUOUS'))
                     or (binding in ('UNAVAILABLE','CHANGED') and focus=='NOT_SAMPLED')):
                 output['postKeyBinding']=binding;output['postKeyFocus']=focus
+                if (stage=='POINTER_READ_PREVIEW' and result.get('outcome')=='INCOMPLETE'
+                        and result.get('reason')=='POST_KEY_BINDING_CHANGED' and binding=='CHANGED'
+                        and focus=='NOT_SAMPLED' and output.get('keyScope')=={'phase':'COMPLETE','result':'MATCHED'}):
+                    drift=project_post_key_drift(result.get('postKeyDrift'))
+                    if drift is not None:output['postKeyDrift']=drift
         attempt=result.get('previewScrollAttempt');phase=result.get('previewScrollPhase')
         if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','POST_KEY_BINDING','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase

@@ -1236,6 +1236,15 @@ class Driver:
         deadline=min(self.expires,time.monotonic()+seconds)
         facts['previewScrollPhase']='POST_KEY_BINDING'
         facts['postKeyBinding']='UNAVAILABLE';facts['postKeyFocus']='NOT_SAMPLED'
+        def changed(observed,comparison):
+            facts['postKeyBinding']='CHANGED';facts['postKeyFocus']='NOT_SAMPLED'
+            if (type(baseline) is tuple and type(observed) is tuple
+                    and len(baseline)==len(observed)==4 and baseline[0]==observed[0]):
+                facts['postKeyDrift']={'comparison':comparison,
+                    'heading':'MATCHED' if baseline[1]==observed[1] else 'CHANGED',
+                    'popupGeometry':'MATCHED' if baseline[2]==observed[2] else 'CHANGED',
+                    'clientGeometry':'MATCHED' if baseline[3]==observed[3] else 'CHANGED'}
+            raise Stop('POST_KEY_BINDING_CHANGED')
         while time.monotonic()<deadline:
             try:current=self.key_scroll_scope(bound,deadline)
             except Stop as exc:
@@ -1245,7 +1254,7 @@ class Driver:
             if current is None:
                 time.sleep(min(.1,max(0,deadline-time.monotonic())));continue
             if current!=baseline:
-                facts['postKeyBinding']='CHANGED';raise Stop('POST_KEY_BINDING_CHANGED')
+                changed(current,'FIRST')
             facts['postKeyBinding']='MATCHED';focused=[]
             try:
                 for node in self.nodes(document):
@@ -1273,7 +1282,7 @@ class Driver:
                 facts['postKeyBinding']='UNAVAILABLE';facts['postKeyFocus']='NOT_SAMPLED'
                 time.sleep(min(.1,max(0,deadline-time.monotonic())));continue
             if after!=baseline:
-                facts['postKeyBinding']='CHANGED';facts['postKeyFocus']='NOT_SAMPLED';raise Stop('POST_KEY_BINDING_CHANGED')
+                changed(after,'SECOND')
             facts['postKeyFocus']=classification
             if classification!='UNAVAILABLE':return classification
             time.sleep(min(.1,max(0,deadline-time.monotonic())))
