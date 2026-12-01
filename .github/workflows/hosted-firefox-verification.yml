@@ -1,4 +1,4 @@
-name: KAR-17 isolated Firefox verification
+name: Isolated Firefox verification
 
 on:
   push:
@@ -17,4 +17,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Run one scoped Firefox attempt
-        run: python3 -B tests/kar17-hosted/firefox_hosted.py --run-owned
+        run: python3 -B tests/browser-qualification/firefox_hosted.py --run-owned

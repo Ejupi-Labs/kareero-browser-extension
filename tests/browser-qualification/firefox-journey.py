@@ -2592,7 +2592,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
 
 
 def main(argv):
-    facts = {'schema':'kar17-firefox-journey-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
+    facts = {'schema':'firefox-popup-journey-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
              'compact':'NOT_MEASURED','cssViewport':'NOT_MEASURED','paintedFocus':'NOT_MEASURED',
              'unsupported':'NOT_RUN','denial':'NOT_RUN'}
     try:

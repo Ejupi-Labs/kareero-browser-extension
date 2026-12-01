@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one public Story 1 package and, if necessary, normalize ZIP host metadata."""
+"""Verify one public listing-preview package and, if necessary, normalize ZIP host metadata."""
 import hashlib
 import io
 import json
@@ -116,7 +116,7 @@ def run(engine):
 
 
 def main(argv):
-    facts = {'schema': 'kar17-story1-package-evidence-v1', 'outcome': 'INCOMPLETE'}
+    facts = {'schema': 'listing-preview-package-evidence-v1', 'outcome': 'INCOMPLETE'}
     if len(argv) != 1 or argv[0] not in PACKAGES:
         facts['reason'] = 'EXPLICIT_ENGINE_REQUIRED'
     elif sys.platform != 'linux':

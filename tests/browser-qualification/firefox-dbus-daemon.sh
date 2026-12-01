@@ -2,8 +2,8 @@
 # Draft Firefox-only dbus-run-session daemon shim; not installed or invoked.
 set -euo pipefail
 export PATH=/usr/bin:/bin
-[[ "$(id -u)" != 0 && "${KAR17_SCOPE_DIR:-}" =~ ^/run/kar17-hosted-[0-9a-f]{32}$ ]] || exit 20
-[[ "${HOME:-}" == "$KAR17_SCOPE_DIR/browser-home" && -d "$HOME" && ! -L "$HOME" ]] || exit 20
+[[ "$(id -u)" != 0 && "${BROWSER_QUALIFICATION_SCOPE_DIR:-}" =~ ^/run/browser-scope-[0-9a-f]{32}$ ]] || exit 20
+[[ "${HOME:-}" == "$BROWSER_QUALIFICATION_SCOPE_DIR/browser-home" && -d "$HOME" && ! -L "$HOME" ]] || exit 20
 # Fixed private markers are diagnostic only and never carry process data.
 umask 077
 (set -o noclobber; printf '%s\n' DAEMON_ENTERED > "$HOME/firefox-daemon-entered") || exit 20

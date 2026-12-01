@@ -32,15 +32,15 @@ CHROME_SHA = '6c7439981240ba7fb05c3534b4aa3ea3104ce388f300c2bbdf66884f8c554098'
 CHROME_SIZE = 142083448
 MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0'
 PINS = {
-    'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
-    'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
+    'fixture-owner.py': '650ae0cd5007f25dc12e5a39a7c2c4b129ed72b341a320a071f0f365dc167f24',
+    'relay.py': '79b8225990a2332b79085ab97cef8a2905740748027096cfee503fcd1e85c871',
     'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
     'browser-session.py': 'a55a1b2d17ad5a79b62831138d1c76e1231815148923d2ff6dbc8595b48f1da1',
-    'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
-    'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
+    'fixture-evidence.py': 'f87feded69133651473f61ee9115fd2b0a9f50e7a896bdf7d9a6338f161bfbda',
+    'package-evidence.py': 'cc4f07f1578937dea0d20a86d890025d3bfae4d407e37c60e9a47a1bf21c144b',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
-    'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'scope-probe.py': '2ee8f5d9b0fbd5574a87da8cfd35dc315c6e0b42f748e36c34c9514659a1f5af',
+    'netns-forward.py': 'c4defb4b7cb37fe654381cc56d1b3d23268071342c1bb50ccc8b76423bb265eb',
+    'scope-probe.py': 'd1e29d3135b73e528fe0a72e24f2197e2eb731317770a0d9e8fc85cd6dd64b2e',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
@@ -354,16 +354,16 @@ def parse_wrapper_output(raw):
     index = 0
     while index < len(lines):
         line = lines[index]
-        if count < len(WRAPPER_STAGES) and line == ('KAR17_STAGE:' + WRAPPER_STAGES[count]).encode('ascii'):
+        if count < len(WRAPPER_STAGES) and line == ('BROWSER_QUALIFICATION_STAGE:' + WRAPPER_STAGES[count]).encode('ascii'):
             if WRAPPER_STAGES[count] == 'WORKDIR' and forwarding not in success:
                 break
             count += 1
             index += 1
             continue
         if (count and WRAPPER_STAGES[count - 1] == 'FORWARDING' and forwarding is None
-                and line.startswith(b'KAR17_FORWARD:')):
+                and line.startswith(b'BROWSER_QUALIFICATION_FORWARD:')):
             try:
-                candidate = line[len(b'KAR17_FORWARD:'):].decode('ascii')
+                candidate = line[len(b'BROWSER_QUALIFICATION_FORWARD:'):].decode('ascii')
             except UnicodeError:
                 break
             if candidate not in success | failure:
@@ -384,7 +384,7 @@ def parse_wrapper_output(raw):
         data = json.loads(rest[0])
     except (ValueError, UnicodeError):
         return stage, 'SESSION_RECEIPT_MALFORMED', None, forwarding
-    if type(data) is not dict or data.get('schema') != 'kar17-chrome-session-v1':
+    if type(data) is not dict or data.get('schema') != 'chrome-browser-session-v1':
         return stage, 'SESSION_RECEIPT_MALFORMED', None, forwarding
     return stage, None, data, forwarding
 
@@ -399,7 +399,7 @@ def host_network_state():
 
 
 def public_session(data):
-    if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
+    if not isinstance(data, dict) or data.get('schema') != 'chrome-browser-session-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
     journey = data.get('journey') if isinstance(data.get('journey'), dict) else {}
     stage = journey.get('stage') if journey.get('stage') in PUBLIC_STAGES else 'PREFLIGHT'
@@ -450,7 +450,7 @@ def public_database(data):
 
 
 def main(args):
-    facts = {'schema': 'kar17-hosted-chrome-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
+    facts = {'schema': 'isolated-chrome-verification-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
              'fixtureCleanup': 'NOT_STARTED', 'browserCleanup': 'NOT_STARTED', 'firefox': 'NOT_RUN'}
     fixture = fixture_module = relay = relay_fd = None
     work = scope = cgroup = None
@@ -480,7 +480,7 @@ def main(args):
         parent = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
         parent_info = parent.stat()
         need(stat.S_ISDIR(parent_info.st_mode) and parent_info.st_uid == os.geteuid(), 'RUNNER_TEMP_UNAVAILABLE')
-        work = Path(tempfile.mkdtemp(prefix='kar17-hosted-work-', dir=parent))
+        work = Path(tempfile.mkdtemp(prefix='chrome-verifier-work-', dir=parent))
         os.chmod(work, 0o700)
         work_identity = (work.stat().st_dev, work.stat().st_ino)
         facts['stage'] = 'PUBLIC_PACKAGE'
@@ -504,7 +504,7 @@ def main(args):
         need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
         facts['gatewayReachability'] = 'HOST_TCP_CONNECTED'
         token = secrets.token_hex(16)
-        account = 'kar17' + token[:16]
+        account = 'preview' + token[:16]
         try:
             pwd.getpwnam(account)
             raise Stop('ACCOUNT_CONFLICT')
@@ -532,7 +532,7 @@ def main(args):
         facts['accountUidScan'] = uid_state
         need(uid_state == 'UID_EMPTY', 'ACCOUNT_UID_CONFLICT' if uid_state == 'UID_PRESENT'
              else 'ACCOUNT_UID_SCAN_UNAVAILABLE', unknown=True)
-        scope = Path('/run') / ('kar17-hosted-' + token)
+        scope = Path('/run') / ('browser-scope-' + token)
         need(not os.path.lexists(scope), 'SCOPE_CONFLICT')
         run(['/usr/bin/install', '-d', '-o', str(os.geteuid()), '-g', str(gid), '-m', '2710', str(scope)],
             'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
@@ -557,16 +557,16 @@ def main(args):
             run(['/usr/bin/install', '-o', str(uid), '-g', str(gid), '-m', '0444', str(temp), str(scope / 'extension' / name)],
                 'SCOPE_SETUP_UNAVAILABLE', privileged=True, timeout=15)
         extension_before = extension_binding(token, uid, gid)
-        cgroup = Path('/sys/fs/cgroup') / ('kar17-' + token)
+        cgroup = Path('/sys/fs/cgroup') / ('browser-qualification-' + token)
         need(Path('/sys/fs/cgroup/cgroup.controllers').is_file() and not os.path.lexists(cgroup), 'CGROUP_UNAVAILABLE')
         run(['/usr/bin/mkdir', str(cgroup)], 'CGROUP_UNAVAILABLE', privileged=True, timeout=15)
         info = cgroup.lstat()
         need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0, 'CGROUP_UNAVAILABLE', unknown=True)
         cgroup_identity = (info.st_dev, info.st_ino)
         need(cgroup_empty(cgroup, cgroup_identity), 'CGROUP_UNAVAILABLE', unknown=True)
-        relay_env = {'PATH': '/usr/bin:/bin', 'KAR17_SCOPE_DIR': str(scope), 'KAR17_HOST_UID': str(os.geteuid()),
-                     'KAR17_BROWSER_UID': str(uid), 'KAR17_BROWSER_GID': str(gid),
-                     'KAR17_GATEWAY_IPV4': fixture.inventory['gatewayEndpoint']['address']}
+        relay_env = {'PATH': '/usr/bin:/bin', 'BROWSER_QUALIFICATION_SCOPE_DIR': str(scope), 'BROWSER_QUALIFICATION_HOST_UID': str(os.geteuid()),
+                     'BROWSER_QUALIFICATION_BROWSER_UID': str(uid), 'BROWSER_QUALIFICATION_BROWSER_GID': str(gid),
+                     'BROWSER_QUALIFICATION_GATEWAY_IPV4': fixture.inventory['gatewayEndpoint']['address']}
         relay = subprocess.Popen([sys.executable, '-B', str(scope / 'relay.py'), 'host'], env=relay_env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
         relay_fd = os.pidfd_open(relay.pid)

@@ -22,11 +22,11 @@ import time
 
 BASE = Path(__file__).resolve().parent
 ASSETS = {
-    'fixture.compose.yml': '9d693843d6e12b098274283c17dd07128ff53b46d0e173b0fe5d42462216988e',
+    'fixture.compose.yml': '24b61f6e3caa3822396b98bbbf1f8ef103a5a54b75b0663075d6b4e3e55f0bfb',
     'fixture-gateway.conf': 'e1ebe3486349bb8b14272e56b9cc0a918d1e042ddb03dbeb0acf4451fc0a3b15',
-    'fixture-bootstrap.sql': '2f312857bd7a81a92c5fff9412294ad9de0bdc36ffe6a5ae0bf18d6fc6fa6e92',
+    'fixture-bootstrap.sql': '7fab5f1d54574129ea4cca174c2ab11b174c74e913e57de27a1c790eeb600ff2',
     'fixture-seed.py': '2f3bba3762795bfb22b02dc1eba8a516ec298a26357f7ed0364129e48d77bfd3',
-    'fixture-config.py': 'ffa1e8bdb14801139f680a0600349b26e9cb2028d91e3661adf1ce24e005fbd2',
+    'fixture-config.py': '69323d8fe07d4e1fb5e4c0640e3636a6ed72a94ef5790bed3884c448c77b1f5c',
 }
 IMAGES = {
     'db': 'docker.io/library/postgres@sha256:a5891b08b971e6763d167887261f5586089a91ca57443437ba73cfbf72ac7776',
@@ -46,8 +46,8 @@ APP_ROLE_SQL = ("SELECT current_user,current_database(),r.rolsuper,r.rolcreatedb
                 "WHERE r.rolname=current_user")
 APP_ROLE_COMMAND = ('PGPASSWORD="$(cat /run/secrets/app_password)" '
                     'PGOPTIONS="-c default_transaction_read_only=on" '
-                    'exec psql -h 127.0.0.1 -U kar17 -d kar17_fixture -Atc "' + APP_ROLE_SQL + '"')
-SQL_READ_COMMAND = "id -u; sha256sum /docker-entrypoint-initdb.d/10-kar17.sql | cut -d ' ' -f1"
+                    'exec psql -h 127.0.0.1 -U listing_fixture_app -d listing_fixture -Atc "' + APP_ROLE_SQL + '"')
+SQL_READ_COMMAND = "id -u; sha256sum /docker-entrypoint-initdb.d/10-listing-fixture.sql | cut -d ' ' -f1"
 
 
 class FixtureUnavailable(Exception):
@@ -232,7 +232,7 @@ def database_observation(items, project, image_modes):
 def allowed_mounts(scope, project, service):
     values = {
         'db': {('volume', project + '_database', '/var/lib/postgresql/data', True),
-               ('bind', str(scope / 'fixture-bootstrap.sql'), '/docker-entrypoint-initdb.d/10-kar17.sql', False),
+               ('bind', str(scope / 'fixture-bootstrap.sql'), '/docker-entrypoint-initdb.d/10-listing-fixture.sql', False),
                ('bind', str(scope / 'runtime' / 'app-password'), '/run/secrets/app_password', False),
                ('bind', str(scope / 'runtime' / 'bootstrap-password'), '/run/secrets/bootstrap_password', False)},
         'app': {('volume', project + '_odoo', '/var/lib/odoo', True),
@@ -293,8 +293,8 @@ class FixtureOwner:
         if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.geteuid():
             raise FixtureUnavailable('FIXTURE_PARENT_UNAVAILABLE')
         self.token = secrets.token_hex(16)
-        self.project = 'kar17' + self.token
-        self.scope = Path(tempfile.mkdtemp(prefix='kar17-fixture-', dir=parent))
+        self.project = 'listing-fixture-' + self.token
+        self.scope = Path(tempfile.mkdtemp(prefix='listing-fixture-', dir=parent))
         os.chmod(self.scope, 0o700)
         self.unknown = False
         self.started = False
@@ -594,9 +594,9 @@ class FixtureOwner:
         while True:
             try:
                 out = self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'postgres', '-Atc',
-                                   "SELECT rolname || ':' || rolsuper || ':' || rolcreatedb || ':' || rolcreaterole FROM pg_roles WHERE rolname='kar17'",
+                                   "SELECT rolname || ':' || rolsuper || ':' || rolcreatedb || ':' || rolcreaterole FROM pg_roles WHERE rolname='listing_fixture_app'",
                                    stage='FIXTURE_ROLE_UNAVAILABLE', timeout=5, read=True)
-                if out.strip() == b'kar17:false:false:false':
+                if out.strip() == b'listing_fixture_app:false:false:false':
                     break
             except FixtureUnavailable as exc:
                 if exc.unknown:
@@ -607,7 +607,7 @@ class FixtureOwner:
         database_anchor = self.database_binding()
         app_role = self.bound_database_read('exec', '-T', 'db', 'sh', '-c', APP_ROLE_COMMAND,
                                             anchor=database_anchor, stage='FIXTURE_APP_ROLE_UNAVAILABLE', timeout=10)
-        if app_role.strip() != b'kar17|kar17_fixture|f|f|f|t':
+        if app_role.strip() != b'listing_fixture_app|listing_fixture|f|f|f|t':
             raise FixtureUnavailable('FIXTURE_APP_ROLE_MISMATCH')
         self.role_observation = 'APP_TCP_READ_MATCHED'
         sql_read = self.bound_database_read('exec', '-T', 'db', 'gosu', 'postgres', 'sh', '-c', SQL_READ_COMMAND,
@@ -616,10 +616,10 @@ class FixtureOwner:
         if sql_read.strip() != expected_sql:
             raise FixtureUnavailable('FIXTURE_SQL_READ_MISMATCH')
         self.sql_read_observation = 'POSTGRES_UID_SQL_READ_MATCHED'
-        self.compose('run', '--rm', '--no-deps', '-T', 'app', 'odoo', '-d', 'kar17_fixture',
+        self.compose('run', '--rm', '--no-deps', '-T', 'app', 'odoo', '-d', 'listing_fixture',
                      '-i', 'website,hr_recruitment,website_hr_recruitment', '--without-demo=all',
                      '--no-http', '--stop-after-init', stage='FIXTURE_INITIALIZE_UNAVAILABLE', timeout=420)
-        out = self.compose('run', '--rm', '--no-deps', '-T', 'app', 'odoo', 'shell', '-d', 'kar17_fixture',
+        out = self.compose('run', '--rm', '--no-deps', '-T', 'app', 'odoo', 'shell', '-d', 'listing_fixture',
                            '--no-http', stage='FIXTURE_SEED_UNAVAILABLE', timeout=180,
                            stdin=self.assets['fixture-seed.py'], read=True)
         if b'SYNTHETIC_SEED_COMMITTED' not in out.splitlines():

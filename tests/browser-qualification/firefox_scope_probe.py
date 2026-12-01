@@ -17,7 +17,7 @@ import firefox_identity
 import firefox_runtime
 
 HERE = Path(__file__).parent
-SPEC = importlib.util.spec_from_file_location('kar17_scope_common', HERE / 'scope-probe.py')
+SPEC = importlib.util.spec_from_file_location('browser_scope_common', HERE / 'scope-probe.py')
 common = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
@@ -116,7 +116,7 @@ def probe(token, uid, phase):
     if (os.geteuid() != 0 or re.fullmatch(r'[0-9a-f]{32}', token) is None
             or type(uid) is not int or uid <= 0 or phase not in ('pre','post')):
         raise ValueError('scope')
-    scope = Path('/run') / ('kar17-hosted-' + token)
+    scope = Path('/run') / ('browser-scope-' + token)
     if owned_home(token,uid) != scope / 'browser-home':
         raise ValueError('home')
     if phase == 'post':
@@ -127,7 +127,7 @@ def probe(token, uid, phase):
     xpi, xpi_id = read_owned(Path(data['xpiPath']), uid, 131072, 0o400)
     if not firefox_identity.approved_xpi(xpi):
         raise ValueError('xpi')
-    group = Path('/sys/fs/cgroup') / ('kar17-' + token)
+    group = Path('/sys/fs/cgroup') / ('browser-qualification-' + token)
     if not group.is_dir() or group.is_symlink():
         raise ValueError('group')
     group_info = group.stat()
@@ -192,7 +192,7 @@ def probe(token, uid, phase):
 def owned_home(token, uid):
     if os.geteuid() != 0 or re.fullmatch(r'[0-9a-f]{32}',token) is None or type(uid) is not int or uid <= 0:
         raise ValueError('scope')
-    scope = Path('/run') / ('kar17-hosted-' + token)
+    scope = Path('/run') / ('browser-scope-' + token)
     home = scope / 'browser-home'
     info = home.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700
@@ -205,7 +205,7 @@ def read_receipt(token, uid):
     home = owned_home(token,uid)
     raw, _ = read_owned(home/'firefox-session-receipt.json',uid,16384,0o600)
     data = json.loads(raw,object_pairs_hook=unique_pairs)
-    if type(data) is not dict or data.get('schema') != 'kar17-firefox-session-v1':
+    if type(data) is not dict or data.get('schema') != 'firefox-browser-session-v1':
         raise ValueError('receipt')
     return {'outcome':'RECEIPT_READ','receipt':data}
 
@@ -225,7 +225,7 @@ def read_diagnostic(token,uid):
     try:
         raw,_=read_owned(home/'firefox-session-receipt.json',uid,16384,0o600)
         value=json.loads(raw,object_pairs_hook=unique_pairs)
-        receipt='VALID' if type(value) is dict and value.get('schema')=='kar17-firefox-session-v1' else 'INVALID'
+        receipt='VALID' if type(value) is dict and value.get('schema')=='firefox-browser-session-v1' else 'INVALID'
     except FileNotFoundError:receipt='MISSING'
     except (OSError,ValueError,TypeError,UnicodeError):receipt='INVALID'
     return {'outcome':'DIAGNOSTIC_READ','markers':markers,'receipt':receipt}

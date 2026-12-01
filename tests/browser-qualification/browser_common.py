@@ -138,7 +138,7 @@ def run_evidence(scope, env):
         data = json.loads(output)
     except (ValueError, UnicodeError):
         raise Stop('FIXTURE_RECEIPT_UNAVAILABLE')
-    need(child.returncode == 0 and data == {'schema': 'kar17-stock-listing-preflight-v1',
+    need(child.returncode == 0 and data == {'schema': 'stock-listing-preflight-v1',
          'scope': 'LOOPBACK_SYNTHETIC_LISTING', 'outcome': 'STOCK_HTML_MATCHED'}, 'FIXTURE_LISTING_UNAVAILABLE')
 
 
@@ -156,7 +156,7 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
 
 def public_driver(result):
     """Project only bounded fixed labels; extension IDs and private paths stay local."""
-    if not isinstance(result, dict) or result.get('schema') != 'kar17-chrome-journey-v1':
+    if not isinstance(result, dict) or result.get('schema') != 'chrome-popup-journey-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
     stage = result.get('stage')
     if stage not in STAGES:
@@ -208,17 +208,17 @@ def stop_owned(child, pidfd):
 
 
 def main():
-    print('KAR17_STAGE:PYTHON_START', flush=True)
-    facts = {'schema': 'kar17-chrome-session-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
+    print('BROWSER_QUALIFICATION_STAGE:PYTHON_START', flush=True)
+    facts = {'schema': 'chrome-browser-session-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
              'cleanup': 'UNKNOWN', 'outerFamily': 'UNMEASURED'}
     children = {}
     root = None
     try:
-        scope = Path(os.environ['KAR17_SCOPE_DIR'])
+        scope = Path(os.environ['BROWSER_QUALIFICATION_SCOPE_DIR'])
         uid, gid = os.geteuid(), os.getegid()
-        need(uid > 0 and uid == int(os.environ['KAR17_BROWSER_UID']) and gid == int(os.environ['KAR17_BROWSER_GID'])
+        need(uid > 0 and uid == int(os.environ['BROWSER_QUALIFICATION_BROWSER_UID']) and gid == int(os.environ['BROWSER_QUALIFICATION_BROWSER_GID'])
              and not (set(os.getgroups()) - {gid}), 'ACCOUNT_UNAVAILABLE')
-        need(re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}', str(scope)) is not None, 'SCOPE_UNAVAILABLE')
+        need(re.fullmatch(r'/run/browser-scope-[0-9a-f]{32}', str(scope)) is not None, 'SCOPE_UNAVAILABLE')
         need(bool(os.environ.get('DBUS_SESSION_BUS_ADDRESS')), 'DBUS_UNAVAILABLE')
         env = dict(os.environ)
         self_fd = os.pidfd_open(os.getpid())
@@ -303,7 +303,7 @@ def main():
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(descriptor, stream, separators=(',', ':'))
         deadline = time.monotonic() + 20
-        while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid):
+        while not outer_attested(scope, int(os.environ['BROWSER_QUALIFICATION_HOST_UID']), gid):
             need(root.poll() is None and time.monotonic() < deadline, 'OUTER_SCOPE_ATTESTATION_UNAVAILABLE')
             time.sleep(.1)
         facts.update(outerBinding='OWNER_SCOPE_VERIFIED', renderer='HOST_NESTED_PID_SECCOMP_2')
@@ -321,7 +321,7 @@ def main():
         with os.fdopen(fd, 'wb') as stream:
             stream.write(b'POST_DRIVER\n')
         deadline = time.monotonic() + 20
-        while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid, 'post'):
+        while not outer_attested(scope, int(os.environ['BROWSER_QUALIFICATION_HOST_UID']), gid, 'post'):
             need(root.poll() is None, 'CHROME_PROCESS_EXITED')
             need(time.monotonic() < deadline, 'RENDERER_RECHECK_UNAVAILABLE')
             time.sleep(.1)

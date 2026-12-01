@@ -9,7 +9,7 @@ services:
     secrets: [bootstrap_password, app_password]
     volumes:
       - database:/var/lib/postgresql/data
-      - ./fixture-bootstrap.sql:/docker-entrypoint-initdb.d/10-kar17.sql:ro
+      - ./fixture-bootstrap.sql:/docker-entrypoint-initdb.d/10-listing-fixture.sql:ro
     networks: [backend]
     healthcheck:
       test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U postgres -d postgres']

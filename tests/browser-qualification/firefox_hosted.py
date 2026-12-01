@@ -14,7 +14,7 @@ import firefox_identity
 import firefox_runtime
 
 BASE=Path(__file__).parent
-SPEC=importlib.util.spec_from_file_location('kar17_hosted_common',BASE/'hosted.py')
+SPEC=importlib.util.spec_from_file_location('hosted_browser_common',BASE/'hosted.py')
 common=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 
@@ -366,7 +366,7 @@ def qualified_install_progress(value,stage):
 
 def project_session(value):
     out={'outcome':'INCOMPLETE','stage':'PREFLIGHT'}
-    if type(value) is not dict or value.get('schema')!='kar17-firefox-session-v1':
+    if type(value) is not dict or value.get('schema')!='firefox-browser-session-v1':
         return out
     if type(value.get('stage')) is str and value['stage'] in ('PREFLIGHT','JOURNEY','HANDOFF'):
         out['sessionStage']=value['stage']
@@ -466,27 +466,27 @@ def prepare_public_source(work):
 
 # Pinned by the final carrier; this draft cannot run until exact review.
 PINS={
-    'hosted.py': '2259f5b560f1c3aa54132d5b231457a888c37926d6fe9e3062638857779c8f88',
-    'scope-probe.py': '2ee8f5d9b0fbd5574a87da8cfd35dc315c6e0b42f748e36c34c9514659a1f5af',
-    'browser_common.py': 'a55a1b2d17ad5a79b62831138d1c76e1231815148923d2ff6dbc8595b48f1da1',
-    'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
-    'fixture.compose.yml': '9d693843d6e12b098274283c17dd07128ff53b46d0e173b0fe5d42462216988e',
+    'hosted.py': '9a3add7b05ce8f0f35ae970250253f1214a09da261f42746a3fc52d05d8a6fd2',
+    'scope-probe.py': 'd1e29d3135b73e528fe0a72e24f2197e2eb731317770a0d9e8fc85cd6dd64b2e',
+    'browser_common.py': '29ed4551dbdd19699aace0674fb7fe5d638e58e0ab55f46c5a45db7b28cd44cb',
+    'fixture-owner.py': '650ae0cd5007f25dc12e5a39a7c2c4b129ed72b341a320a071f0f365dc167f24',
+    'fixture.compose.yml': '24b61f6e3caa3822396b98bbbf1f8ef103a5a54b75b0663075d6b4e3e55f0bfb',
     'fixture-gateway.conf': 'e1ebe3486349bb8b14272e56b9cc0a918d1e042ddb03dbeb0acf4451fc0a3b15',
-    'fixture-bootstrap.sql': '2f312857bd7a81a92c5fff9412294ad9de0bdc36ffe6a5ae0bf18d6fc6fa6e92',
+    'fixture-bootstrap.sql': '7fab5f1d54574129ea4cca174c2ab11b174c74e913e57de27a1c790eeb600ff2',
     'fixture-seed.py': '2f3bba3762795bfb22b02dc1eba8a516ec298a26357f7ed0364129e48d77bfd3',
-    'fixture-config.py': 'ffa1e8bdb14801139f680a0600349b26e9cb2028d91e3661adf1ce24e005fbd2',
-    'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
-    'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
-    'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
-    'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
-    'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '2b3dafe94cbaed9a6fe5895b63694ea3a79e4827da1a79d78c28982932a65f76',
-    'firefox-journey.py': 'cf9476a5ba585bf659f5749171fab380509a894e1ba1a511a1353b1f0cf9558c',
+    'fixture-config.py': '69323d8fe07d4e1fb5e4c0640e3636a6ed72a94ef5790bed3884c448c77b1f5c',
+    'relay.py': '79b8225990a2332b79085ab97cef8a2905740748027096cfee503fcd1e85c871',
+    'fixture-evidence.py': 'f87feded69133651473f61ee9115fd2b0a9f50e7a896bdf7d9a6338f161bfbda',
+    'package-evidence.py': 'cc4f07f1578937dea0d20a86d890025d3bfae4d407e37c60e9a47a1bf21c144b',
+    'netns-forward.py': 'c4defb4b7cb37fe654381cc56d1b3d23268071342c1bb50ccc8b76423bb265eb',
+    'firefox-cgroup-launch.sh': '2bbe99c9be3a657e2fa45be666409d269349556f71fe3ffdf64699d2af41f4ff',
+    'firefox-browser-namespace.sh': 'b815218ed40bfc3d7171ebc1ced576bfac961a1f7888e6a9d92f9d8903c81251',
+    'firefox-dbus-daemon.sh': 'e77924a2ea8e6e177c3472bedec5a9a46560f5cf54d1a4fa0dbb3beed980dd7f',
+    'firefox_session.py': '96b6b7f5644e2fa5659e07e27c385e160e16a61c2fa9d96d45ed479ae79f23fe',
+    'firefox-journey.py': 'ce0bc78a1098d18e55dd370e65b4d3807fb04207e3a3c3dca2b5c48b5d5e674e',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
-    'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
+    'firefox_scope_probe.py': '60237ebf22ca8b37414e63137582356ae6f4ab7c9e75706cacce3e8127b103e9',
 }
 
 
@@ -758,7 +758,7 @@ def main(args):
     import shutil
     import tempfile
     import time
-    facts={'schema':'kar17-hosted-firefox-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
+    facts={'schema':'isolated-firefox-verification-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT',
            'fixtureCleanup':'NOT_STARTED','browserCleanup':'NOT_STARTED','chrome':'NOT_RUN'}
     fixture=fixture_module=relay=relay_fd=None
     work=scope=cgroup=None
@@ -779,7 +779,7 @@ def main(args):
         facts['sourceCommit']=os.environ['GITHUB_SHA'];pinned_inputs()
         parent=Path(os.environ['RUNNER_TEMP']).resolve(strict=True);info=parent.stat()
         common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid(),'RUNNER_TEMP_UNAVAILABLE')
-        work=Path(tempfile.mkdtemp(prefix='kar17-firefox-work-',dir=parent));os.chmod(work,0o700)
+        work=Path(tempfile.mkdtemp(prefix='firefox-verifier-work-',dir=parent));os.chmod(work,0o700)
         work_identity=(work.stat().st_dev,work.stat().st_ino)
         facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
         facts['stage']='FIREFOX_PACKAGE'
@@ -803,7 +803,7 @@ def main(args):
         facts['fixture']='OWNED_PRIVATE_GATEWAY_MATCHED'
         common.need(common.gateway_reachable(fixture.inventory['gatewayEndpoint']),'FIXTURE_GATEWAY_REACHABILITY_UNAVAILABLE')
         common.need(fixture.snapshot()==fixture.inventory,'FIXTURE_REBIND_UNAVAILABLE')
-        facts['gatewayReachability']='HOST_TCP_CONNECTED';token=secrets.token_hex(16);account='kar17'+token[:16]
+        facts['gatewayReachability']='HOST_TCP_CONNECTED';token=secrets.token_hex(16);account='preview'+token[:16]
         try:pwd.getpwnam(account);raise common.Stop('ACCOUNT_CONFLICT')
         except KeyError:pass
         try:grp.getgrnam(account);raise common.Stop('ACCOUNT_CONFLICT')
@@ -820,7 +820,7 @@ def main(args):
                     'ACCOUNT_GROUP_CONFLICT',unknown=True)
         state=common.uid_result(uid);facts['accountUidScan']=state
         common.need(state=='UID_EMPTY','ACCOUNT_UID_CONFLICT' if state=='UID_PRESENT' else 'ACCOUNT_UID_SCAN_UNAVAILABLE',unknown=True)
-        scope=Path('/run')/('kar17-hosted-'+token);common.need(not os.path.lexists(scope),'SCOPE_CONFLICT')
+        scope=Path('/run')/('browser-scope-'+token);common.need(not os.path.lexists(scope),'SCOPE_CONFLICT')
         common.run(['/usr/bin/install','-d','-o',str(os.geteuid()),'-g',str(gid),'-m','2710',str(scope)],
                    'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
         info=scope.lstat();common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.geteuid() and info.st_gid==gid
@@ -849,14 +849,14 @@ def main(args):
                    'SCOPE_SETUP_UNAVAILABLE',privileged=True,timeout=15)
         write_config(scope,gid,package);xpi_before=xpi_result(root_call(token,uid,'--xpi'))
         common.need(xpi_before is not None,'XPI_CUSTODY_UNAVAILABLE')
-        cgroup=Path('/sys/fs/cgroup')/('kar17-'+token)
+        cgroup=Path('/sys/fs/cgroup')/('browser-qualification-'+token)
         common.need(Path('/sys/fs/cgroup/cgroup.controllers').is_file() and not os.path.lexists(cgroup),'CGROUP_UNAVAILABLE')
         common.run(['/usr/bin/mkdir',str(cgroup)],'CGROUP_UNAVAILABLE',privileged=True,timeout=15)
         info=cgroup.lstat();common.need(stat.S_ISDIR(info.st_mode) and info.st_uid==0,'CGROUP_UNAVAILABLE',unknown=True)
         cgroup_identity=(info.st_dev,info.st_ino);common.need(common.cgroup_empty(cgroup,cgroup_identity),'CGROUP_UNAVAILABLE',unknown=True)
-        relay_env={'PATH':'/usr/bin:/bin','KAR17_SCOPE_DIR':str(scope),'KAR17_HOST_UID':str(os.geteuid()),
-                   'KAR17_BROWSER_UID':str(uid),'KAR17_BROWSER_GID':str(gid),
-                   'KAR17_GATEWAY_IPV4':fixture.inventory['gatewayEndpoint']['address']}
+        relay_env={'PATH':'/usr/bin:/bin','BROWSER_QUALIFICATION_SCOPE_DIR':str(scope),'BROWSER_QUALIFICATION_HOST_UID':str(os.geteuid()),
+                   'BROWSER_QUALIFICATION_BROWSER_UID':str(uid),'BROWSER_QUALIFICATION_BROWSER_GID':str(gid),
+                   'BROWSER_QUALIFICATION_GATEWAY_IPV4':fixture.inventory['gatewayEndpoint']['address']}
         relay=subprocess.Popen([sys.executable,'-B',str(scope/'relay.py'),'host'],env=relay_env,stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
         relay_fd=os.pidfd_open(relay.pid);deadline=time.monotonic()+10

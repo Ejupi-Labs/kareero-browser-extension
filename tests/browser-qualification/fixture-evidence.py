@@ -13,7 +13,7 @@ import urllib.request
 LISTING_URL = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
-SCHEMA = 'kar17-stock-listing-preflight-v1'
+SCHEMA = 'stock-listing-preflight-v1'
 MAX_BODY = 2 * 1024 * 1024
 REQUEST_DEADLINE_SECONDS = 8
 CHILD_CODE = "import runpy, sys; runpy.run_path(sys.argv[1])['print_worker_result']()"

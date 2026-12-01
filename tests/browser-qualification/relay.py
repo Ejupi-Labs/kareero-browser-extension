@@ -23,7 +23,7 @@ MAX_BYTES = 16 * 1024 * 1024
 IDLE_SECONDS = 30
 LIFETIME_SECONDS = 180
 SOCKET_NAME = 'ingress.sock'
-SCOPE_NAME = re.compile(r'kar17-hosted-[0-9a-f]{32}\Z')
+SCOPE_NAME = re.compile(r'browser-scope-[0-9a-f]{32}\Z')
 
 
 def scope_path(root, scope, host_uid, browser_gid):
@@ -221,10 +221,10 @@ def main(argv):
     if len(argv) != 2 or argv[1] not in ('host', 'browser'):
         return 2
     try:
-        gateway = os.environ.get('KAR17_GATEWAY_IPV4')
-        asyncio.run(serve(argv[1], '/run', os.environ['KAR17_SCOPE_DIR'],
-                          int(os.environ['KAR17_HOST_UID']), int(os.environ['KAR17_BROWSER_UID']),
-                          int(os.environ['KAR17_BROWSER_GID']), gateway))
+        gateway = os.environ.get('BROWSER_QUALIFICATION_GATEWAY_IPV4')
+        asyncio.run(serve(argv[1], '/run', os.environ['BROWSER_QUALIFICATION_SCOPE_DIR'],
+                          int(os.environ['BROWSER_QUALIFICATION_HOST_UID']), int(os.environ['BROWSER_QUALIFICATION_BROWSER_UID']),
+                          int(os.environ['BROWSER_QUALIFICATION_BROWSER_GID']), gateway))
     except (KeyError, OSError, ValueError):
         return 1
     return 0

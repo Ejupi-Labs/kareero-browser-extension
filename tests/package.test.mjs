@@ -22,7 +22,7 @@ function unzip(bytes) {
   return result;
 }
 test('allowlisted test packages carry exact runtime bytes and minimum manifests', () => {
-  const temporary = mkdtempSync(join(tmpdir(), 'kar17-package-test-'));
+  const temporary = mkdtempSync(join(tmpdir(), 'listing-preview-package-test-'));
   const checked = realpathSync(temporary), parent = realpathSync(tmpdir());
   assert.ok(resolve(checked).startsWith(resolve(parent) + sep));
   try {

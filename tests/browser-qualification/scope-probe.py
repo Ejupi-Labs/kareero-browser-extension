@@ -179,13 +179,13 @@ def only_loopback(pid, *, require_lo=False):
 def probe(token, uid, phase):
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{32}', token) or uid <= 0:
         return fail()
-    group = Path('/sys/fs/cgroup') / ('kar17-' + token)
+    group = Path('/sys/fs/cgroup') / ('browser-qualification-' + token)
     if not group.is_dir() or group.is_symlink():
         return fail()
     members = (group / 'cgroup.procs').read_text(encoding='ascii').splitlines()
     if not members or len(members) > 256 or any(not item.isdecimal() for item in members):
         return fail()
-    scope = Path('/run') / ('kar17-hosted-' + token)
+    scope = Path('/run') / ('browser-scope-' + token)
     if phase not in ('pre', 'post'):
         return fail()
     if phase == 'post':

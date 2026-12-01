@@ -15,8 +15,8 @@ import sys
 import time
 
 def startup_marker(name, content):
-    scope=os.environ.get('KAR17_SCOPE_DIR','')
-    if re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}',scope) is None:
+    scope=os.environ.get('BROWSER_QUALIFICATION_SCOPE_DIR','')
+    if re.fullmatch(r'/run/browser-scope-[0-9a-f]{32}',scope) is None:
         raise ValueError('scope')
     if (name,content) not in (('firefox-python-entered',b'PYTHON_ENTERED\n'),
                               ('firefox-receipt-written',b'RECEIPT_WRITTEN\n')):
@@ -421,7 +421,7 @@ def qualified_install_progress(value,stage):
     return progress
 
 def project_driver(value):
-    if (type(value) is not dict or value.get('schema') != 'kar17-firefox-journey-v1'
+    if (type(value) is not dict or value.get('schema') != 'firefox-popup-journey-v1'
             or type(value.get('stage')) is not str or value['stage'] not in STAGES):
         return {'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
     result={'outcome':'INCOMPLETE','stage':value['stage']}
@@ -533,7 +533,7 @@ def pointer_xres_library_available():
 
 
 def pointer_driver_receipt(code,raw,projected):
-    if code!=1 or type(raw) is not dict or raw.get('schema')!='kar17-firefox-journey-v1' or raw.get('outcome')!='INCOMPLETE' or projected.get('outcome')!='INCOMPLETE':return False
+    if code!=1 or type(raw) is not dict or raw.get('schema')!='firefox-popup-journey-v1' or raw.get('outcome')!='INCOMPLETE' or projected.get('outcome')!='INCOMPLETE':return False
     if any(k in raw for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
     variant=raw.get('inputVariant')
     return variant=='POINTER' or (variant is None and raw.get('stage')=='PREFLIGHT' and not any(k in raw for k in ('pointerProgress','pointerInitialPreview','pointerPreview')))
@@ -585,13 +585,13 @@ def write_receipt(scope, uid, facts):
 
 
 def main():
-    facts={'schema':'kar17-firefox-session-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT','cleanup':'UNKNOWN'}
+    facts={'schema':'firefox-browser-session-v1','outcome':'INCOMPLETE','stage':'PREFLIGHT','cleanup':'UNKNOWN'}
     children={};root=None;scope=None;uid=None
     try:
-        scope=Path(os.environ['KAR17_SCOPE_DIR']); uid,gid=os.geteuid(),os.getegid();host_uid=int(os.environ['KAR17_HOST_UID'])
-        need(uid>0 and uid==int(os.environ['KAR17_BROWSER_UID']) and gid==int(os.environ['KAR17_BROWSER_GID'])
+        scope=Path(os.environ['BROWSER_QUALIFICATION_SCOPE_DIR']); uid,gid=os.geteuid(),os.getegid();host_uid=int(os.environ['BROWSER_QUALIFICATION_HOST_UID'])
+        need(uid>0 and uid==int(os.environ['BROWSER_QUALIFICATION_BROWSER_UID']) and gid==int(os.environ['BROWSER_QUALIFICATION_BROWSER_GID'])
              and not (set(os.getgroups())-{gid}), 'ACCOUNT_UNAVAILABLE')
-        need(re.fullmatch(r'/run/kar17-hosted-[0-9a-f]{32}',str(scope)) is not None,'SCOPE_UNAVAILABLE')
+        need(re.fullmatch(r'/run/browser-scope-[0-9a-f]{32}',str(scope)) is not None,'SCOPE_UNAVAILABLE')
         home=scope/'browser-home'
         need(pointer_library_available(),'POINTER_LIBRARY_UNAVAILABLE')
         facts['pointerLibrary']='LIBX11_LOADED'

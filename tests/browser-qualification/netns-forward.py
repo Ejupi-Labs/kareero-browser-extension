@@ -74,7 +74,7 @@ def main(args):
             return value[:1].decode('ascii')
         result = apply(reference, expected, namespace_id, topology, read_forward,
                        lambda: target.write_text('0\n', encoding='ascii'))
-    print('KAR17_FORWARD:' + result, flush=True)
+    print('BROWSER_QUALIFICATION_FORWARD:' + result, flush=True)
     return 0 if result in ('ALREADY_DISABLED', 'CHANGED_TO_DISABLED') else 23
 
 
