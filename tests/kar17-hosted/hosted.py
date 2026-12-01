@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '3ba013fce721e5cc5a7c2158fedce5277f3923f211c832e47f067ade4a2866e9',
+    'browser-session.py': 'bda8676d5bac2ff5b56beb0305deee50c74fb5b081a8a85a8d714077ee3b1225',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '9584ed02f839bfa4f7b0c79e8181c9298b2c1e571932f0ca3d9b484cc36ea790',
+    'chrome-journey.py': '6aa0c682a5d338a7ec75de53b72b29c2da8a06f37e8c7d8789e22f9c16ceca4d',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -456,7 +456,15 @@ def scroll_evidence_ok(value):
     after=project_preview_observation(value.get('previewAfterScroll'))
     fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     cumulative=value.get('previewCumulative')
-    return (value.get('previewScroll')=='NATIVE_STEP_RETURNED' and before is not None and after is not None
+    methods=value.get('previewScrollMethods');movement=value.get('previewScrollMovement')
+    methods_ok=(type(methods) is list and 0<len(methods)<=4 and methods[0]=='POINTER_WHEEL'
+                and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
+                and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
+                and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
+                     (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
+                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED')))
+    return (methods_ok and before is not None and after is not None
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
             and type(cumulative) is dict and set(cumulative)==fields
@@ -556,18 +564,24 @@ def public_session(data):
         if exact_excerpt_evidence(journey):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(journey.get('excerptMatchObservation'))
+        if journey.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
         attempt=journey.get('previewScrollAttempt');phase=journey.get('previewScrollPhase')
-        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
             if journey.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET'):
                 output['previewPointer']=journey['previewPointer']
-            if journey.get('previewScrollFailure') in ('NATIVE_TIMEOUT','NATIVE_OS_ERROR','NATIVE_COMMAND_UNAVAILABLE','POSITION_UNAVAILABLE','POSITION_NOT_CONFIRMED'):
+            if journey.get('previewScrollFailure') in ('NATIVE_TIMEOUT','NATIVE_OS_ERROR','NATIVE_COMMAND_UNAVAILABLE','POSITION_UNAVAILABLE','POSITION_NOT_CONFIRMED','KEY_FOCUS_UNAVAILABLE'):
                 output['previewScrollFailure']=journey['previewScrollFailure']
             movement=journey.get('previewScrollMovement')
             if (type(movement) is list and 0<len(movement)<=4 and len(movement)<=attempt
                     and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
-                    and journey.get('previewScroll')=='NATIVE_STEP_RETURNED'):
+                    and journey.get('previewScroll') in ('NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED')):
                 output['previewScrollMovement']=list(movement)
+            methods=journey.get('previewScrollMethods')
+            if (type(methods) is list and 0<len(methods)<=4 and len(methods)<=attempt
+                    and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
+                    and methods.count('FOCUSED_PAGE_DOWN')<=1):
+                output['previewScrollMethods']=list(methods)
         for key in ('excerptBeforeScroll','excerptAfterScroll'):
             item=project_excerpt_observation(journey.get(key))
             if item is not None and type(attempt) is int and 1<=attempt<=4:output[key]=item
@@ -580,9 +594,9 @@ def public_session(data):
         before=project_preview_observation(journey.get('previewBeforeScroll'))
         after=project_preview_observation(journey.get('previewAfterScroll'))
         scroll=journey.get('previewScroll')
-        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED'):
+        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED'):
             output['previewBeforeScroll']=before;output['previewScroll']=scroll
-            if scroll=='NATIVE_STEP_RETURNED' and after is not None:
+            if scroll in ('NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED') and after is not None:
                 output['previewAfterScroll']=after
                 cumulative=journey.get('previewCumulative')
                 fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}

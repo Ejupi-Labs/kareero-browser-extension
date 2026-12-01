@@ -228,7 +228,15 @@ def scroll_evidence_ok(value):
     after=project_preview_observation(value.get('previewAfterScroll'))
     fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
     cumulative=value.get('previewCumulative')
-    return (value.get('previewScroll')=='NATIVE_STEP_RETURNED' and before is not None and after is not None
+    methods=value.get('previewScrollMethods');movement=value.get('previewScrollMovement')
+    methods_ok=(type(methods) is list and 0<len(methods)<=4 and methods[0]=='POINTER_WHEEL'
+                and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
+                and methods.count('FOCUSED_PAGE_DOWN')<=1 and type(movement) is list and len(movement)==len(methods)
+                and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                and ((methods[-1]=='POINTER_WHEEL' and value.get('previewScroll')=='NATIVE_STEP_RETURNED') or
+                     (methods[-1]=='FOCUSED_PAGE_DOWN' and value.get('previewScroll')=='NATIVE_KEY_STEP_RETURNED'
+                      and value.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED')))
+    return (methods_ok and before is not None and after is not None
             and before['binding']=='MATCHED' and before['status']=='READY'
             and after['binding']=='MATCHED' and after['status'] in ('READY','NONE_OBSERVED')
             and type(cumulative) is dict and set(cumulative)==fields
@@ -336,18 +344,24 @@ def public_driver(result):
         if exact_excerpt_evidence(result):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(result.get('excerptMatchObservation'))
+        if result.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
         attempt=result.get('previewScrollAttempt');phase=result.get('previewScrollPhase')
-        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','KEY_FOCUS_BINDING','KEY_DISPATCH_ATTEMPTED','KEY_DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
             if result.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET'):
                 output['previewPointer']=result['previewPointer']
-            if result.get('previewScrollFailure') in ('NATIVE_TIMEOUT','NATIVE_OS_ERROR','NATIVE_COMMAND_UNAVAILABLE','POSITION_UNAVAILABLE','POSITION_NOT_CONFIRMED'):
+            if result.get('previewScrollFailure') in ('NATIVE_TIMEOUT','NATIVE_OS_ERROR','NATIVE_COMMAND_UNAVAILABLE','POSITION_UNAVAILABLE','POSITION_NOT_CONFIRMED','KEY_FOCUS_UNAVAILABLE'):
                 output['previewScrollFailure']=result['previewScrollFailure']
             movement=result.get('previewScrollMovement')
             if (type(movement) is list and 0<len(movement)<=4 and len(movement)<=attempt
                     and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
-                    and result.get('previewScroll')=='NATIVE_STEP_RETURNED'):
+                    and result.get('previewScroll') in ('NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED')):
                 output['previewScrollMovement']=list(movement)
+            methods=result.get('previewScrollMethods')
+            if (type(methods) is list and 0<len(methods)<=4 and len(methods)<=attempt
+                    and all(type(item) is str and item in ('POINTER_WHEEL','FOCUSED_PAGE_DOWN') for item in methods)
+                    and methods.count('FOCUSED_PAGE_DOWN')<=1):
+                output['previewScrollMethods']=list(methods)
         for key in ('excerptBeforeScroll','excerptAfterScroll'):
             item=project_excerpt_observation(result.get(key))
             if item is not None and type(attempt) is int and 1<=attempt<=4:output[key]=item
@@ -357,9 +371,9 @@ def public_driver(result):
         before=project_preview_observation(result.get('previewBeforeScroll'))
         after=project_preview_observation(result.get('previewAfterScroll'))
         scroll=result.get('previewScroll')
-        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED'):
+        if before is not None and before['binding']=='MATCHED' and before['status']=='READY' and scroll in ('BOUND_STEP_UNAVAILABLE','NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED'):
             output['previewBeforeScroll']=before;output['previewScroll']=scroll
-            if scroll=='NATIVE_STEP_RETURNED' and after is not None:
+            if scroll in ('NATIVE_STEP_RETURNED','NATIVE_KEY_STEP_RETURNED') and after is not None:
                 output['previewAfterScroll']=after
                 cumulative=result.get('previewCumulative')
                 fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}

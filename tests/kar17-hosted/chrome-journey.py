@@ -1035,6 +1035,41 @@ class Driver:
             raise
         except Exception:return None
 
+    def scroll_focused_popup(self, bound, ready, facts):
+        """One Page Down on an exactly owned, noneditable focused popup target."""
+        document,window=bound
+        def witness():
+            facts['previewScrollPhase']='KEY_FOCUS_BINDING'
+            need(self.pointer_popup_document()==bound and self.bound_window()==window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
+            listing=getattr(self,'scroll_listing',None)
+            need(type(listing) is tuple and len(listing)==2 and listing[1]==window, 'PREVIEW_SCROLL_UNAVAILABLE')
+            matching=[]
+            for candidate in self.shown_documents(LISTING):
+                if not any(candidate==prior for prior in matching):matching.append(candidate)
+            need(len(matching)==1 and matching[0]==listing[0]
+                 and len(self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0]))==1,
+                 'PREVIEW_SCROLL_UNAVAILABLE')
+            focused=[]
+            for node in self.nodes(document):
+                if self.shown(node) and node.get_state_set().contains(self.ax.StateType.FOCUSED) and not any(node==prior for prior in focused):focused.append(node)
+            need(len(focused)==1,'PREVIEW_SCROLL_UNAVAILABLE')
+            node=focused[0];state=node.get_state_set()
+            need(not state.contains(self.ax.StateType.EDITABLE) and state.contains(self.ax.StateType.ENABLED)
+                 and state.contains(self.ax.StateType.SENSITIVE), 'PREVIEW_SCROLL_UNAVAILABLE')
+            is_document=node==document and node.get_role()==self.ax.Role.DOCUMENT_WEB
+            is_button=(node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing'
+                       and self.document_ancestor(node)==document)
+            need(is_document or is_button,'PREVIEW_SCROLL_UNAVAILABLE')
+            need(self.pointer_popup_document()==bound and self.bound_window()==window,'PREVIEW_SCROLL_UNAVAILABLE')
+            return node
+        node=witness()
+        need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+        facts['previewScrollPhase']='KEY_DISPATCH_ATTEMPTED'
+        self.key('Page_Down',window=window)
+        facts['previewScrollPhase']='KEY_DISPATCH_RETURNED'
+        facts['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
+        need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+
     def scroll_owned_popup(self, bound, ready, facts):
         """One wheel step in the same bound popup after a positive component hit."""
         document, window = bound
@@ -1240,6 +1275,9 @@ def run_pointer(scope, ax, facts):
     facts['installedExtensionId']=identifier;facts['packageChannel']='DEVELOPER_LOAD_UNPACKED'
     facts['stage']='OWNED_LISTING';driver.goto(LISTING)
     driver.await_value(driver.listing_title,'OWNED_LISTING_UNAVAILABLE')
+    # The optional key-scroll route can use only this already qualified listing.
+    try:driver.scroll_listing=driver.showing_bound_document(LISTING)
+    except (Stop,AttributeError):driver.scroll_listing=None
     facts['stage']='FIRST_TOOLBAR_OPEN';popup=driver.pointer_open_popup(facts)
     facts['stage']='POINTER_READ_PREVIEW'
     initial=driver.visible_text(popup[0])
@@ -1301,15 +1339,32 @@ def run_pointer(scope, ax, facts):
             def ready():
                 if driver.pointer_popup_document() != popup:return False
                 observed = preview_observation(driver.visible_text(popup[0]))
-                return preview_state['ready'] and observed['status'] in ('READY','NONE_OBSERVED') and driver.pointer_popup_document() == popup
+                current_excerpt=driver.visible_excerpt(popup)
+                return (preview_state['ready'] and observed['status'] in ('READY','NONE_OBSERVED')
+                        and current_excerpt['content'] not in ('EMPTY_FALLBACK','EMPTY','MISMATCH')
+                        and driver.pointer_popup_document() == popup)
             marker_before=driver.scroll_marker(popup)
+            method='POINTER_WHEEL'
             try:
                 driver.scroll_owned_popup(popup, ready, facts)
             except Stop as scroll_error:
                 if str(scroll_error) != 'PREVIEW_SCROLL_UNAVAILABLE':raise
-                if preview_state['scrolls']==0:facts['previewScroll'] = 'BOUND_STEP_UNAVAILABLE'
-                raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
-            facts['previewScroll'] = 'NATIVE_STEP_RETURNED'
+                # The sole fallback is before any second wheel dispatch, after a
+                # positive position read, with a freshly joined safe focus.
+                if (preview_state['scrolls']>0 and facts.get('previewScrollPhase')=='HIT_TEST'
+                        and facts.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET')
+                        and 'previewScrollFailure' not in facts and not preview_state.get('keyboardUsed',False)):
+                    method='FOCUSED_PAGE_DOWN';preview_state['keyboardUsed']=True
+                    try:driver.scroll_focused_popup(popup,ready,facts)
+                    except Stop as key_error:
+                        if str(key_error)!='PREVIEW_SCROLL_UNAVAILABLE':raise
+                        facts['previewScrollFailure']='KEY_FOCUS_UNAVAILABLE'
+                        raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from key_error
+                else:
+                    if preview_state['scrolls']==0:facts['previewScroll'] = 'BOUND_STEP_UNAVAILABLE'
+                    raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
+            facts['previewScroll'] = 'NATIVE_STEP_RETURNED' if method=='POINTER_WHEEL' else 'NATIVE_KEY_STEP_RETURNED'
+            facts.setdefault('previewScrollMethods',[]).append(method)
             preview_state['scrolls'] += 1
             facts['previewScrollPhase']='MOVEMENT_OBSERVATION'
             marker_after=driver.scroll_marker(popup)
