@@ -193,6 +193,10 @@ def outer_attested(scope, host_uid, browser_gid, phase='pre'):
         return False
 
 
+POINTER_PREVIEW_FIELDS=('previewObservation','previewReady','excerptObservation','excerptEvidence','excerptMatchObservation','previewScroll','previewBeforeScroll','previewAfterScroll','previewCumulative','previewScrollMethods','previewScrollMovement','previewScrollAttempt','previewScrollPhase','previewKeyScroll','postKeyBinding','postKeyFocus','previewPointer','previewScrollFailure','excerptBeforeScroll','excerptAfterScroll','keyScope','postKeyDrift')
+
+KEYBOARD_READ_FIELDS=('readFocusDiagnostic','keyboardPreviewObservation','keyboardPreviewBefore','keyboardExcerptObservation','keyboardExcerptEvidence','keyboardPreviewCumulative','keyboardPreviewReady','keyboardScrollEvidence','keyboardPreviewMode',)
+
 KEYBOARD_PROGRESS=('FIRST_MENU_RETURNED','FIRST_ACTION_RETURNED','FIRST_POPUP_BOUND','FIRST_EMPTY_OBSERVED',
                    'FIRST_ESCAPE_RETURNED','FIRST_LISTING_REBOUND','SECOND_MENU_RETURNED','SECOND_ACTION_RETURNED',
                    'SECOND_POPUP_BOUND','READ_FOCUS_OBSERVED','READ_ENTER_RETURNED','PREVIEW_OBSERVED',
@@ -211,7 +215,7 @@ def project_keyboard_progress(value,stage):
             (10,'readFocus','NAMED_FOCUS_OBSERVED'),(11,'readEnter','NATIVE_DISPATCH_RETURNED'),
             (12,'preview','SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'),(14,'secondEscape','LISTING_CONTEXT_OBSERVED'))
     if any((value.get(k)==v)!=(n>=minimum) for minimum,k,v in checks):return None
-    if any(k in value for k in (*POINTER_FACTS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
+    if any(k in value for k in (*POINTER_FACTS,*POINTER_PREVIEW_FIELDS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter')):return None
     event=value.get('keyboardFocusEvent');match=value.get('keyboardFocusMatch')
     if event is not None and (type(event) is not str or event not in ('LISTENER_UNAVAILABLE','PREARM_UNAVAILABLE','ARMED_NO_TARGET','TARGET_OBSERVED','COMPETING_FOCUS_UNQUALIFIED','LISTING_EVENT_QUALIFIED','FOREIGN_OR_UNKNOWN','OVERRUN','CONFLICT','CLEANUP_UNCONFIRMED')):return None
     if (match=='LISTING_EVENT') != (event=='LISTING_EVENT_QUALIFIED'):return None
@@ -219,7 +223,51 @@ def project_keyboard_progress(value,stage):
     if match in ('LISTING_EVENT','PENDING_EVENT'):
         traversal=project_keyboard_traversal(value.get('keyboardTraversal'),progress)
         if traversal is None or project_keyboard_focus(match,traversal,event) is None:return None
+    preview_keys=('keyboardPreviewObservation','keyboardPreviewBefore','keyboardExcerptObservation','keyboardExcerptEvidence','keyboardPreviewCumulative','keyboardPreviewReady','keyboardScrollEvidence','keyboardPreviewMode')
+    if n<11 and any(k in value for k in preview_keys):return None
+    if n<12 and 'keyboardPreviewMode' in value:return None
+    if n>=10 and value.get('reason')=='NAMED_KEY_FOCUS_UNAVAILABLE':return None
+    if 'readFocusDiagnostic' in value and project_read_focus(value['readFocusDiagnostic'],progress,stage) is None:return None
+    if n>=10 and project_read_focus(value.get('readFocusDiagnostic'),progress,stage) is None:return None
+    if n>=12 and not keyboard_preview_qualified(value):return None
     return list(progress)
+
+
+def project_read_focus(value,progress,stage):
+    if type(value) is not dict or set(value)!={'phase','tabReturned','candidate','state','focus'} or type(progress) is not list:return None
+    phase=value['phase'];count=value['tabReturned'];candidate=value['candidate'];state=value['state'];focus=value['focus'];n=len(progress)
+    if stage not in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') or n<9:return None
+    if type(count) is not int or not 0<=count<=22 or phase not in ('SAMPLE','TAB_ENTERED','TAB_RETURNED','TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
+    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','OTHER_POPUP','NONE','AMBIGUOUS','OUTSIDE'):return None
+    if candidate!='ONE' and (state!='NOT_SAMPLED' or focus!='NOT_SAMPLED'):return None
+    if state!='ENABLED' and focus!='NOT_SAMPLED':return None
+    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus!='OTHER_POPUP' or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
+    if phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED') and (candidate,state,focus)!=('ONE','ENABLED','TARGET'):return None
+    if (n>=11)!=(phase=='RETURN_RETURNED'):return None
+    if n==10 and phase not in ('TARGET_FOCUSED','RETURN_ENTERED'):return None
+    if n==9 and phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
+    return dict(value)
+
+
+def keyboard_preview_qualified(value):
+    fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+    if value.get('keyboardPreviewReady')!='READY_OBSERVED' or value.get('keyboardPreviewMode') not in ('NO_SCROLL','PAGE_DOWN'):return False
+    current=project_preview_observation(value.get('keyboardPreviewObservation'))
+    excerpt=project_excerpt_observation(value.get('keyboardExcerptEvidence'))
+    current_excerpt=project_excerpt_observation(value.get('keyboardExcerptObservation'))
+    cumulative=value.get('keyboardPreviewCumulative')
+    if (current is None or current['binding']!='MATCHED' or current['status'] not in ('READY','NONE_OBSERVED') or excerpt is None or current_excerpt!=excerpt
+            or current['excerpt']!='OBSERVED'
+            or (excerpt['paragraph'],excerpt['geometry'],excerpt['content'])!=('SHOWING','CONTAINED','EXACT_MATCH')
+            or type(cumulative) is not dict or set(cumulative)!=fields or any(cumulative[k]!='OBSERVED' for k in fields)):return False
+    if any(k in value for k in ('previewPointer','previewScrollMethods','pointerRead','pointerPreview','pointerPopup')):return False
+    if value['keyboardPreviewMode']=='NO_SCROLL':
+        return current['status']=='READY' and all(current[k]=='OBSERVED' for k in fields) and 'keyboardScrollEvidence' not in value and 'keyboardPreviewBefore' not in value
+    before=project_preview_observation(value.get('keyboardPreviewBefore'));scroll=value.get('keyboardScrollEvidence')
+    return (before is not None and before['binding']=='MATCHED' and before['status']=='READY' and current['excerpt']=='OBSERVED'
+            and type(scroll) is dict and set(scroll)=={'dispatch','binding','focus'}
+            and scroll['dispatch']=='RETURNED' and scroll['binding']=='MATCHED' and scroll['focus'] in ('SAME_SHOWING','SAME_NOT_SHOWING')
+            and all(before[k]=='OBSERVED' or current[k]=='OBSERVED' for k in fields))
 
 
 def project_keyboard_traversal(value,progress):
@@ -396,6 +444,8 @@ def public_driver(result):
             output[key]=value
     if unpinned:
         output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
+        read_focus=project_read_focus(result.get('readFocusDiagnostic'),keyboard_progress,stage)
+        if read_focus is not None:output['readFocusDiagnostic']=read_focus
         traversal=project_keyboard_traversal(result.get('keyboardTraversal'),keyboard_progress)
         if traversal is not None:
             output['keyboardTraversal']=traversal
@@ -410,8 +460,21 @@ def public_driver(result):
                 issue=result.get('keyboardFocusConflict')
                 if focus=='CONFLICT' and type(issue) is str and issue in ('PRIMARY_ANCESTRY_MISMATCH','OTHER_FOCUS_PATH_UNAVAILABLE','OTHER_FOCUS_DOCUMENT','OTHER_FOCUS_SAME_MENU','OTHER_FOCUS_OUTSIDE_MENU','ALIAS_PATH_CHANGED','PRIMARY_DOCUMENT','PRIMARY_WINDOW_MISMATCH'):
                     output['keyboardFocusConflict']=issue
+    if unpinned and len(keyboard_progress)>=11 and stage in ('KEYBOARD_REOPEN_AND_READ','COMPLETE'):
+        for source,target in (('keyboardPreviewObservation','keyboardPreviewObservation'),('keyboardPreviewBefore','keyboardPreviewBefore')):
+            observation=project_preview_observation(result.get(source))
+            if observation is not None:output[target]=observation
+        for source in ('keyboardExcerptObservation','keyboardExcerptEvidence'):
+            excerpt=project_excerpt_observation(result.get(source))
+            if excerpt is not None:output[source]=excerpt
+        cumulative=result.get('keyboardPreviewCumulative');fields={'title','excerpt','listingUrl','source','employer','readAtLabel','timestamp'}
+        if type(cumulative) is dict and set(cumulative)==fields and all(type(v) is str and v in ('OBSERVED','NOT_OBSERVED') for v in cumulative.values()):output['keyboardPreviewCumulative']=dict(cumulative)
+        if result.get('keyboardPreviewReady')=='READY_OBSERVED':output['keyboardPreviewReady']='READY_OBSERVED'
+        scroll=result.get('keyboardScrollEvidence')
+        if type(scroll) is dict and set(scroll)=={'dispatch','binding','focus'} and scroll.get('dispatch')=='RETURNED' and scroll.get('binding')=='MATCHED' and scroll.get('focus') in ('SAME_SHOWING','SAME_NOT_SHOWING'):output['keyboardScrollEvidence']=dict(scroll)
+        if keyboard_preview_qualified(result):output['keyboardPreviewMode']=result['keyboardPreviewMode']
     pointer_keys=list(POINTER_FACTS)
-    pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
+    pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress',*KEYBOARD_READ_FIELDS,'toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
         for index,key in enumerate(pointer_keys):
             if stage=='FIRST_TOOLBAR_OPEN' and index>=3:break

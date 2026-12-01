@@ -1448,6 +1448,8 @@ class Driver:
             def final_focus():
                 nonlocal phase
                 phase='FOCUS';mark('CHECKING');guard()
+                keyboard_guard=getattr(self,'keyboard_scroll_guard',None)
+                if keyboard_guard is not None:require(keyboard_guard())
                 require(safe_target() and self.shown(status) and status.get_name()=='Listing ready to review.'
                         and self.document_ancestor(status)==document
                         and popup_iface.get_document_attribute_value('URI')==self.popup_uri
@@ -1491,6 +1493,8 @@ class Driver:
             current=self.pointer_popup_document()
             if current is None:return missing()
             need(current==bound,'POST_KEY_BINDING_CHANGED')
+            keyboard_guard=getattr(self,'keyboard_scroll_guard',None)
+            if keyboard_guard is not None and not keyboard_guard():return missing()
             phase='LISTING';mark('CHECKING')
             if not available():return None
             listing=getattr(self,'scroll_listing',None)
@@ -1678,26 +1682,113 @@ class Driver:
              'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         return captured
 
-    def focus_unpinned_read(self, bound):
-        popup,window=bound;names={'Read this listing'};roles={self.ax.Role.PUSH_BUTTON}
+    def captured_listing_during_popup(self,bound):
+        """Rejoin the captured listing and parent while the popup owns focus."""
+        popup,window=bound;listing=getattr(self,'keyboard_listing',None)
+        if type(listing) is not tuple or len(listing)!=3:return False
+        document,parent,heading=listing
+        try:
+            if (self.bound_window()!=window or self.pointer_popup_document()!=bound
+                    or native(['getwindowpid',parent])!=str(self.pid)):return False
+            documents=[]
+            for node in self.shown_documents(LISTING):
+                path=self._menu_path(node)
+                if path is None:return False
+                aliases=[item for item in documents if item[0]==node]
+                if aliases:
+                    if len(aliases)!=1 or len(path)!=len(aliases[0][1]) or any(a!=b for a,b in zip(path,aliases[0][1])):return False
+                else:documents.append((node,path))
+            if len(documents)!=1 or documents[0][0]!=document:return False
+            headings=[]
+            for node in self.matching({TITLE},{self.ax.Role.HEADING},root=document):
+                if not any(node==prior for prior in headings):headings.append(node)
+            if len(headings)!=1 or headings[0]!=heading:return False
+            return self.bound_window()==window and self.pointer_popup_document()==bound and native(['getwindowpid',parent])==str(self.pid)
+        except Stop:raise
+        except Exception:return False
+
+    def unpinned_read_sample(self,bound):
+        """Classify the exact popup-local Read and currently focused AX nodes."""
+        popup,window=bound
+        need(self.bound_window()==window and self.pointer_popup_document()==bound
+             and self.captured_listing_during_popup(bound),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        result={'candidate':'ZERO','state':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+        def finish(control,current):
+            need(self.pointer_popup_document()==bound and self.captured_listing_during_popup(bound)
+                 and self.bound_window()==window,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            return result,control,current
+        def unique(nodes):
+            found=[]
+            for node in nodes:
+                path=self._menu_path(node)
+                need(path is not None,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                aliases=[item for item in found if node==item[0]]
+                if aliases:
+                    need(len(aliases)==1 and len(path)==len(aliases[0][1])
+                         and all(a==b for a,b in zip(path,aliases[0][1])),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                else:found.append((node,path))
+            return [item[0] for item in found]
+        targets=unique(node for node in self.nodes(popup) if self.shown(node)
+                       and node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing')
+        result['candidate']='ONE' if len(targets)==1 else ('MULTIPLE' if targets else 'ZERO')
+        if len(targets)!=1:return finish(None,None)
+        control=targets[0];state=control.get_state_set()
+        if self.document_ancestor(control)!=popup or not self.matches_window(control,window,allow_alert=True,diagnostic=True):
+            result['state']='UNAVAILABLE';return finish(None,None)
+        attributes=control.get_attributes()
+        if type(attributes) is not dict or attributes.get('id')!='read' or attributes.get('tag')!='button':
+            result['state']='MARKER_UNAVAILABLE';return finish(None,None)
+        enabled=state.contains(self.ax.StateType.ENABLED) and state.contains(self.ax.StateType.SENSITIVE)
+        result['state']='ENABLED' if enabled else 'DISABLED'
+        if not enabled:return finish(None,None)
+        target_rect=self.native_rect(control);popup_rect=self.native_rect(popup);client=client_geometry(window)
+        x,y,w,h=target_rect.x,target_rect.y,target_rect.width,target_rect.height
+        px,py,pw,ph=popup_rect.x,popup_rect.y,popup_rect.width,popup_rect.height
+        cx,cy,cw,ch=client
+        if not (px<=x and py<=y and x+w<=px+pw and y+h<=py+ph and cx<=px and cy<=py and px+pw<=cx+cw and py+ph<=cy+ch):
+            result['state']='GEOMETRY_UNAVAILABLE';return finish(None,None)
+        focused=unique(node for node in self.nodes(self.roots()) if self.shown(node)
+                       and node.get_state_set().contains(self.ax.StateType.FOCUSED))
+        if not focused:result['focus']='NONE';return finish(control,None)
+        if len(focused)!=1:result['focus']='AMBIGUOUS';return finish(control,None)
+        current=focused[0]
+        if current==control:result['focus']='TARGET'
+        elif self.document_ancestor(current)==popup and not current.get_state_set().contains(self.ax.StateType.EDITABLE):result['focus']='OTHER_POPUP'
+        else:result['focus']='OUTSIDE'
+        return finish(control,current)
+
+    def focus_unpinned_read(self, bound, facts):
+        popup,window=bound;returned=0
+        def observe(phase):
+            sample,control,current=self.unpinned_read_sample(bound)
+            facts['readFocusDiagnostic']={'phase':phase,'tabReturned':returned,**sample}
+            return sample,control,current
         for index in range(23):
-            need(self.bound_window()==window and self.pointer_popup_document()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-            control=self.selected(names,roles)
-            if control is not None and self.document_ancestor(control)==popup:
-                need(self.pointer_popup_document()==bound and self.bound_window()==window
-                     and self.selected(names,roles)==control and self.document_ancestor(control)==popup,
-                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            sample,control,current=observe('SAMPLE')
+            if sample['candidate']!='ONE' or sample['state']!='ENABLED':break
+            if sample['focus']=='TARGET':
+                again,other,focused=observe('SAMPLE')
+                need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                facts['readFocusDiagnostic']['phase']='TARGET_FOCUSED'
                 return control,window
-            if index<22:
-                self.key('Tab',window=window);time.sleep(.10)
+            if sample['focus']!='OTHER_POPUP' or index>=22:break
+            def guard():
+                again,other,focused=observe('TAB_ENTERED')
+                need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            self.key('Tab',window=window,pre_dispatch=guard);returned+=1
+            facts['readFocusDiagnostic']['phase']='TAB_RETURNED';facts['readFocusDiagnostic']['tabReturned']=returned
+            time.sleep(.10)
         raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
 
-    def activate_unpinned_read(self, captured, bound):
-        control,window=captured;popup,_=bound;names={'Read this listing'};roles={self.ax.Role.PUSH_BUTTON}
-        need(self.bound_window()==window and self.pointer_popup_document()==bound
-             and self.selected(names,roles)==control and self.document_ancestor(control)==popup
-             and self.bound_window()==window,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-        self.key('Return',window=window)
+    def activate_unpinned_read(self, captured, bound, facts):
+        control,window=captured
+        def guard():
+            sample,current,focused=self.unpinned_read_sample(bound)
+            need(sample=={'candidate':'ONE','state':'ENABLED','focus':'TARGET'}
+                 and current==control and focused==control,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            facts['readFocusDiagnostic'].update(phase='RETURN_ENTERED',**sample)
+        guard();self.key('Return',window=window,pre_dispatch=guard)
+        facts['readFocusDiagnostic']['phase']='RETURN_RETURNED'
 
     def listing_returned(self):
         return not self.shown_documents(self.popup_uri) and self.listing_title()
@@ -1777,6 +1868,7 @@ def run_unpinned_keyboard(scope, ax, facts):
     headings=driver.matching({TITLE},{ax.Role.HEADING},root=listing[0])
     need(len(headings)==1,'OWNED_LISTING_UNAVAILABLE')
     driver.keyboard_listing=(listing[0],listing[1],headings[0])
+    driver.scroll_listing=listing
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
     facts['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';facts['keyboardProgress']=[]
     first = driver.open_unpinned_popup(facts,'FIRST')
@@ -1793,32 +1885,68 @@ def run_unpinned_keyboard(scope, ax, facts):
     facts['keyboardProgress'].append('FIRST_LISTING_REBOUND')
     facts['stage'] = 'KEYBOARD_REOPEN_AND_READ'
     active = driver.open_unpinned_popup(facts,'SECOND')
+    driver.scroll_listing=(listing[0],active[1])
+    driver.keyboard_scroll_guard=lambda:driver.captured_listing_during_popup(active)
     facts['keyboardOpen'] = 'NAMED_ACTION_AND_POPUP_OBSERVED'
     facts['keyboardRoute'] = 'EXTENSIONS_MENU_TWICE'
     facts['toolbarStep'] = 'POPUP_READ_FOCUS'
-    control = driver.focus_unpinned_read(active)
+    control = driver.focus_unpinned_read(active,facts)
     facts['readFocus'] = 'NAMED_FOCUS_OBSERVED'
     facts['keyboardProgress'].append('READ_FOCUS_OBSERVED')
-    driver.activate_unpinned_read(control,active)
+    driver.activate_unpinned_read(control,active,facts)
     facts['readEnter'] = 'NATIVE_DISPATCH_RETURNED'
     facts['keyboardProgress'].append('READ_ENTER_RETURNED')
-    required = {TITLE, EXCERPT, LISTING, 'Odoo Recruitment · Job 1', 'Employer not identified on this listing.', 'Read at'}
-
+    accumulated=set();preview_state={'ready':False}
+    fields=(*PREVIEW_FIELDS,'timestamp')
     def observed_preview():
-        if driver.pointer_popup_document() != active:
-            return None
-        displayed = driver.visible_text(active[0])
-        if required <= displayed and any(UTC_READ.fullmatch(item) for item in displayed):
-            return driver.pointer_popup_document() == active
-        return None
-
-    driver.await_value(observed_preview, 'PREVIEW_FIELDS_UNAVAILABLE', seconds=8)
+        need(driver.pointer_popup_document()==active,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        displayed=driver.visible_text(active[0]);excerpt=driver.visible_excerpt(active)
+        need(driver.pointer_popup_document()==active,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        observation=preview_observation(displayed)
+        observation['excerpt']='OBSERVED' if excerpt['content']=='EXACT_MATCH' else 'NOT_OBSERVED'
+        facts['keyboardPreviewObservation']=observation;facts['keyboardExcerptObservation']=excerpt
+        status=observation['status']
+        if status in ('INACCESSIBLE','UNSUPPORTED','UNVERIFIABLE','CHANGED','UNAVAILABLE','TIMEOUT','MULTIPLE') or (preview_state['ready'] and status=='READING'):
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
+        if status=='READY':preview_state['ready']=True;facts['keyboardPreviewReady']='READY_OBSERVED'
+        if preview_state['ready'] and excerpt['content'] in ('EMPTY_FALLBACK','EMPTY','MISMATCH'):
+            raise Stop('PREVIEW_FIELDS_UNAVAILABLE')
+        if preview_state['ready'] and status in ('READY','NONE_OBSERVED'):
+            if 'baseline' in preview_state:
+                accumulated.clear();accumulated.update(preview_state['baseline'])
+            accumulated.update(key for key in fields if observation[key]=='OBSERVED')
+            facts['keyboardPreviewCumulative']={key:'OBSERVED' if key in accumulated else 'NOT_OBSERVED' for key in fields}
+            if excerpt['content']=='EXACT_MATCH':facts['keyboardExcerptEvidence']=dict(excerpt)
+        return preview_state['ready'] and len(accumulated)==len(fields) and excerpt['content']=='EXACT_MATCH'
+    def preview_or_ready():
+        if observed_preview():return 'COMPLETE'
+        return 'READY' if facts.get('keyboardPreviewObservation',{}).get('status')=='READY' else None
+    outcome=driver.await_value(preview_or_ready,'PREVIEW_FIELDS_UNAVAILABLE',seconds=11)
+    if outcome=='READY':
+        facts['keyboardPreviewBefore']=dict(facts['keyboardPreviewObservation'])
+        preview_state['baseline']=set(accumulated)
+        scroll_facts={}
+        focus=driver.scroll_focused_popup(active,None,scroll_facts)
+        binding=scroll_facts.get('postKeyBinding');sampled_focus=scroll_facts.get('postKeyFocus')
+        if (scroll_facts.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED'
+                and scroll_facts.get('keyScope')=={'phase':'COMPLETE','result':'MATCHED'}
+                and binding=='MATCHED' and sampled_focus in ('SAME_SHOWING','SAME_NOT_SHOWING')):
+            facts['keyboardScrollEvidence']={'dispatch':'RETURNED','binding':binding,'focus':sampled_focus}
+        need(focus in ('SAME_SHOWING','SAME_NOT_SHOWING') and 'keyboardScrollEvidence' in facts,'PREVIEW_FIELDS_UNAVAILABLE')
+        driver.await_value(observed_preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=2)
+        need(driver.rebind_key_scroll(scroll_facts) in ('SAME_SHOWING','SAME_NOT_SHOWING')
+             and scroll_facts.get('postKeyBinding')=='MATCHED','PREVIEW_FIELDS_UNAVAILABLE')
+        facts['keyboardPreviewMode']='PAGE_DOWN'
+    else:facts['keyboardPreviewMode']='NO_SCROLL'
     facts['preview'] = 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED'
     facts['keyboardProgress'].append('PREVIEW_OBSERVED')
     extent = driver.native_rect(active[0])
     facts['popupNativeWidth'] = extent.width
     facts['popupNativeHeight'] = extent.height
-    driver.key('Escape', window=active[1])
+    def final_preview_scope():
+        need(driver.captured_listing_during_popup(active) and observed_preview()
+             and driver.captured_listing_during_popup(active),'PREVIEW_FIELDS_UNAVAILABLE')
+    driver.key('Escape', window=active[1],pre_dispatch=final_preview_scope)
     facts['keyboardProgress'].append('SECOND_ESCAPE_RETURNED')
     driver.await_value(driver.listing_returned, 'BROWSER_RETURN_UNAVAILABLE')
     facts['secondEscape'] = 'LISTING_CONTEXT_OBSERVED'
