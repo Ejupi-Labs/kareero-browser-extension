@@ -259,13 +259,67 @@ class Driver:
         self.type_text(url)
         self.key('Return')
 
-    def parent_returned(self, parent):
-        try:
-            return self.bound_window() == parent
+    def folder_read(self, args, deadline, *, executable=XDO):
+        remaining=deadline-time.monotonic()
+        if remaining<=0:return None
+        try:return native(args,executable=executable,seconds=min(1,remaining))
         except Stop as exc:
-            if str(exc) != 'FOREGROUND_CHROME_UNAVAILABLE':
-                raise
-            return False
+            if str(exc)!='NATIVE_INPUT_UNAVAILABLE':raise
+        except (OSError,UnicodeError,subprocess.SubprocessError):pass
+        return None
+
+    def folder_focus(self, allowed, deadline):
+        """Classify unavailable reads separately from positive conflicting ownership."""
+        def identity():
+            try:current=process_start(self.pid,self.scope['profileDir'])
+            except Stop:raise
+            except (OSError,ValueError,IndexError,UnicodeError):raise Stop('CHROME_IDENTITY_UNAVAILABLE')
+            need(current==self.start,'CHROME_IDENTITY_CHANGED')
+        def number(value):
+            return int(value) if type(value) is str and value.isascii() and value.isdecimal() and int(value)>0 else None
+        identity()
+        first=number(self.folder_read(['getwindowfocus'],deadline))
+        if first is None:return None
+        need(str(first) in allowed,'FOLDER_FOREIGN_WINDOW')
+        owner=number(self.folder_read(['getwindowpid',str(first)],deadline))
+        if owner is None:return None
+        need(owner==self.pid,'FOLDER_FOREIGN_OWNER')
+        second=number(self.folder_read(['getwindowfocus'],deadline))
+        if second is None:return None
+        need(str(second) in allowed,'FOLDER_FOREIGN_WINDOW')
+        owner_after=number(self.folder_read(['getwindowpid',str(second)],deadline))
+        if owner_after is None:return None
+        need(owner_after==self.pid,'FOLDER_FOREIGN_OWNER')
+        identity()
+        if second!=first or time.monotonic()>deadline:return None
+        return str(first)
+
+    def rebind_folder_chooser(self, parent, chooser, *, seconds=2):
+        """Retry only unavailable reads; never repeat an input dispatch."""
+        deadline=min(self.expires,time.monotonic()+seconds)
+        while time.monotonic()<deadline:
+            current=self.folder_focus((chooser,),deadline)
+            if current is not None:
+                title=self.folder_read(['getwindowname',chooser],deadline)
+                if title:
+                    need(title==FOLDER_TITLE,'FOLDER_CHOOSER_BINDING_CHANGED')
+                    props=self.folder_read(['-notype','-id',chooser,'WM_TRANSIENT_FOR','_NET_WM_WINDOW_TYPE'],deadline,executable=XPROP)
+                    if props:
+                        lines=props.splitlines()
+                        valid=(len(lines)==2 and re.fullmatch(r'WM_TRANSIENT_FOR: window id # 0x[0-9a-fA-F]{1,8}',lines[0])
+                               and re.fullmatch(r'_NET_WM_WINDOW_TYPE = _NET_WM_WINDOW_TYPE_[A-Z_]+',lines[1]))
+                        if valid:
+                            need(is_folder_transient(parent,props),'FOLDER_CHOOSER_BINDING_CHANGED')
+                            if self.folder_focus((chooser,),deadline)==chooser:return
+            remaining=deadline-time.monotonic()
+            if remaining>0:time.sleep(min(.1,remaining))
+        need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+        raise Stop('FOLDER_REBIND_UNAVAILABLE')
+
+    def parent_returned(self, parent, chooser):
+        deadline=min(self.expires,time.monotonic()+1)
+        window=self.folder_focus((parent,chooser),deadline)
+        return window==parent
 
     def post_install_parent(self, parent, *, seconds=3):
         """Rebind the original parent using read-only X11 queries only."""
@@ -338,16 +392,29 @@ class Driver:
         parent = self.click_install({'Load unpacked'}, {self.ax.Role.PUSH_BUTTON})
         chooser = self.await_value(lambda: self.owned_folder_chooser(parent), 'FOLDER_CHOOSER_UNAVAILABLE', seconds=8)
         facts['nativeFolderChooser'] = 'SAME_CHROME_X11_TRANSIENT_OBSERVED'
+        facts['folderStep']='CHOOSER_BOUND'
+        self.rebind_folder_chooser(parent,chooser)
+        facts['folderStep']='LOCATION_ATTEMPTED'
         self.key('ctrl+l', window=chooser)
+        facts['folderStep']='LOCATION_RETURNED'
         time.sleep(.2)
-        need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
+        self.rebind_folder_chooser(parent,chooser)
+        facts['folderStep']='SELECT_ATTEMPTED'
         self.key('ctrl+a', window=chooser)
+        facts['folderStep']='SELECT_RETURNED'
+        self.rebind_folder_chooser(parent,chooser)
+        facts['folderStep']='TEXT_ATTEMPTED'
         self.type_text(self.scope['extensionDir'], window=chooser)
+        facts['folderStep']='TEXT_RETURNED'
         time.sleep(.2)
-        need(self.owned_folder_chooser(parent) == chooser, 'FOLDER_CHOOSER_BINDING_CHANGED')
+        self.rebind_folder_chooser(parent,chooser)
+        facts['folderStep']='RETURN_ATTEMPTED'
         self.key('Return', window=chooser)
-        self.await_value(lambda: self.parent_returned(parent), 'FOLDER_PARENT_RETURN_UNAVAILABLE', seconds=6)
+        facts['folderStep']='RETURN_RETURNED'
+        facts['folderStep']='PARENT_WAIT'
+        self.await_value(lambda: self.parent_returned(parent,chooser), 'FOLDER_PARENT_RETURN_UNAVAILABLE', seconds=6)
         facts['nativeFolderResult'] = 'CHROME_PARENT_FOREGROUND_OBSERVED'
+        facts['folderStep']='PARENT_CONFIRMED'
         identifier = self.await_value(self.installed_id, 'INSTALLED_ID_UNAVAILABLE', seconds=PREF_COMMIT_WAIT_SECONDS)
         facts['installIdObservation'] = 'PROFILE_PATH_ID_OBSERVED'
         self.post_install_parent(parent)
