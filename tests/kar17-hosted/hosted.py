@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '920ab79267448b3a96292cd89d3a7246c1ee76d06df316bb51cec9ffd54a8b36',
+    'browser-session.py': '6598224d6117322b69355043f6fe52c7cb9fccbedc99d5d3887d6e850025e8cc',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '063888bee321ea61aea987061f4ba1da7d78ac30512e8c989d993a56e573b511',
+    'chrome-journey.py': 'b0c6c9ac110735e01218cbd8260f6f044c86208b0454ef6f494341e9eb8d078c',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -462,14 +462,25 @@ def project_keyboard_progress(value,stage):
 
 
 def project_read_focus(value,progress,stage):
-    if type(value) is not dict or set(value)!={'phase','tabReturned','candidate','state','focus'} or type(progress) is not list:return None
+    fields={'phase','tabReturned','candidate','state','focus'}
+    outside_fields={'outsideScope','outsideAction','popupFocus'}
+    if type(value) is not dict or set(value) not in (fields,fields|outside_fields) or type(progress) is not list:return None
     phase=value['phase'];count=value['tabReturned'];candidate=value['candidate'];state=value['state'];focus=value['focus'];n=len(progress)
     if stage not in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') or n<9:return None
     if type(count) is not int or not 0<=count<=22 or phase not in ('SAMPLE','TAB_ENTERED','TAB_RETURNED','TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
-    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','TARGET_CHAIN','OTHER_POPUP','OTHER_POPUP_CHAIN','POPUP_CONFLICT','NONE','AMBIGUOUS','OUTSIDE'):return None
+    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','TARGET_CHAIN','OTHER_POPUP','OTHER_POPUP_CHAIN','POPUP_CONFLICT','NONE','AMBIGUOUS','OUTSIDE','LISTING_POPUP_SAFE'):return None
+    if outside_fields<=set(value):
+        if (candidate!='ONE' or state!='ENABLED' or focus not in ('OUTSIDE','POPUP_CONFLICT','LISTING_POPUP_SAFE')
+                or value['outsideScope'] not in ('LISTING','CHROME','MIXED','UNKNOWN')
+                or value['outsideAction'] not in ('NO_ACTION','ACTION','UNKNOWN')
+                or value['popupFocus'] not in ('PRESENT','NONE')):return None
+        if value['popupFocus']=='NONE' and focus!='OUTSIDE':return None
+    elif focus=='LISTING_POPUP_SAFE':return None
+    if focus=='LISTING_POPUP_SAFE' and (value['outsideScope'],value['outsideAction'],value['popupFocus'])!=('LISTING','NO_ACTION','PRESENT'):return None
+    if focus=='LISTING_POPUP_SAFE' and ((phase=='TAB_ENTERED' and count!=0) or (phase=='TAB_RETURNED' and count!=1)):return None
     if candidate!='ONE' and (state!='NOT_SAMPLED' or focus!='NOT_SAMPLED'):return None
     if state!='ENABLED' and focus!='NOT_SAMPLED':return None
-    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
+    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('OTHER_POPUP','OTHER_POPUP_CHAIN','LISTING_POPUP_SAFE') or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
     if phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('TARGET','TARGET_CHAIN')):return None
     if (n>=11)!=(phase=='RETURN_RETURNED'):return None
     if n==10 and phase not in ('TARGET_FOCUSED','RETURN_ENTERED'):return None

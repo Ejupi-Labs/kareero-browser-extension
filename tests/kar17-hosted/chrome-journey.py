@@ -1713,11 +1713,20 @@ class Driver:
         need(self.bound_window()==window and self.pointer_popup_document()==bound
              and self.captured_listing_during_popup(bound),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         result={'candidate':'ZERO','state':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+        focus_snapshot=None
         def finish(control,current):
+            if focus_snapshot is not None:
+                again=focus_records()
+                need(len(again)==len(focus_snapshot) and all(
+                    sum(record[0]==other[0] and record[1:]==other[1:] for other in again)==1
+                    for record in focus_snapshot),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             need(self.pointer_popup_document()==bound and self.captured_listing_during_popup(bound)
                  and self.bound_window()==window,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            if focus_snapshot is not None:
+                need(target_witness()==target_signature and self.bound_window()==window,
+                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
             return result,control,current
-        def unique(nodes):
+        def unique_records(nodes):
             found=[]
             for node in nodes:
                 path=self._menu_path(node)
@@ -1727,9 +1736,74 @@ class Driver:
                     need(len(aliases)==1 and len(path)==len(aliases[0][1])
                          and all(a==b for a,b in zip(path,aliases[0][1])),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
                 else:found.append((node,path))
-            return [item[0] for item in found]
-        targets=unique(node for node in self.nodes(popup) if self.shown(node)
-                       and node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing')
+            return [(node,tuple(path)) for node,path in found]
+        def strict_nodes(root):
+            pending=[(root,(root,))];total=0
+            while pending:
+                need(time.monotonic()<self.expires,'JOURNEY_DEADLINE')
+                node,incoming=pending.pop();total+=1
+                need(node is not None and total<=MAX_NODES,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                count=node.get_child_count()
+                need(type(count) is int and 0<=count<=512,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                children=[node.get_child_at_index(i) for i in range(count)]
+                need(all(child is not None for child in children),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                need(all(not any(child==ancestor for ancestor in incoming) for child in children),
+                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                yield node,incoming
+                pending.extend((child,incoming+(child,)) for child in reversed(children))
+        allowed_interfaces={'Accessible','Action','Application','Collection','Component','Document',
+                            'EditableText','Hypertext','Hyperlink','Image','Selection','Table','TableCell','Text','Value'}
+        def valid_interfaces(value):
+            return (isinstance(value,(list,tuple)) and 3<=len(value)<=len(allowed_interfaces)
+                    and all(type(item) is str and item in allowed_interfaces for item in value)
+                    and len(set(value))==len(value) and {'Accessible','Component','Action'}<=set(value))
+        def focus_records():
+            nodes=[];target_paths=[]
+            for node,incoming in strict_nodes(self.roots()):
+                states=node.get_state_set()
+                focused=states.contains(self.ax.StateType.FOCUSED)
+                if node!=control and not focused:continue
+                path=self._menu_path(node)
+                need(path is not None and len(path)>=len(incoming)
+                     and all(a==b for a,b in zip(path,reversed(incoming))),
+                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                path=tuple(path)
+                if node==control:
+                    if target_paths:need(path==target_paths[0],'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                    else:target_paths.append(path)
+                if not focused:continue
+                aliases=[item for item in nodes if node==item[0]]
+                if aliases:need(len(aliases)==1 and path==aliases[0][1] and incoming==aliases[0][2],
+                                'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                else:nodes.append((node,path,incoming))
+            need(len(target_paths)==1 and target_paths[0]==target_signature[0],
+                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            records=[]
+            for node,path,_ in nodes:
+                roles=tuple(item.get_role() for item in path)
+                document=next((item for item,role in zip(path,roles) if role==self.ax.Role.DOCUMENT_WEB),None)
+                for child,parent in zip(path,path[1:]):
+                    if child==document:break
+                    count=parent.get_child_count()
+                    need(0<=count<=512 and sum(parent.get_child_at_index(i)==child for i in range(count))==1,
+                         'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                try:
+                    interfaces=node.get_interfaces()
+                    if valid_interfaces(interfaces):
+                        interfaces=tuple(sorted(interfaces))
+                        count=self.ax.Action.get_n_actions(node)
+                        if type(count) is not int or not 0<=count<=64:count=None
+                    else:interfaces=None;count=None
+                    states=node.get_state_set()
+                    need(states.contains(self.ax.StateType.FOCUSED),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                    editable=states.contains(self.ax.StateType.EDITABLE)
+                    showing=states.contains(self.ax.StateType.SHOWING)
+                except Stop:raise
+                except Exception:interfaces=None;count=None;editable=None;showing=None
+                records.append((node,path,document,interfaces,count,editable,roles,showing))
+            return records
+        targets=[node for node,_ in unique_records(node for node in self.nodes(popup) if self.shown(node)
+                 and node.get_role()==self.ax.Role.PUSH_BUTTON and node.get_name()=='Read this listing')]
         result['candidate']='ONE' if len(targets)==1 else ('MULTIPLE' if targets else 'ZERO')
         if len(targets)!=1:return finish(None,None)
         control=targets[0];state=control.get_state_set()
@@ -1747,41 +1821,79 @@ class Driver:
         cx,cy,cw,ch=client
         if not (px<=x and py<=y and x+w<=px+pw and y+h<=py+ph and cx<=px and cy<=py and px+pw<=cx+cw and py+ph<=cy+ch):
             result['state']='GEOMETRY_UNAVAILABLE';return finish(None,None)
-        focused=unique(node for node in self.nodes(self.roots()) if self.shown(node)
-                       and node.get_state_set().contains(self.ax.StateType.FOCUSED))
-        if not focused:result['focus']='NONE';return finish(control,None)
-        if any(self.document_ancestor(node)!=popup for node in focused):
-            result['focus']='OUTSIDE';return finish(control,None)
-        paths=[]
-        for node in focused:
-            path=self._menu_path(node)
+        def target_witness():
+            path=self._menu_path(control)
             need(path is not None and any(item==popup for item in path),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-            for child,parent in zip(path,path[1:]):
-                if child==popup:break
-                count=parent.get_child_count()
-                need(0<=count<=512 and sum(parent.get_child_at_index(i)==child for i in range(count))==1,
-                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-                if parent==popup:break
-            paths.append((node,tuple(path)))
+            roles=tuple(item.get_role() for item in path)
+            document=next((item for item,role in zip(path,roles) if role==self.ax.Role.DOCUMENT_WEB),None)
+            current_state=control.get_state_set();current_attrs=control.get_attributes()
+            need(document==popup and roles[0]==self.ax.Role.PUSH_BUTTON and control.get_name()=='Read this listing'
+                 and type(current_attrs) is dict and current_attrs.get('id')=='read' and current_attrs.get('tag')=='button'
+                 and current_state.contains(self.ax.StateType.SHOWING)
+                 and current_state.contains(self.ax.StateType.ENABLED) and current_state.contains(self.ax.StateType.SENSITIVE)
+                 and self.matches_window(control,window,allow_alert=True,diagnostic=True),
+                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            rect=self.native_rect(control);surface=self.native_rect(popup);owner=client_geometry(window)
+            a=(rect.x,rect.y,rect.width,rect.height);b=(surface.x,surface.y,surface.width,surface.height)
+            need(b[0]<=a[0] and b[1]<=a[1] and a[0]+a[2]<=b[0]+b[2] and a[1]+a[3]<=b[1]+b[3]
+                 and owner[0]<=b[0] and owner[1]<=b[1] and b[0]+b[2]<=owner[0]+owner[2]
+                 and b[1]+b[3]<=owner[1]+owner[3],'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            return (tuple(path),roles,a,b,owner,current_state.contains(self.ax.StateType.FOCUSED))
+        target_signature=target_witness()
+        focus_snapshot=focus_records()
+        need(any(record[0]==control for record in focus_snapshot)==target_signature[5],
+             'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        if not focus_snapshot:result['focus']='NONE';return finish(control,None)
+        need(all(record[7] is True for record in focus_snapshot),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+        outside=[record for record in focus_snapshot if record[2]!=popup]
+        inside=[record for record in focus_snapshot if record[2]==popup]
+        outside_paths=[]
+        if outside:
+            captured=getattr(self,'keyboard_listing',None)
+            listing=captured[0] if type(captured) is tuple and len(captured)==3 else None
+            scopes=[];actions=[]
+            for node,path,document,interfaces,count,editable,roles,_ in outside:
+                outside_paths.append((node,path))
+                if listing is not None and document==listing:scopes.append('LISTING')
+                elif document is None and self.matches_window(node,window,allow_alert=True,diagnostic=True):
+                    scopes.append('CHROME')
+                else:scopes.append('UNKNOWN')
+                if interfaces is None or count is None or editable is None:
+                    actions.append('UNKNOWN');continue
+                if editable or 'EditableText' in interfaces:
+                    actions.append('ACTION');continue
+                structural={getattr(self.ax.Role,name) for name in
+                            ('DOCUMENT_WEB','PANEL','SECTION','FILLER','GROUPING','SCROLL_PANE','VIEWPORT','LABEL','PARAGRAPH')
+                            if hasattr(self.ax.Role,name)}
+                actions.append('NO_ACTION' if count==0 and roles[0] in structural else
+                               ('ACTION' if count>0 else 'UNKNOWN'))
+            scope=('UNKNOWN' if 'UNKNOWN' in scopes else
+                   ('MIXED' if len(set(scopes))>1 else scopes[0]))
+            action=('UNKNOWN' if 'UNKNOWN' in actions else ('ACTION' if 'ACTION' in actions else 'NO_ACTION'))
+            result.update(outsideScope=scope,outsideAction=action,popupFocus='PRESENT' if inside else 'NONE')
+            if not (scope=='LISTING' and action=='NO_ACTION' and len(outside)==1 and
+                    outside[0][0]==listing and inside):
+                result['focus']='OUTSIDE';return finish(control,None)
+        paths=[]
+        for node,path,_,interfaces,count,editable,_,_ in inside:
+            need(interfaces is not None and count is not None and editable is not None,
+                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            if editable or 'EditableText' in interfaces:
+                result['focus']='POPUP_CONFLICT';return finish(control,None)
+            paths.append((node,path))
         paths.sort(key=lambda item:len(item[1]),reverse=True)
         if any(not any(node==ancestor for ancestor in paths[0][1]) for node,_ in paths):
             result['focus']='POPUP_CONFLICT';return finish(control,None)
         structural={getattr(self.ax.Role,name) for name in
                     ('DOCUMENT_WEB','PANEL','SECTION','FILLER','GROUPING','SCROLL_PANE','VIEWPORT','LABEL','PARAGRAPH')
                     if hasattr(self.ax.Role,name)}
-        if any(node.get_state_set().contains(self.ax.StateType.EDITABLE) for node,_ in paths):
-            result['focus']='POPUP_CONFLICT';return finish(control,None)
         nonstructural=[]
         for node,_ in paths:
-            if node.get_role() not in structural:
+            role=next(record[6][0] for record in inside if record[0]==node)
+            if role not in structural:
                 nonstructural.append(node);continue
-            interfaces=node.get_interfaces()
-            need(isinstance(interfaces,(list,tuple)) and len(interfaces)<=64
-                 and all(type(item) is str for item in interfaces),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-            if 'Action' in interfaces:
-                count=self.ax.Action.get_n_actions(node)
-                need(type(count) is int and 0<=count<=64,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-                if count:nonstructural.append(node)
+            count=next(record[4] for record in inside if record[0]==node)
+            if count:nonstructural.append(node)
         if len(nonstructural)>1 or (nonstructural and nonstructural[0]!=paths[0][0]
                                    and nonstructural[0]!=control):
             result['focus']='POPUP_CONFLICT';return finish(control,None)
@@ -1790,10 +1902,11 @@ class Driver:
             result['focus']='POPUP_CONFLICT';return finish(control,None)
         result['focus']=('TARGET' if len(paths)==1 else 'TARGET_CHAIN') if target else (
                          'OTHER_POPUP' if len(paths)==1 else 'OTHER_POPUP_CHAIN')
-        return finish(control,tuple(paths))
+        if outside:result['focus']='LISTING_POPUP_SAFE'
+        return finish(control,tuple(focus_snapshot))
 
     def focus_unpinned_read(self, bound, facts):
-        popup,window=bound;returned=0
+        popup,window=bound;returned=0;outside_tab=False
         def observe(phase):
             sample,control,current=self.unpinned_read_sample(bound)
             facts['readFocusDiagnostic']={'phase':phase,'tabReturned':returned,**sample}
@@ -1806,22 +1919,31 @@ class Driver:
                 need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
                 facts['readFocusDiagnostic']['phase']='TARGET_FOCUSED'
                 return control,window
-            if sample['focus'] not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or index>=22:break
+            if sample['focus']=='LISTING_POPUP_SAFE':
+                if outside_tab or returned:break
+            elif sample['focus'] not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or index>=22 or outside_tab:break
             def guard():
-                again,other,focused=observe('TAB_ENTERED')
+                again,other,focused=observe('SAMPLE')
                 need(again==sample and other==control and focused==current,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
-            self.key('Tab',window=window,pre_dispatch=guard);returned+=1
+                facts['readFocusDiagnostic']['phase']='TAB_ENTERED'
+            self.key('Tab',window=window,pre_dispatch=guard)
+            if sample['focus']=='LISTING_POPUP_SAFE':outside_tab=True
+            returned+=1
             facts['readFocusDiagnostic']['phase']='TAB_RETURNED';facts['readFocusDiagnostic']['tabReturned']=returned
             time.sleep(.10)
         raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
 
     def activate_unpinned_read(self, captured, bound, facts):
         control,window=captured
+        initial_focus=None
         def guard():
+            nonlocal initial_focus
             sample,current,focused=self.unpinned_read_sample(bound)
             need(sample['candidate']=='ONE' and sample['state']=='ENABLED'
                  and sample['focus'] in ('TARGET','TARGET_CHAIN') and current==control
-                 and focused is not None and any(node==control for node,_ in focused),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                 and focused is not None and any(record[0]==control for record in focused),'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            need(initial_focus is None or focused==initial_focus,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            initial_focus=focused
             facts['readFocusDiagnostic'].update(phase='RETURN_ENTERED',**sample)
         guard();self.key('Return',window=window,pre_dispatch=guard)
         facts['readFocusDiagnostic']['phase']='RETURN_RETURNED'

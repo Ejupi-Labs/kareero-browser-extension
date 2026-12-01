@@ -234,14 +234,25 @@ def project_keyboard_progress(value,stage):
 
 
 def project_read_focus(value,progress,stage):
-    if type(value) is not dict or set(value)!={'phase','tabReturned','candidate','state','focus'} or type(progress) is not list:return None
+    fields={'phase','tabReturned','candidate','state','focus'}
+    outside_fields={'outsideScope','outsideAction','popupFocus'}
+    if type(value) is not dict or set(value) not in (fields,fields|outside_fields) or type(progress) is not list:return None
     phase=value['phase'];count=value['tabReturned'];candidate=value['candidate'];state=value['state'];focus=value['focus'];n=len(progress)
     if stage not in ('KEYBOARD_REOPEN_AND_READ','COMPLETE') or n<9:return None
     if type(count) is not int or not 0<=count<=22 or phase not in ('SAMPLE','TAB_ENTERED','TAB_RETURNED','TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED'):return None
-    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','TARGET_CHAIN','OTHER_POPUP','OTHER_POPUP_CHAIN','POPUP_CONFLICT','NONE','AMBIGUOUS','OUTSIDE'):return None
+    if candidate not in ('ZERO','ONE','MULTIPLE') or state not in ('NOT_SAMPLED','ENABLED','DISABLED','UNAVAILABLE','GEOMETRY_UNAVAILABLE','MARKER_UNAVAILABLE') or focus not in ('NOT_SAMPLED','TARGET','TARGET_CHAIN','OTHER_POPUP','OTHER_POPUP_CHAIN','POPUP_CONFLICT','NONE','AMBIGUOUS','OUTSIDE','LISTING_POPUP_SAFE'):return None
+    if outside_fields<=set(value):
+        if (candidate!='ONE' or state!='ENABLED' or focus not in ('OUTSIDE','POPUP_CONFLICT','LISTING_POPUP_SAFE')
+                or value['outsideScope'] not in ('LISTING','CHROME','MIXED','UNKNOWN')
+                or value['outsideAction'] not in ('NO_ACTION','ACTION','UNKNOWN')
+                or value['popupFocus'] not in ('PRESENT','NONE')):return None
+        if value['popupFocus']=='NONE' and focus!='OUTSIDE':return None
+    elif focus=='LISTING_POPUP_SAFE':return None
+    if focus=='LISTING_POPUP_SAFE' and (value['outsideScope'],value['outsideAction'],value['popupFocus'])!=('LISTING','NO_ACTION','PRESENT'):return None
+    if focus=='LISTING_POPUP_SAFE' and ((phase=='TAB_ENTERED' and count!=0) or (phase=='TAB_RETURNED' and count!=1)):return None
     if candidate!='ONE' and (state!='NOT_SAMPLED' or focus!='NOT_SAMPLED'):return None
     if state!='ENABLED' and focus!='NOT_SAMPLED':return None
-    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('OTHER_POPUP','OTHER_POPUP_CHAIN') or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
+    if phase in ('TAB_ENTERED','TAB_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('OTHER_POPUP','OTHER_POPUP_CHAIN','LISTING_POPUP_SAFE') or (phase=='TAB_RETURNED' and count==0) or (phase=='TAB_ENTERED' and count>=22)):return None
     if phase in ('TARGET_FOCUSED','RETURN_ENTERED','RETURN_RETURNED') and (candidate!='ONE' or state!='ENABLED' or focus not in ('TARGET','TARGET_CHAIN')):return None
     if (n>=11)!=(phase=='RETURN_RETURNED'):return None
     if n==10 and phase not in ('TARGET_FOCUSED','RETURN_ENTERED'):return None
