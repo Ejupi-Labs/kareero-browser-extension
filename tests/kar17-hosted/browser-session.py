@@ -43,7 +43,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_
     'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
     'CHROME_IDENTITY_UNAVAILABLE', 'CHROME_IDENTITY_CHANGED', 'JOURNEY_DEADLINE',
     'FOREGROUND_CHROME_UNAVAILABLE', 'ACCESSIBILITY_TREE_UNAVAILABLE', 'ACCESSIBILITY_BUS_UNAVAILABLE',
-    'CHROME_ACCESSIBILITY_UNAVAILABLE', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
+    'CHROME_ACCESSIBILITY_UNAVAILABLE', 'CHROME_ACCESSIBILITY_AMBIGUOUS', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
     'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
     'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
     'FOLDER_LOCATION_FOCUS_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
@@ -196,7 +196,8 @@ def public_driver(result):
     stage = result.get('stage')
     if stage not in STAGES:
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
-    allowed = {'packageChannel': 'DEVELOPER_LOAD_UNPACKED', 'initialPreview': 'EMPTY_OBSERVED',
+    allowed = {'browserAccessibility': 'OWNED_APPLICATION_OBSERVED',
+               'packageChannel': 'DEVELOPER_LOAD_UNPACKED', 'initialPreview': 'EMPTY_OBSERVED',
                'firstEscape': 'LISTING_CONTEXT_OBSERVED', 'keyboardOpen': 'NAMED_ACTION_AND_POPUP_OBSERVED',
                'readFocus': 'NAMED_FOCUS_OBSERVED', 'readEnter': 'NATIVE_DISPATCH_RETURNED',
                'preview': 'SYNTHETIC_PROVENANCE_FIELDS_OBSERVED',
@@ -359,7 +360,8 @@ def main():
         children['chrome'] = start([CHROME, '--user-data-dir=' + str(profile), '--force-renderer-accessibility',
                                     '--no-first-run',
                                     'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'],
-                                   env, capture_stderr=True)
+                                   {**env, 'ACCESSIBILITY_ENABLED': '1'}, capture_stderr=True)
+        facts['accessibilityActivation'] = 'CHROME_AURALINUX_ENV_ENABLED'
         facts['startupMode'] = 'FIRST_RUN_FLOW_SUPPRESSED'
         root = children['chrome'][0]
         startup_thread = threading.Thread(target=collect_startup_log, args=(root.stderr, startup_stop, startup_log), daemon=True)

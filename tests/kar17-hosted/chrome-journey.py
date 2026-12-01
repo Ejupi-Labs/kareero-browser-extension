@@ -125,14 +125,24 @@ class Driver:
             pending.extend(child for index in reversed(range(count))
                            if (child := node.get_child_at_index(index)) is not None)
 
-    def roots(self):
+    def roots(self, *, allow_absent=False):
         desktop = self.ax.get_desktop(0)
         need(desktop is not None and 0 <= desktop.get_child_count() <= 40, 'ACCESSIBILITY_BUS_UNAVAILABLE')
         owned = [app for index in range(desktop.get_child_count())
                  if (app := desktop.get_child_at_index(index)) is not None and app.get_process_id() == self.pid]
+        need(len(owned) <= 1, 'CHROME_ACCESSIBILITY_AMBIGUOUS')
+        if allow_absent and not owned:
+            return None
         need(len(owned) == 1, 'CHROME_ACCESSIBILITY_UNAVAILABLE')
         owned[0].clear_cache()
         return owned[0]
+
+    def await_owned_accessibility(self):
+        window = self.bound_window()
+        application = self.await_value(lambda: self.roots(allow_absent=True),
+                                       'CHROME_ACCESSIBILITY_UNAVAILABLE', seconds=8)
+        need(self.bound_window() == window, 'FOREGROUND_CHROME_CHANGED')
+        return application
 
     def native_rect(self, node):
         item = node.get_component_iface()
@@ -319,6 +329,8 @@ class Driver:
 
 def run(scope, ax, facts):
     driver = Driver(scope, ax)
+    driver.await_owned_accessibility()
+    facts['browserAccessibility'] = 'OWNED_APPLICATION_OBSERVED'
     facts['stage'] = 'LOAD_UNPACKED'
     identifier = driver.install()
     driver.popup_uri = 'chrome-extension://' + identifier + '/popup.html'
