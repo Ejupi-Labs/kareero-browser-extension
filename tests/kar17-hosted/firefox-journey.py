@@ -2,6 +2,8 @@
 """Owned Firefox action-popup verification; no browser is launched here."""
 import json
 import ctypes
+import socket
+import struct
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -114,20 +116,33 @@ def stable_profile_uuid(profile):
     except (OSError,ValueError,TypeError):raise Stop('PROFILE_UUID_UNAVAILABLE') from None
 
 
+class XResClient(ctypes.Structure):
+    _fields_=[('resource_base',ctypes.c_ulong),('resource_mask',ctypes.c_ulong)]
+
+class XResClientIdSpec(ctypes.Structure):
+    _fields_=[('client',ctypes.c_ulong),('mask',ctypes.c_uint)]
+
+class XResClientIdValue(ctypes.Structure):
+    _fields_=[('spec',XResClientIdSpec),('length',ctypes.c_long),('value',ctypes.c_void_p)]
+
+
 class NativePointer:
     """Strict root-to-owned-client leaf proof on the existing X display."""
-    def __init__(self, display, window):
-        self.display_name=display;self.window=int(window);self.display=None;self.lib=None;self.error=False;self.handler_installed=False
+    def __init__(self, display, window, pid, binary, profile, start):
+        self.display_name=display;self.window=int(window);self.pid=pid;self.binary=binary;self.profile=profile;self.start=start
+        self.display=None;self.lib=None;self.error=False;self.handler_installed=False
 
     def __enter__(self):
         try:
             lib=ctypes.CDLL('libX11.so.6');P=ctypes.c_void_p;W=ctypes.c_ulong;I=ctypes.c_int
             lib.XOpenDisplay.argtypes=[ctypes.c_char_p];lib.XOpenDisplay.restype=P
             lib.XDefaultRootWindow.argtypes=[P];lib.XDefaultRootWindow.restype=W
+            lib.XConnectionNumber.argtypes=[P];lib.XConnectionNumber.restype=I
             lib.XTranslateCoordinates.argtypes=[P,W,W,I,I,ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(W)];lib.XTranslateCoordinates.restype=I
             lib.XQueryPointer.argtypes=[P,W,ctypes.POINTER(W),ctypes.POINTER(W),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(ctypes.c_uint)];lib.XQueryPointer.restype=I
             lib.XSync.argtypes=[P,I];lib.XSync.restype=I
             lib.XCloseDisplay.argtypes=[P];lib.XCloseDisplay.restype=I
+            lib.XFree.argtypes=[P];lib.XFree.restype=I
             lib.XSetErrorHandler.argtypes=[P];lib.XSetErrorHandler.restype=P
             display=lib.XOpenDisplay(self.display_name.encode('ascii'))
             need(bool(display),'POINTER_NATIVE_UNAVAILABLE')
@@ -155,7 +170,103 @@ class NativePointer:
                 finally:
                     self.lib.XCloseDisplay(self.display);self.display=None
 
-    def path(self,x,y):
+    def server_identity(self):
+        """Bind the actual local X socket peer and shared PID namespace."""
+        try:
+            fd=self.lib.XConnectionNumber(self.display)
+            need(type(fd) is int and fd>=0,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            with socket.socket(fileno=os.dup(fd)) as peer:
+                need(peer.family==socket.AF_UNIX,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+                raw=peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i'))
+            pid,uid,gid=struct.unpack('3i',raw)
+            need(pid>0 and uid==os.geteuid(),'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            process=Path('/proc')/str(pid);info=process.stat()
+            exe=(process/'exe').stat();expected=Path('/usr/bin/Xvfb').stat()
+            need(info.st_uid==uid and (exe.st_dev,exe.st_ino)==(expected.st_dev,expected.st_ino),'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            fields=(process/'stat').read_text(encoding='ascii').rsplit(')',1)[1].split()
+            need(len(fields)>19 and fields[0]!='Z','POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            def namespace(path):
+                value=path.stat();return (value.st_dev,value.st_ino)
+            own_ns=namespace(Path('/proc/self/ns/pid'))
+            need(namespace(process/'ns/pid')==own_ns and namespace(Path('/proc')/str(self.pid)/'ns/pid')==own_ns,
+                 'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            return (pid,uid,fields[19],exe.st_dev,exe.st_ino,own_ns)
+        except Stop:raise
+        except Exception:raise Stop('POINTER_XRES_NAMESPACE_UNAVAILABLE') from None
+
+    def verify_owners(self, path):
+        diag=getattr(self,'diagnostic',None)
+        try:
+            need(process_start(self.pid,self.binary,self.profile)==self.start,'FIREFOX_IDENTITY_CHANGED')
+            peer=self.server_identity()
+            try:
+                xres=ctypes.CDLL('libXRes.so.1');P=ctypes.c_void_p;I=ctypes.c_int;L=ctypes.c_long
+                xres.XResQueryExtension.argtypes=[P,ctypes.POINTER(I),ctypes.POINTER(I)];xres.XResQueryExtension.restype=I
+                xres.XResQueryVersion.argtypes=[P,ctypes.POINTER(I),ctypes.POINTER(I)];xres.XResQueryVersion.restype=I
+                xres.XResQueryClients.argtypes=[P,ctypes.POINTER(I),ctypes.POINTER(ctypes.POINTER(XResClient))];xres.XResQueryClients.restype=I
+                xres.XResQueryClientIds.argtypes=[P,L,ctypes.POINTER(XResClientIdSpec),ctypes.POINTER(L),ctypes.POINTER(ctypes.POINTER(XResClientIdValue))];xres.XResQueryClientIds.restype=I
+                xres.XResGetClientPid.argtypes=[ctypes.POINTER(XResClientIdValue)];xres.XResGetClientPid.restype=I
+                xres.XResClientIdsDestroy.argtypes=[L,ctypes.POINTER(XResClientIdValue)];xres.XResClientIdsDestroy.restype=None
+            except Exception:raise Stop('POINTER_XRES_UNAVAILABLE') from None
+            major,minor,event,error=I(),I(),I(),I();self.error=False
+            supported=xres.XResQueryExtension(self.display,ctypes.byref(event),ctypes.byref(error))
+            version=xres.XResQueryVersion(self.display,ctypes.byref(major),ctypes.byref(minor)) if supported else 0
+            self.lib.XSync(self.display,0)
+            need(bool(supported) and bool(version) and not self.error and major.value==1 and minor.value>=2,'POINTER_XRES_UNAVAILABLE')
+            def client_range(xid):
+                # Query the same connected X server; range records are CARD32.
+                need(type(xid) is int and 0<xid<=0xffffffff,'POINTER_XRES_AMBIGUOUS')
+                count=I();clients=ctypes.POINTER(XResClient)();self.error=False
+                status=xres.XResQueryClients(self.display,ctypes.byref(count),ctypes.byref(clients))
+                self.lib.XSync(self.display,0)
+                try:
+                    need(bool(status) and not self.error,'POINTER_XRES_UNAVAILABLE')
+                    need(0<count.value<=512 and bool(clients),'POINTER_XRES_AMBIGUOUS')
+                    ranges=[]
+                    for i in range(count.value):
+                        base,mask=clients[i].resource_base,clients[i].resource_mask
+                        need(0<=base<=0xffffffff and 0<mask<=0xffffffff and not base & mask,'POINTER_XRES_AMBIGUOUS')
+                        for old_base,old_mask in ranges:
+                            need(bool((base ^ old_base) & (~(mask | old_mask) & 0xffffffff)), 'POINTER_XRES_AMBIGUOUS')
+                        ranges.append((base,mask))
+                    matches=[(base,mask) for base,mask in ranges if (xid & (~mask & 0xffffffff))==base]
+                    need(len(matches)==1 and matches[0][0]!=0,'POINTER_XRES_AMBIGUOUS')
+                    return matches[0]
+                finally:
+                    if bool(clients):self.lib.XFree(ctypes.cast(clients,P))
+            owned=path[path.index(self.window):]
+            for xid in owned:
+                need(process_start(self.pid,self.binary,self.profile)==self.start,'FIREFOX_IDENTITY_CHANGED')
+                need(self.server_identity()==peer,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+                expected_range=client_range(xid)
+                need(self.server_identity()==peer,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+                spec=XResClientIdSpec(xid,2);count=L();values=ctypes.POINTER(XResClientIdValue)();self.error=False
+                status=xres.XResQueryClientIds(self.display,1,ctypes.byref(spec),ctypes.byref(count),ctypes.byref(values))
+                self.lib.XSync(self.display,0)
+                try:
+                    need(status==0 and not self.error,'POINTER_XRES_UNAVAILABLE')
+                    need(count.value==1 and bool(values),'POINTER_XRES_AMBIGUOUS')
+                    value=values[0]
+                    need(value.spec.mask==2 and value.spec.client in (xid,expected_range[0]) and value.length==4 and bool(value.value),'POINTER_XRES_AMBIGUOUS')
+                    owner=xres.XResGetClientPid(ctypes.byref(values[0]))
+                    need(owner>0,'POINTER_XRES_AMBIGUOUS')
+                    need(owner==self.pid,'POINTER_XRES_FOREIGN')
+                finally:
+                    if bool(values) and 0<=count.value<=16:xres.XResClientIdsDestroy(count.value,values)
+                need(client_range(xid)==expected_range,'POINTER_XRES_AMBIGUOUS')
+                need(process_start(self.pid,self.binary,self.profile)==self.start,'FIREFOX_IDENTITY_CHANGED')
+                need(self.server_identity()==peer,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
+            if diag is not None:diag['xres']='OWNED'
+        except Stop as exc:
+            if diag is not None:diag['xres']=('FOREIGN' if str(exc)=='POINTER_XRES_FOREIGN' else
+                'AMBIGUOUS' if str(exc)=='POINTER_XRES_AMBIGUOUS' else
+                'NAMESPACE_UNAVAILABLE' if str(exc)=='POINTER_XRES_NAMESPACE_UNAVAILABLE' else 'UNAVAILABLE')
+            raise
+        except Exception:
+            if diag is not None:diag['xres']='UNAVAILABLE'
+            raise Stop('POINTER_XRES_UNAVAILABLE') from None
+
+    def raw_path(self,x,y):
         I,W=ctypes.c_int,ctypes.c_ulong;path=[];dest=self.root
         for _ in range(16):
             dx,dy,child=I(),I(),W();self.error=False
@@ -166,12 +277,22 @@ class NativePointer:
             need(child.value not in path and child.value != self.root,'POINTER_HIT_UNAVAILABLE')
             path.append(child.value);dest=child.value
         else:raise Stop('POINTER_HIT_UNAVAILABLE')
-        diag=getattr(self,'diagnostic',None)
+        return tuple(path)
+
+    def path(self,x,y,expected_path=None):
+        path=self.raw_path(x,y);diag=getattr(self,'diagnostic',None)
+        if expected_path is not None and path != expected_path:
+            if diag is not None:diag['xres']='PATH_CHANGED'
+            raise Stop('POINTER_XRES_PATH_CHANGED')
         if diag is not None:
             diag['topology']=('NO_LEAF' if not path else 'CLIENT_LEAF' if path[-1]==self.window
                               else 'CLIENT_WITH_DEEPER_LEAF' if self.window in path else 'OUTSIDE_OR_FOREIGN')
-        need(bool(path) and path[-1]==self.window,'POINTER_HIT_UNAVAILABLE')
-        return tuple(path)
+        need(bool(path) and self.window in path,'POINTER_HIT_UNAVAILABLE')
+        self.verify_owners(path)
+        if self.raw_path(x,y)!=path:
+            if diag is not None:diag['xres']='PATH_CHANGED'
+            raise Stop('POINTER_XRES_PATH_CHANGED')
+        return path
 
     def pointer(self):
         I,W=ctypes.c_int,ctypes.c_ulong;root,child=W(),W();rx,ry,wx,wy=I(),I(),I(),I();mask=ctypes.c_uint();self.error=False
@@ -185,16 +306,19 @@ class NativePointer:
         need((mask.value & 0x1fff)==0,'POINTER_HIT_UNAVAILABLE')
         return rx.value,ry.value,child.value
 
-    def before_move(self,x,y):
+    def before_move(self,x,y,expected_path=None):
         diag=getattr(self,'diagnostic',None);self.target_point=(x,y)
         if diag is not None:diag['phase']='NATIVE_CURRENT'
         px,py,_=self.pointer() # Reject held buttons/modifiers before any pointer input.
         if diag is not None:diag['phase']='NATIVE_TOPOLOGY'
-        return self.path(x,y),(px,py)
+        return self.path(x,y,expected_path),(px,py)
 
     def after_move(self,x,y,path):
         px,py,child=self.pointer()
-        need((px,py)==(x,y) and bool(path) and child==path[0] and self.path(x,y)==path,'POINTER_HIT_UNAVAILABLE')
+        need((px,py)==(x,y) and bool(path) and child==path[0],'POINTER_HIT_UNAVAILABLE')
+        self.path(x,y,path)
+        px,py,child=self.pointer()
+        need((px,py)==(x,y) and child==path[0],'POINTER_HIT_UNAVAILABLE')
 
 
 def checked_xpi(path):
@@ -1960,7 +2084,7 @@ class Driver:
             if geometry is not None:
                 r=self.rect(node);need(((r.x,r.y,r.width,r.height),address_client_geometry(window))==geometry,'POINTER_TARGET_UNAVAILABLE')
             self.assert_pointer_listing();need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
-            allowed={'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE',
+            allowed={'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE',
                      'POINTER_TARGET_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE',
                      'FOREGROUND_FIREFOX_CHANGED','OWNED_LISTING_UNAVAILABLE'}
             snapshot=dict(diagnostic);snapshot['reason']=reason if reason in allowed or reason=='PREMOVE_PASSED' else 'UNAVAILABLE'
@@ -2032,14 +2156,14 @@ class Driver:
         return (node,window,box,client,tuple(path),point)
 
     def pointer_click(self, kind, bound=None):
-        diagnostic={'phase':'TARGET_BOX','box':'UNAVAILABLE','point':'UNAVAILABLE','mask':'UNAVAILABLE','topology':'UNAVAILABLE'} if kind=='EXTENSIONS' else None
+        diagnostic={'phase':'TARGET_BOX','box':'UNAVAILABLE','point':'UNAVAILABLE','mask':'UNAVAILABLE','topology':'UNAVAILABLE','xres':'UNAVAILABLE'} if kind=='EXTENSIONS' else None
         self._pointer_gate_diagnostic=diagnostic;self._pointer_gate_target=None;self._pointer_gate_geometry=None;published=False
         try:
             snapshot=self.pointer_target(kind,bound);node,window,box,client,ancestors,(x,y)=snapshot
             need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
             need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
             if diagnostic is not None:diagnostic['phase']='NATIVE_OPEN'
-            with NativePointer(self.scope['display'],window) as native_pointer:
+            with NativePointer(self.scope['display'],window,self.pid,self.scope['binaryPath'],self.scope['profileDir'],self.start) as native_pointer:
                 native_pointer.diagnostic=diagnostic
                 path,position=native_pointer.before_move(x,y)
                 need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
@@ -2051,7 +2175,7 @@ class Driver:
                     need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
                     need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
                     need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
-                    path,position=native_pointer.before_move(x,y)
+                    path,position=native_pointer.before_move(x,y,path)
                     need(self.pointer_target(kind,bound)==snapshot,'POINTER_TARGET_UNAVAILABLE')
                 self.mark_pointer_progress(kind+'_BOUND')
                 if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
@@ -2062,6 +2186,7 @@ class Driver:
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
                 self.assert_pointer_listing()
                 native_pointer.after_move(x,y,path)
+                need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
                 native(['click','1'])
             self.mark_pointer_progress(kind+'_CLICK_RETURNED')
         except Stop as exc:
@@ -2246,7 +2371,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
-    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
+    'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})
 

@@ -58,6 +58,7 @@ REASONS = {'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILA
     'CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
     'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','TOOLBAR_SOURCE_MARKER_UNAVAILABLE',
     'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY',
+    'POINTER_XRES_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_PATH_CHANGED',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
     'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
@@ -214,27 +215,35 @@ POINTER_STEPS=('EXTENSIONS_BOUND','EXTENSIONS_CLICK_RETURNED','PRIMARY_BOUND','P
 
 
 def project_pointer_gate(value,stage,reason,progress):
-    keys={'phase','box','point','mask','topology','reason'}
+    keys={'phase','box','point','mask','topology','xres','reason'}
     if type(value) is not dict or set(value)!=keys or any(type(v) is not str for v in value.values()):return None
-    phase=value['phase'];box=value['box'];point=value['point'];mask=value['mask'];topology=value['topology'];cause=value['reason']
-    reasons=('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE',
-             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','OWNED_LISTING_UNAVAILABLE','UNAVAILABLE')
-    if phase not in ('TARGET_BOX','AX_HIT','NATIVE_OPEN','NATIVE_CURRENT','NATIVE_TOPOLOGY','READY') or box not in ('UNAVAILABLE','INVALID','UNDERSIZE','CONTAINED','OUTSIDE') or point not in ('UNAVAILABLE','AT_TARGET','ELSEWHERE') or mask not in ('UNAVAILABLE','CLEAR','HELD') or topology not in ('UNAVAILABLE','NO_LEAF','CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF','OUTSIDE_OR_FOREIGN'):return None
+    phase=value['phase'];box=value['box'];point=value['point'];mask=value['mask'];topology=value['topology'];xres=value['xres'];cause=value['reason']
+    if phase not in ('TARGET_BOX','AX_HIT','NATIVE_OPEN','NATIVE_CURRENT','NATIVE_TOPOLOGY','READY') or box not in ('UNAVAILABLE','INVALID','UNDERSIZE','CONTAINED','OUTSIDE') or point not in ('UNAVAILABLE','AT_TARGET','ELSEWHERE') or mask not in ('UNAVAILABLE','CLEAR','HELD') or topology not in ('UNAVAILABLE','NO_LEAF','CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF','OUTSIDE_OR_FOREIGN') or xres not in ('UNAVAILABLE','OWNED','FOREIGN','AMBIGUOUS','NAMESPACE_UNAVAILABLE','PATH_CHANGED'):return None
     if phase=='READY':
-        if (box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR' or topology!='CLIENT_LEAF' or cause!='PREMOVE_PASSED' or stage not in ('FIRST_TOOLBAR_OPEN','POINTER_READ')):return None
-    else:
-        if stage!='FIRST_TOOLBAR_OPEN' or progress is not None or cause not in reasons:return None
-        if cause!=reason and not (cause=='UNAVAILABLE' and reason=='HOSTED_INTERACTION_UNAVAILABLE'):return None
-        if phase=='TARGET_BOX' and (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE'):return None
-        if phase=='TARGET_BOX' and box in ('UNDERSIZE','OUTSIDE') and cause!='POINTER_HIT_UNAVAILABLE':return None
-        if phase=='TARGET_BOX' and box=='INVALID' and cause not in ('POINTER_HIT_UNAVAILABLE','UNAVAILABLE'):return None
-        if phase in ('AX_HIT','NATIVE_OPEN') and (box!='CONTAINED' or (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE')):return None
-        if phase=='NATIVE_OPEN' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
-        if phase=='NATIVE_CURRENT' and (box!='CONTAINED' or topology!='UNAVAILABLE' or not ((point=='UNAVAILABLE' and mask=='UNAVAILABLE') or (point in ('AT_TARGET','ELSEWHERE') and mask=='HELD' and cause=='POINTER_HIT_UNAVAILABLE'))):return None
-        if phase=='NATIVE_CURRENT' and point=='UNAVAILABLE' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
-        if phase=='NATIVE_TOPOLOGY' and (box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR'):return None
-        if phase=='NATIVE_TOPOLOGY' and topology in ('NO_LEAF','CLIENT_WITH_DEEPER_LEAF','OUTSIDE_OR_FOREIGN') and cause!='POINTER_HIT_UNAVAILABLE':return None
-        if phase=='NATIVE_TOPOLOGY' and topology=='UNAVAILABLE' and cause not in ('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+        if (box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR' or topology not in ('CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF') or xres!='OWNED' or cause!='PREMOVE_PASSED' or stage not in ('FIRST_TOOLBAR_OPEN','POINTER_READ')):return None
+        return dict(value)
+    reasons=('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_AX_UNAVAILABLE','POINTER_TARGET_UNAVAILABLE',
+             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE','NATIVE_GEOMETRY_UNAVAILABLE','FOREGROUND_FIREFOX_CHANGED','OWNED_LISTING_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','UNAVAILABLE',
+             'POINTER_XRES_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_PATH_CHANGED')
+    if stage!='FIRST_TOOLBAR_OPEN' or progress is not None or cause not in reasons:return None
+    if cause!=reason and not (cause=='UNAVAILABLE' and reason=='HOSTED_INTERACTION_UNAVAILABLE'):return None
+    if phase!='NATIVE_TOPOLOGY' and cause.startswith('POINTER_XRES_'):return None
+    if phase!='NATIVE_TOPOLOGY' and xres!='UNAVAILABLE':return None
+    if phase=='TARGET_BOX' and (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE'):return None
+    if phase=='TARGET_BOX' and box in ('UNDERSIZE','OUTSIDE') and cause!='POINTER_HIT_UNAVAILABLE':return None
+    if phase=='TARGET_BOX' and box=='INVALID' and cause not in ('POINTER_HIT_UNAVAILABLE','UNAVAILABLE'):return None
+    if phase in ('AX_HIT','NATIVE_OPEN') and (box!='CONTAINED' or (point,mask,topology)!=('UNAVAILABLE','UNAVAILABLE','UNAVAILABLE')):return None
+    if phase=='NATIVE_OPEN' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+    if phase=='NATIVE_CURRENT' and (box!='CONTAINED' or topology!='UNAVAILABLE' or not ((point=='UNAVAILABLE' and mask=='UNAVAILABLE') or (point in ('AT_TARGET','ELSEWHERE') and mask=='HELD' and cause=='POINTER_HIT_UNAVAILABLE'))):return None
+    if phase=='NATIVE_CURRENT' and point=='UNAVAILABLE' and cause not in ('POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE'):return None
+    if phase=='NATIVE_TOPOLOGY':
+        if box!='CONTAINED' or point not in ('AT_TARGET','ELSEWHERE') or mask!='CLEAR':return None
+        if topology in ('NO_LEAF','OUTSIDE_OR_FOREIGN') and (cause!='POINTER_HIT_UNAVAILABLE' or xres!='UNAVAILABLE'):return None
+        if topology=='UNAVAILABLE' and (cause not in ('POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','UNAVAILABLE') or xres!='UNAVAILABLE'):return None
+        xres_causes={'POINTER_XRES_UNAVAILABLE':'UNAVAILABLE','POINTER_XRES_AMBIGUOUS':'AMBIGUOUS','POINTER_XRES_FOREIGN':'FOREIGN','POINTER_XRES_NAMESPACE_UNAVAILABLE':'NAMESPACE_UNAVAILABLE','POINTER_XRES_PATH_CHANGED':'PATH_CHANGED'}
+        if cause in xres_causes and (topology not in ('CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF') or xres!=xres_causes[cause]):return None
+        if xres in ('FOREIGN','AMBIGUOUS','NAMESPACE_UNAVAILABLE','PATH_CHANGED') and xres_causes.get(cause)!=xres:return None
+        if xres=='OWNED' and (topology not in ('CLIENT_LEAF','CLIENT_WITH_DEEPER_LEAF') or cause not in ('POINTER_NATIVE_UNAVAILABLE','POINTER_HIT_UNAVAILABLE','UNAVAILABLE')):return None
     return dict(value)
 
 
@@ -244,6 +253,9 @@ def pointer_progress_valid(value,stage,origin):
     progress=value.get('pointerProgress')
     if 'pointerProgress' in value and (type(progress) is not str or progress not in POINTER_STEPS):return False
     n=0 if progress is None else POINTER_STEPS.index(progress)+1
+    if n:
+        gate=project_pointer_gate(value.get('pointerGateDiagnostic'),stage,value.get('reason'),progress)
+        if gate is None or gate['phase']!='READY' or gate['xres']!='OWNED':return False
     if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and n!=0:return False
     if stage=='FIRST_TOOLBAR_OPEN' and n>6:return False
     if stage=='POINTER_READ' and n<6:return False
@@ -265,7 +277,9 @@ def pointer_preview_qualified(value):
     evidence=project_install_evidence(value,value.get('stage'))
     return (evidence is not None and evidence['after']=='ACTIVE_MATCH' and evidence['popupOrigin']=='NAMED_POPUP_MATCH'
             and value.get('stage')=='POINTER_READ' and pointer_progress_valid(value,'POINTER_READ','NAMED_POPUP_MATCH')
-            and value.get('pointerProgress')=='PREVIEW_OBSERVED')
+            and value.get('pointerProgress')=='PREVIEW_OBSERVED'
+            and (gate:=project_pointer_gate(value.get('pointerGateDiagnostic'),'POINTER_READ',value.get('reason'),value.get('pointerProgress'))) is not None
+            and gate['phase']=='READY' and gate['xres']=='OWNED')
 
 
 def popup_progress_valid(value,stage,origin):
@@ -427,7 +441,7 @@ SESSION_REASONS = {'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILA
     'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
     'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
     'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
-    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE',
+    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE','POINTER_XRES_LIBRARY_UNAVAILABLE',
     'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
 
 
@@ -450,6 +464,11 @@ def settle_driver_timeout(child, pidfd):
 
 def pointer_library_available():
     try:ctypes.CDLL('libX11.so.6');return True
+    except OSError:return False
+
+
+def pointer_xres_library_available():
+    try:ctypes.CDLL('libXRes.so.1');return True
     except OSError:return False
 
 
@@ -516,6 +535,8 @@ def main():
         home=scope/'browser-home'
         need(pointer_library_available(),'POINTER_LIBRARY_UNAVAILABLE')
         facts['pointerLibrary']='LIBX11_LOADED'
+        need(pointer_xres_library_available(),'POINTER_XRES_LIBRARY_UNAVAILABLE')
+        facts['pointerXresLibrary']='LIBXRES_LOADED'
         need(owned_bus(home,uid),'DBUS_PATH_UNAVAILABLE')
         facts['dbus']='OWNED_PATH_SOCKET'
         env=dict(os.environ)
