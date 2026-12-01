@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only private cgroup/namespace join for the hosted outer owner."""
 import json
+import hashlib
 import errno
 import os
 from pathlib import Path
@@ -39,6 +40,57 @@ def parse_uid_status(data):
     return tuple(int(item) for item in fields[1:])
 
 
+def exact_uid_slots(status, uid):
+    return parse_uid_status(status) == (uid, uid, uid, uid)
+
+
+def proc_parent(data, pid):
+    parse_proc_start(data, pid, require_live=True)
+    fields = data[data.rfind(b')') + 1:].split()
+    if not fields[1].isdigit():
+        raise ValueError('parent')
+    return int(fields[1])
+
+
+def renderer_fields(status, pid):
+    def field(name):
+        rows = [line.split()[1:] for line in status.splitlines() if line.startswith(name + b':')]
+        if len(rows) != 1 or not rows[0] or any(not item.isdigit() for item in rows[0]):
+            raise ValueError('status')
+        return tuple(int(item) for item in rows[0])
+    nspid = field(b'NSpid')
+    seccomp = field(b'Seccomp')
+    if nspid[0] != pid or any(item <= 0 for item in nspid) or len(seccomp) != 1:
+        raise ValueError('status')
+    return nspid, seccomp[0]
+
+
+def sandbox_args_safe(args):
+    bypass = (b'--no-sandbox', b'--disable-sandbox', b'--disable-setuid-sandbox',
+              b'--disable-seccomp-filter-sandbox', b'--disable-namespace-sandbox',
+              b'--disable-gpu-sandbox', b'--single-process', b'--no-zygote')
+    return not any(arg == option or arg.startswith(option + b'=') for arg in args for option in bypass)
+
+
+def qualifying_renderer(records, root):
+    if root not in records:
+        return None
+    root_entry = records[root]
+    for pid, candidate in records.items():
+        if pid == root or candidate['exe'] != '/opt/google/chrome/chrome' or b'--type=renderer' not in candidate['args']:
+            continue
+        if (candidate['seccomp'] != 2 or len(candidate['nspid']) <= len(root_entry['nspid'])
+                or candidate['pidns'] == root_entry['pidns']):
+            continue
+        current, seen = candidate['parent'], {pid}
+        while current != root and current in records and current not in seen:
+            seen.add(current)
+            current = records[current]['parent']
+        if current == root:
+            return pid
+    return None
+
+
 def only_loopback(pid, *, require_lo=False):
     def query(*args):
         value = subprocess.run(['/usr/bin/nsenter', '--net=/proc/' + str(pid) + '/ns/net',
@@ -54,7 +106,7 @@ def only_loopback(pid, *, require_lo=False):
                     for item in routes))
 
 
-def probe(token, uid):
+def probe(token, uid, phase):
     if os.geteuid() != 0 or not re.fullmatch(r'[0-9a-f]{32}', token) or uid <= 0:
         return fail()
     group = Path('/sys/fs/cgroup') / ('kar17-' + token)
@@ -64,6 +116,16 @@ def probe(token, uid):
     if not members or len(members) > 256 or any(not item.isdecimal() for item in members):
         return fail()
     scope = Path('/run') / ('kar17-hosted-' + token)
+    if phase not in ('pre', 'post'):
+        return fail()
+    if phase == 'post':
+        request = scope / 'browser-home/post-attestation-request'
+        fd = os.open(request, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600 and stream.read(32) == b'POST_DRIVER\n'):
+                return fail()
     leaf = scope / 'browser-home/driver-scope.json'
     fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
@@ -89,9 +151,11 @@ def probe(token, uid):
     found_chrome = found_display = False
     starts = {}
     bound_nets = {}
+    records = {}
     for member in members:
         process = Path('/proc') / member
-        uids = parse_uid_status((process / 'status').read_bytes())
+        status = (process / 'status').read_bytes()
+        uids = parse_uid_status(status)
         if uids[0] != uid:
             continue
         starts[member] = proc_start(member)
@@ -103,6 +167,22 @@ def probe(token, uid):
         process_nets.setdefault(identity, int(member))
         exe = os.readlink(process / 'exe')
         args = (process / 'cmdline').read_bytes().split(b'\0')
+        stat_data = (process / 'stat').read_bytes()
+        parent = proc_parent(stat_data, member)
+        if parse_proc_start(stat_data, member, require_live=True) != starts[member]:
+            return fail()
+        if exe == '/opt/google/chrome/chrome':
+            if ((int(member) == chrome or b'--type=renderer' in args) and not exact_uid_slots(status, uid)):
+                return fail()
+            if not sandbox_args_safe(args):
+                return fail()
+            nspid, seccomp = renderer_fields(status, int(member))
+            pidns = os.stat(process / 'ns/pid')
+            records[int(member)] = {'parent': parent, 'exe': exe, 'args': args, 'nspid': nspid,
+                                    'seccomp': seccomp, 'pidns': (pidns.st_dev, pidns.st_ino),
+                                    'status': status}
+        else:
+            records[int(member)] = {'parent': parent, 'exe': exe, 'args': args}
         if int(member) == chrome:
             if (exe != '/opt/google/chrome/chrome' or os.fsencode('--user-data-dir=' + data['profileDir']) not in args
                     or b'--force-renderer-accessibility' not in args
@@ -120,15 +200,40 @@ def probe(token, uid):
             display_net = identity
     if not found_chrome or not found_display or chrome_net is None or chrome_net != display_net or len(process_nets) > 8:
         return fail()
+    renderer = qualifying_renderer(records, chrome)
+    if renderer is None:
+        return {'outcome': 'UNAVAILABLE', 'reason': 'RENDERER_NOT_OBSERVED'}
     if not all(only_loopback(pid, require_lo=identity == chrome_net) for identity, pid in process_nets.items()):
         return fail()
     for member, start in starts.items():
         net = os.stat(Path('/proc') / member / 'ns/net')
-        if proc_start(member) != start or (net.st_dev, net.st_ino) != bound_nets[member]:
+        current = (Path('/proc') / member / 'stat').read_bytes()
+        status = (Path('/proc') / member / 'status').read_bytes()
+        if (parse_proc_start(current, member, require_live=True) != start
+                or proc_parent(current, member) != records[int(member)]['parent']
+                or parse_uid_status(status)[0] != uid
+                or (net.st_dev, net.st_ino) != bound_nets[member]):
             return fail()
     if (group / 'cgroup.procs').read_text(encoding='ascii').splitlines() != members:
         return fail()
-    return {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}
+    for pid in (chrome, renderer):
+        process = Path('/proc') / str(pid)
+        record = records[pid]
+        pidns = os.stat(process / 'ns/pid')
+        if (proc_start(pid) != starts[str(pid)] or not exact_uid_slots((process / 'status').read_bytes(), uid)
+                or os.readlink(process / 'exe') != record['exe']
+                or (process / 'cmdline').read_bytes().split(b'\0') != record['args']
+                or renderer_fields((process / 'status').read_bytes(), pid) != (record['nspid'], record['seccomp'])
+                or (pidns.st_dev, pidns.st_ino) != record['pidns']):
+            return fail()
+    group_info = group.stat()
+    exe_info = (Path('/proc') / str(chrome) / 'exe').stat()
+    installed = Path('/opt/google/chrome/chrome').stat()
+    if (exe_info.st_dev, exe_info.st_ino) != (installed.st_dev, installed.st_ino):
+        return fail()
+    binding = hashlib.sha256(json.dumps([chrome, starts[str(chrome)].decode('ascii'), uid, group_info.st_dev,
+                           group_info.st_ino, installed.st_dev, installed.st_ino, chrome_net], separators=(',', ':')).encode()).hexdigest()
+    return {'outcome': 'OWNED_CHROME_DISPLAY_RENDERER_MATCHED', 'binding': binding}
 
 
 def scan_uid_once(uid, list_pids, read):
@@ -190,11 +295,11 @@ def main(args):
         if len(args) == 2 and args[0] == '--uid-empty':
             result = {'outcome': uid_observation(int(args[1]))}
         else:
-            result = probe(args[0], int(args[1])) if len(args) == 2 else fail()
+            result = probe(args[0], int(args[1]), args[2]) if len(args) == 3 else fail()
     except (OSError, ValueError, UnicodeError, IndexError, TypeError, subprocess.SubprocessError):
         result = fail()
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-    if result['outcome'] in ('OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED', 'UID_EMPTY'):
+    if result['outcome'] in ('OWNED_CHROME_DISPLAY_RENDERER_MATCHED', 'UID_EMPTY'):
         return 0
     return 1 if result['outcome'] == 'UID_PRESENT' else 2
 

@@ -101,62 +101,6 @@ def parse_proc_stat(text):
     return rest[0], int(rest[1]), rest[19]
 
 
-def process_real_uid(path):
-    status = (path / 'status').read_text(encoding='ascii')
-    match = re.search(r'^Uid:\s*(\d+)\s+\d+\s+\d+\s+\d+\s*$', status, re.M)
-    if not match:
-        raise ValueError('uid')
-    return int(match.group(1)), status
-
-
-def browser_sandbox(pid, uid):
-    """Report a live same-UID renderer, seccomp and mount observation separately."""
-    root = Path('/proc') / str(pid)
-    root_info = parse_proc_stat((root / 'stat').read_text(encoding='ascii'))
-    try:
-        parent_ns = os.stat(root / 'ns/mnt').st_ino
-    except PermissionError:
-        return 'CHROME_MOUNT_READ_DENIED'
-    found = []
-    denied = False
-    for path in Path('/proc').iterdir():
-        if not path.name.isdecimal():
-            continue
-        try:
-            actual_uid, status = process_real_uid(path)
-            if actual_uid != uid:
-                continue
-            state, parent, start = parse_proc_stat((path / 'stat').read_text(encoding='ascii'))
-            args = (path / 'cmdline').read_bytes().split(b'\0')
-            if b'--type=renderer' not in args or state == 'Z':
-                continue
-            seen = set()
-            while parent != pid and parent > 1 and parent not in seen:
-                seen.add(parent)
-                parent_path = Path('/proc') / str(parent)
-                if process_real_uid(parent_path)[0] != uid:
-                    break
-                _, parent, _ = parse_proc_stat((parent_path / 'stat').read_text(encoding='ascii'))
-            if parent != pid:
-                continue
-            match = re.search(r'^Seccomp:\s*(\d+)\s*$', status, re.M)
-            if match and match.group(1) == '2':
-                try:
-                    separate = os.stat(path / 'ns/mnt').st_ino != parent_ns
-                except PermissionError:
-                    denied = True
-                    continue
-                if separate:
-                    found.append((path.name, start))
-        except (OSError, ValueError, IndexError):
-            continue
-    if parse_proc_stat((root / 'stat').read_text(encoding='ascii')) != root_info:
-        return 'CHROME_IDENTITY_CHANGED'
-    if found:
-        return 'SECCOMP_2_SEPARATE_MOUNT'
-    return 'MOUNT_READ_DENIED' if denied else 'QUALIFYING_RENDERER_NOT_OBSERVED'
-
-
 def owned_loopback_listener(pid, port):
     base = Path('/proc') / str(pid)
     before = parse_proc_stat((base / 'stat').read_text(encoding='ascii'))
@@ -198,9 +142,9 @@ def run_evidence(scope, env):
          'scope': 'LOOPBACK_SYNTHETIC_LISTING', 'outcome': 'STOCK_HTML_MATCHED'}, 'FIXTURE_LISTING_UNAVAILABLE')
 
 
-def outer_attested(scope, host_uid, browser_gid):
+def outer_attested(scope, host_uid, browser_gid, phase='pre'):
     try:
-        fd = os.open(scope / 'outer-attestation', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(scope / ('outer-attestation' if phase == 'pre' else 'outer-attestation-after'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as leaf:
             info = os.fstat(leaf.fileno())
             return (stat.S_ISREG(info.st_mode) and info.st_uid == host_uid and info.st_gid == browser_gid
@@ -340,16 +284,18 @@ def main():
         root = children['chrome'][0]
         deadline = time.monotonic() + 20
         while True:
-            need(root.poll() is None and time.monotonic() < deadline, 'CHROME_START_UNAVAILABLE')
+            need(root.poll() is None, 'CHROME_PROCESS_EXITED')
+            need(time.monotonic() < deadline, 'CHROME_START_UNAVAILABLE')
             try:
-                facts['sandboxProbe'] = browser_sandbox(root.pid, uid)
-                if os.readlink('/proc/' + str(root.pid) + '/exe') == CHROME and facts['sandboxProbe'] == 'SECCOMP_2_SEPARATE_MOUNT':
+                if os.readlink('/proc/' + str(root.pid) + '/exe') == CHROME:
                     break
-            except (OSError, ValueError):
+            except PermissionError:
+                # The outer root observer must bind the live direct child before input.
+                break
+            except OSError:
                 pass
             time.sleep(.2)
-        facts.update(chrome='OWNED_PROCESS_OBSERVED', renderer='SECCOMP_2_SEPARATE_MOUNT',
-                     accessibility='FORCE_RENDERER_ACCESSIBILITY')
+        facts.update(chrome='OWNED_PROCESS_OBSERVED', accessibility='FORCE_RENDERER_ACCESSIBILITY')
         descriptor = {'chromePid': root.pid, 'profileDir': str(profile), 'extensionDir': str(extension),
                       'display': DISPLAY, 'xauthority': str(auth)}
         descriptor_path = home / 'driver-scope.json'
@@ -360,7 +306,7 @@ def main():
         while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid):
             need(root.poll() is None and time.monotonic() < deadline, 'OUTER_SCOPE_ATTESTATION_UNAVAILABLE')
             time.sleep(.1)
-        facts['outerBinding'] = 'OWNER_SCOPE_VERIFIED'
+        facts.update(outerBinding='OWNER_SCOPE_VERIFIED', renderer='HOST_NESTED_PID_SECCOMP_2')
         facts['stage'] = 'JOURNEY'
         driver = subprocess.run(['/usr/bin/python3', '-B', str(scope / 'chrome-journey.py'), str(descriptor_path)],
                                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -370,9 +316,16 @@ def main():
         if ((driver.returncode == 0) != (projected['outcome'] == 'READ_PREVIEW_OBSERVED')):
             projected = {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT', 'reason': 'DRIVER_RECEIPT_UNAVAILABLE'}
         facts['journey'] = projected
-        facts['sandboxProbeAfter'] = browser_sandbox(root.pid, uid)
-        need(facts['sandboxProbeAfter'] == 'SECCOMP_2_SEPARATE_MOUNT', 'RENDERER_RECHECK_UNAVAILABLE')
-        facts['rendererAfter'] = 'SECCOMP_2_SEPARATE_MOUNT'
+        request = home / 'post-attestation-request'
+        fd = os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(b'POST_DRIVER\n')
+        deadline = time.monotonic() + 20
+        while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid, 'post'):
+            need(root.poll() is None, 'CHROME_PROCESS_EXITED')
+            need(time.monotonic() < deadline, 'RENDERER_RECHECK_UNAVAILABLE')
+            time.sleep(.1)
+        facts['rendererAfter'] = 'HOST_NESTED_PID_SECCOMP_2'
         need(projected['outcome'] == 'READ_PREVIEW_OBSERVED', 'JOURNEY_INCOMPLETE')
         facts['stage'] = 'HANDOFF'
         facts['outcome'] = 'JOURNEY_OBSERVED_CLEANUP_PENDING'

@@ -35,12 +35,12 @@ PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
-    'browser-session.py': 'd905d3b5f45954a63968ad924119ea04b890734c53ee772b3b8952165c8a56b4',
+    'browser-session.py': '924e5e49fc18ca73a66ca1437e4bac3c556b3a0476ebd7c488bd2899ef3416b9',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'scope-probe.py': '830027c9e8699a61d6a9a54fa41d9ae68d0dd9b577fe6cd254d003906b3b4998',
+    'scope-probe.py': '2c9df4d2a466b74fa87175ae1a009b0f4c201464c8c40d170b8df57d546e77f1',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
@@ -51,7 +51,7 @@ SESSION_REASONS = {'ACCOUNT_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DBUS_UNAVAILABLE
                    'RELAY_LISTENER_UNAVAILABLE', 'FIXTURE_READER_CLEANUP_UNCONFIRMED', 'FIXTURE_READER_DEADLINE',
                    'FIXTURE_RECEIPT_UNAVAILABLE', 'FIXTURE_LISTING_UNAVAILABLE', 'CHROME_START_UNAVAILABLE',
                    'OUTER_SCOPE_ATTESTATION_UNAVAILABLE', 'DRIVER_RECEIPT_UNAVAILABLE', 'JOURNEY_INCOMPLETE',
-                   'RENDERER_RECHECK_UNAVAILABLE', 'OWNED_PROCESS_UNAVAILABLE', 'OWNED_PROCESS_CUSTODY_UNKNOWN',
+                   'RENDERER_RECHECK_UNAVAILABLE', 'CHROME_PROCESS_EXITED', 'OWNED_PROCESS_UNAVAILABLE', 'OWNED_PROCESS_CUSTODY_UNKNOWN',
                    'SCOPED_COMMAND_UNAVAILABLE', 'SESSION_UNAVAILABLE'}
 DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCOPE_UNAVAILABLE',
                   'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
@@ -306,8 +306,19 @@ def preinput_gate(fixture, unavailable_type, write_marker):
     return None
 
 
-def write_attestation(scope, gid):
-    marker = scope / 'outer-attestation'
+def scope_result(code, result, phase, previous):
+    if (code != 0 or phase not in ('pre', 'post') or type(result) is not dict
+            or set(result) != {'outcome', 'binding'} or result['outcome'] != 'OWNED_CHROME_DISPLAY_RENDERER_MATCHED'
+            or type(result['binding']) is not str or re.fullmatch(r'[0-9a-f]{64}', result['binding']) is None):
+        return 'UNAVAILABLE'
+    if phase == 'post' and result['binding'] != previous:
+        return 'CHANGED'
+    return 'MATCHED'
+
+
+def write_attestation(scope, gid, phase='pre'):
+    need(phase in ('pre', 'post'), 'ATTESTATION_UNAVAILABLE')
+    marker = scope / ('outer-attestation' if phase == 'pre' else 'outer-attestation-after')
     fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640)
     with os.fdopen(fd, 'wb') as stream:
         stream.write(b'OWNER_SCOPE_VERIFIED\n')
@@ -403,7 +414,7 @@ def public_session(data):
                           ('fixture', 'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'),
                           ('hostAbsent', 'SCOPED_DISCOVERY_EMPTY'), ('nativeMessaging', 'NOT_REQUESTED'),
                           ('outerBinding', 'OWNER_SCOPE_VERIFIED'),
-                          ('renderer', 'SECCOMP_2_SEPARATE_MOUNT'), ('rendererAfter', 'SECCOMP_2_SEPARATE_MOUNT'),
+                          ('renderer', 'HOST_NESTED_PID_SECCOMP_2'), ('rendererAfter', 'HOST_NESTED_PID_SECCOMP_2'),
                           ('accessibility', 'FORCE_RENDERER_ACCESSIBILITY'), ('cleanup', 'DIRECT_CHILDREN_JOINED')):
         if data.get(key) == expected:
             output[key] = expected
@@ -449,6 +460,8 @@ def main(args):
     session_terminal = False
     account_attempted = False
     scope_joined = False
+    scope_rechecked = False
+    scope_binding = None
     deferred_gateway_failure = None
     fixture_closed = browser_closed = False
     try:
@@ -590,22 +603,36 @@ def main(args):
                     except subprocess.TimeoutExpired:
                         raise Stop('SESSION_TERMINAL_UNKNOWN', unknown=True)
                     raise Stop('SESSION_DEADLINE')
-                if not scope_joined and deferred_gateway_failure is None:
-                    probe_matched = False
+                if not scope_rechecked and deferred_gateway_failure is None:
+                    phase = 'post' if scope_joined else 'pre'
                     try:
-                        result = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), token, str(uid)],
-                                     'SCOPE_PROBE_UNAVAILABLE', privileged=True, output=True, timeout=15)
-                        probe_matched = json.loads(result) == {'outcome': 'OWNED_CHROME_DISPLAY_NAMESPACE_MATCHED'}
+                        code, raw = run(['/usr/bin/python3', '-B', str(BASE / 'scope-probe.py'), token, str(uid), phase],
+                                        'SCOPE_PROBE_UNAVAILABLE', privileged=True, output=True, timeout=15,
+                                        accepted=(0, 2), with_status=True)
+                        result = json.loads(raw)
+                        disposition = scope_result(code, result, phase, scope_binding)
+                        if disposition == 'CHANGED':
+                            deferred_gateway_failure = 'SCOPE_BINDING_CHANGED'
+                        elif disposition == 'MATCHED':
+                            facts.pop('rendererObservation', None)
+                            deferred_gateway_failure = preinput_gate(fixture, fixture_module.FixtureUnavailable,
+                                              lambda: write_attestation(scope, gid, phase))
+                            if deferred_gateway_failure is None:
+                                if phase == 'pre':
+                                    scope_binding = result['binding']
+                                    scope_joined = True
+                                    facts['rendererScope'] = 'PRE_MATCHED'
+                                else:
+                                    scope_rechecked = True
+                                    facts['rendererScope'] = 'PRE_AND_POST_MATCHED'
+                        elif (code == 2 and type(result) is dict and result ==
+                              {'outcome': 'UNAVAILABLE', 'reason': 'RENDERER_NOT_OBSERVED'}):
+                            facts['rendererObservation'] = 'RENDERER_NOT_OBSERVED'
                     except Stop as exc:
                         if exc.unknown:
                             raise
-                    except ValueError:
+                    except (ValueError, UnicodeError):
                         pass
-                    if probe_matched:
-                        deferred_gateway_failure = preinput_gate(fixture, fixture_module.FixtureUnavailable,
-                                                                 lambda: write_attestation(scope, gid))
-                        if deferred_gateway_failure is None:
-                            scope_joined = True
                 time.sleep(.25)
             session_terminal = True
             facts['wrapperExit'] = wrapper_exit(proc.returncode)
@@ -627,7 +654,7 @@ def main(args):
         if deferred_gateway_failure is not None:
             raise Stop(deferred_gateway_failure)
         need(projected['outcome'] == 'OBSERVED_PENDING_OUTER_CUSTODY', 'CHROME_JOURNEY_INCOMPLETE')
-        need(scope_joined, 'SCOPE_PROBE_UNAVAILABLE')
+        need(scope_joined and scope_rechecked, 'SCOPE_PROBE_UNAVAILABLE')
         need(relay.poll() is None and (scope / 'ingress.sock').lstat().st_ino == relay_identity[1], 'HOST_RELAY_UNAVAILABLE')
         need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
         facts['stage'] = 'POSTFLIGHT'
@@ -729,7 +756,7 @@ def main(args):
                 facts['workCleanup'] = 'UNKNOWN'
             else:
                 facts['workCleanup'] = 'CLOSED'
-    if (facts.get('stage') == 'POSTFLIGHT' and session_terminal and scope_joined and browser_closed and fixture_closed
+    if (facts.get('stage') == 'POSTFLIGHT' and session_terminal and scope_joined and scope_rechecked and browser_closed and fixture_closed
             and facts.get('cgroupCleanup') == 'CLOSED' and facts.get('browserCleanup') == 'CGROUP_AND_UID_EMPTY'
             and facts.get('extensionCustody') == 'EXACT_PACKAGE_BEFORE_AFTER'
             and facts.get('hostForwarding') == 'UNCHANGED'
