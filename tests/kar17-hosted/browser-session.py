@@ -208,7 +208,7 @@ def project_menu_snapshot(value):
     if 'issue' in value:
         issue=value['issue']
         multiple={'MANAGE_DISTINCT','MANAGE_DUPLICATE_NODE','MANAGE_DOCUMENT','MANAGE_WINDOW_UNMATCHED',
-                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_NON_CHAIN',
+                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_DUPLICATE_CHANGED','MENU_NON_CHAIN',
                   'PRIMARY_PARENT_UNAVAILABLE','PRIMARY_DOCUMENT','PRIMARY_OUTSIDE_CHAIN'}
         if not ((menu=='MULTIPLE' and issue in multiple) or
                 (menu=='UNAVAILABLE' and issue=='GEOMETRY_UNAVAILABLE') or

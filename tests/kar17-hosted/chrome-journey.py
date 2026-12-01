@@ -487,7 +487,13 @@ class Driver:
                 if sentinel_path is None:return stop_issue('MENU_PARENT_UNAVAILABLE')
                 if any(parent.get_role()==self.ax.Role.DOCUMENT_WEB for parent in sentinel_path):return stop_issue('MANAGE_DOCUMENT')
                 if not self.matches_window(manage[0],window,allow_alert=True,diagnostic=True):return stop_issue('MANAGE_WINDOW_UNMATCHED')
-                if any(node==prior[0] for prior in candidates):return stop_issue('MENU_DUPLICATE_NODE')
+                aliases=[prior for prior in candidates if node==prior[0]]
+                if aliases:
+                    if (len(aliases)!=1 or aliases[0][1]!=manage[0] or len(aliases[0][2])!=len(path)
+                            or any(previous!=current for previous,current in zip(aliases[0][2],path))):
+                        return stop_issue('MENU_DUPLICATE_CHANGED')
+                    if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+                    continue
                 candidates.append((node,manage[0],path))
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             if not candidates:return base

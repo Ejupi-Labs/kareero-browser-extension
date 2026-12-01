@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': '1e8208e902226eccfcd91f7a747d93d53320cde26aec0ed63b2ce4373e0642f7',
+    'browser-session.py': '561adf23f6da23fe7289c3a6d98cd28c288f770c4e74000321cbcbe39285dc5a',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'e6ab24268fe83beac498e4fa7c7948afe1ad3293df111323aa1b6df5bb60387a',
+    'chrome-journey.py': '9a8b4375648d4db3c5ab5ad988839c7fa6772e747762843a403f5d1e7ed61966',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -436,7 +436,7 @@ def project_menu_snapshot(value):
     if 'issue' in value:
         issue=value['issue']
         multiple={'MANAGE_DISTINCT','MANAGE_DUPLICATE_NODE','MANAGE_DOCUMENT','MANAGE_WINDOW_UNMATCHED',
-                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_NON_CHAIN',
+                  'MENU_PARENT_UNAVAILABLE','MENU_DUPLICATE_NODE','MENU_DUPLICATE_CHANGED','MENU_NON_CHAIN',
                   'PRIMARY_PARENT_UNAVAILABLE','PRIMARY_DOCUMENT','PRIMARY_OUTSIDE_CHAIN'}
         if not ((menu=='MULTIPLE' and issue in multiple) or
                 (menu=='UNAVAILABLE' and issue=='GEOMETRY_UNAVAILABLE') or
