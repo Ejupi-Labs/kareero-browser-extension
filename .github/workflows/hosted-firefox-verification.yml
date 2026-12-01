@@ -2,7 +2,7 @@ name: Isolated Firefox verification
 
 on:
   push:
-    branches: [kar17-hosted-firefox-verify]
+    branches: [verify/firefox-listing-preview]
 
 permissions:
   contents: read

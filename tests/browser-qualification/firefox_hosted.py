@@ -466,7 +466,7 @@ def prepare_public_source(work):
 
 # Pinned by the final carrier; this draft cannot run until exact review.
 PINS={
-    'hosted.py': '9a3add7b05ce8f0f35ae970250253f1214a09da261f42746a3fc52d05d8a6fd2',
+    'hosted.py': 'f193c75ca3c0b80d8c0b63866ab04f7924ff99fa40fd0f01bfae86ff88a558d6',
     'scope-probe.py': 'd1e29d3135b73e528fe0a72e24f2197e2eb731317770a0d9e8fc85cd6dd64b2e',
     'browser_common.py': '29ed4551dbdd19699aace0674fb7fe5d638e58e0ab55f46c5a45db7b28cd44cb',
     'fixture-owner.py': '650ae0cd5007f25dc12e5a39a7c2c4b129ed72b341a320a071f0f365dc167f24',
@@ -770,7 +770,7 @@ def main(args):
             and os.geteuid()>0 and os.environ.get('GITHUB_ACTIONS')=='true'
             and os.environ.get('GITHUB_REPOSITORY')=='Ejupi-Labs/kareero-browser-extension'
             and os.environ.get('GITHUB_EVENT_NAME')=='push'
-            and os.environ.get('GITHUB_REF')=='refs/heads/kar17-hosted-firefox-verify'
+            and os.environ.get('GITHUB_REF')=='refs/heads/verify/firefox-listing-preview'
             and re.fullmatch(r'[0-9a-f]{40}',os.environ.get('GITHUB_SHA','')) is not None,'HOST_SCOPE_UNAVAILABLE')
         head=common.run(['/usr/bin/git','-C',str(BASE),'rev-parse','HEAD'],'HOST_SOURCE_UNAVAILABLE',output=True).strip()
         clean=common.run(['/usr/bin/git','-C',str(BASE),'status','--porcelain','--untracked-files=all'],

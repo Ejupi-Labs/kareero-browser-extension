@@ -469,7 +469,7 @@ def main(args):
              and os.geteuid() > 0 and os.environ.get('GITHUB_ACTIONS') == 'true'
              and os.environ.get('GITHUB_REPOSITORY') == 'Ejupi-Labs/kareero-browser-extension'
              and os.environ.get('GITHUB_EVENT_NAME') == 'push'
-             and os.environ.get('GITHUB_REF') == 'refs/heads/kar17-hosted-chrome-verify'
+             and os.environ.get('GITHUB_REF') == 'refs/heads/verify/chrome-listing-preview'
              and re.fullmatch(r'[0-9a-f]{40}', os.environ.get('GITHUB_SHA', '')) is not None, 'HOST_SCOPE_UNAVAILABLE')
         head = run(['/usr/bin/git', '-C', str(BASE), 'rev-parse', 'HEAD'], 'HOST_SOURCE_UNAVAILABLE', output=True).strip()
         clean = run(['/usr/bin/git', '-C', str(BASE), 'status', '--porcelain', '--untracked-files=all'],
