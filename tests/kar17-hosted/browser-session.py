@@ -280,7 +280,7 @@ def main():
         run_evidence(scope, env)
         facts['fixture'] = 'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'
         children['chrome'] = start([CHROME, '--user-data-dir=' + str(profile), '--force-renderer-accessibility',
-                                    'chrome://extensions/'], env)
+                                    'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'], env)
         root = children['chrome'][0]
         deadline = time.monotonic() + 20
         while True:

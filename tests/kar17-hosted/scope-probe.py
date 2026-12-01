@@ -52,17 +52,39 @@ def proc_parent(data, pid):
     return int(fields[1])
 
 
+def numeric_status_field(status, name):
+    rows = [line.split()[1:] for line in status.splitlines() if line.startswith(name + b':')]
+    if len(rows) != 1 or not rows[0] or any(not item.isdigit() for item in rows[0]):
+        raise ValueError('status')
+    return tuple(int(item) for item in rows[0])
+
+
 def renderer_fields(status, pid):
-    def field(name):
-        rows = [line.split()[1:] for line in status.splitlines() if line.startswith(name + b':')]
-        if len(rows) != 1 or not rows[0] or any(not item.isdigit() for item in rows[0]):
-            raise ValueError('status')
-        return tuple(int(item) for item in rows[0])
-    nspid = field(b'NSpid')
-    seccomp = field(b'Seccomp')
+    nspid = numeric_status_field(status, b'NSpid')
+    seccomp = numeric_status_field(status, b'Seccomp')
     if nspid[0] != pid or any(item <= 0 for item in nspid) or len(seccomp) != 1:
         raise ValueError('status')
     return nspid, seccomp[0]
+
+
+def renderer_attributes(status, pid, path):
+    try:
+        nspid = numeric_status_field(status, b'NSpid')
+        if nspid[0] != pid or any(item <= 0 for item in nspid):
+            nspid = None
+    except (ValueError, IndexError):
+        nspid = None
+    try:
+        values = numeric_status_field(status, b'Seccomp')
+        seccomp = values[0] if len(values) == 1 else None
+    except (ValueError, IndexError):
+        seccomp = None
+    try:
+        ns = os.stat(path / 'ns/pid')
+        pidns = (ns.st_dev, ns.st_ino)
+    except OSError:
+        pidns = None
+    return nspid, seccomp, pidns
 
 
 def sandbox_args_safe(args):
@@ -73,22 +95,36 @@ def sandbox_args_safe(args):
 
 
 def qualifying_renderer(records, root):
-    if root not in records:
-        return None
+    if root not in records or not records[root].get('nspid') or not records[root].get('pidns'):
+        return None, 'RENDERER_ROOT_IDENTITY_UNAVAILABLE'
     root_entry = records[root]
+    rank = 0
+    seccomp_unavailable = False
     for pid, candidate in records.items():
         if pid == root or candidate['exe'] != '/opt/google/chrome/chrome' or b'--type=renderer' not in candidate['args']:
             continue
-        if (candidate['seccomp'] != 2 or len(candidate['nspid']) <= len(root_entry['nspid'])
-                or candidate['pidns'] == root_entry['pidns']):
-            continue
+        rank = max(rank, 1)
         current, seen = candidate['parent'], {pid}
         while current != root and current in records and current not in seen:
             seen.add(current)
             current = records[current]['parent']
-        if current == root:
-            return pid
-    return None
+        if current != root:
+            continue
+        rank = max(rank, 2)
+        if (not candidate.get('nspid') or not candidate.get('pidns')
+                or len(candidate['nspid']) <= len(root_entry['nspid']) or candidate['pidns'] == root_entry['pidns']):
+            continue
+        rank = max(rank, 3)
+        if candidate.get('seccomp') is None:
+            seccomp_unavailable = True
+            continue
+        if candidate['seccomp'] != 2:
+            continue
+        return pid, None
+    if rank == 3 and seccomp_unavailable:
+        return None, 'RENDERER_SECCOMP_UNAVAILABLE'
+    return None, ('RENDERER_NO_CANDIDATE', 'RENDERER_ANCESTRY_UNAVAILABLE',
+                  'RENDERER_PID_NAMESPACE_UNAVAILABLE', 'RENDERER_SECCOMP_NOT_2')[rank]
 
 
 def only_loopback(pid, *, require_lo=False):
@@ -176,11 +212,9 @@ def probe(token, uid, phase):
                 return fail()
             if not sandbox_args_safe(args):
                 return fail()
-            nspid, seccomp = renderer_fields(status, int(member))
-            pidns = os.stat(process / 'ns/pid')
+            nspid, seccomp, pidns = renderer_attributes(status, int(member), process)
             records[int(member)] = {'parent': parent, 'exe': exe, 'args': args, 'nspid': nspid,
-                                    'seccomp': seccomp, 'pidns': (pidns.st_dev, pidns.st_ino),
-                                    'status': status}
+                                    'seccomp': seccomp, 'pidns': pidns}
         else:
             records[int(member)] = {'parent': parent, 'exe': exe, 'args': args}
         if int(member) == chrome:
@@ -200,9 +234,9 @@ def probe(token, uid, phase):
             display_net = identity
     if not found_chrome or not found_display or chrome_net is None or chrome_net != display_net or len(process_nets) > 8:
         return fail()
-    renderer = qualifying_renderer(records, chrome)
+    renderer, renderer_reason = qualifying_renderer(records, chrome)
     if renderer is None:
-        return {'outcome': 'UNAVAILABLE', 'reason': 'RENDERER_NOT_OBSERVED'}
+        return {'outcome': 'UNAVAILABLE', 'reason': renderer_reason}
     if not all(only_loopback(pid, require_lo=identity == chrome_net) for identity, pid in process_nets.items()):
         return fail()
     for member, start in starts.items():

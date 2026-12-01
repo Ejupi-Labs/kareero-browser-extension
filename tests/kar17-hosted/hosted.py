@@ -35,12 +35,12 @@ PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
-    'browser-session.py': '924e5e49fc18ca73a66ca1437e4bac3c556b3a0476ebd7c488bd2899ef3416b9',
+    'browser-session.py': 'a55a1b2d17ad5a79b62831138d1c76e1231815148923d2ff6dbc8595b48f1da1',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'scope-probe.py': '2c9df4d2a466b74fa87175ae1a009b0f4c201464c8c40d170b8df57d546e77f1',
+    'scope-probe.py': '9d3bd68dfd010bbcca8974c8161b13e1f96dcab4100a424fd1e53af693891903',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
@@ -625,9 +625,12 @@ def main(args):
                                 else:
                                     scope_rechecked = True
                                     facts['rendererScope'] = 'PRE_AND_POST_MATCHED'
-                        elif (code == 2 and type(result) is dict and result ==
-                              {'outcome': 'UNAVAILABLE', 'reason': 'RENDERER_NOT_OBSERVED'}):
-                            facts['rendererObservation'] = 'RENDERER_NOT_OBSERVED'
+                        elif (code == 2 and type(result) is dict and set(result) == {'outcome', 'reason'}
+                              and result['outcome'] == 'UNAVAILABLE' and type(result['reason']) is str
+                              and result['reason'] in {'RENDERER_NO_CANDIDATE', 'RENDERER_ROOT_IDENTITY_UNAVAILABLE',
+                                  'RENDERER_ANCESTRY_UNAVAILABLE', 'RENDERER_PID_NAMESPACE_UNAVAILABLE',
+                                  'RENDERER_SECCOMP_NOT_2', 'RENDERER_SECCOMP_UNAVAILABLE'}):
+                            facts['rendererObservation'] = result['reason']
                     except Stop as exc:
                         if exc.unknown:
                             raise
