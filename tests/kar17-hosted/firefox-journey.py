@@ -721,7 +721,7 @@ class Driver:
                     try:
                         selections = text.get_n_selections()
                         if type(selections) is not int or selections != 1: fail('SELECTION')
-                        selection = text.get_selection(0)
+                        selection = self.ax.Text.get_selection(text, 0)
                         if (selection is None or type(selection.start_offset) is not int or
                                 type(selection.end_offset) is not int or
                                 selection.start_offset != 0 or selection.end_offset != count): fail('SELECTION')
@@ -730,7 +730,7 @@ class Driver:
             else:
                 wanted = self.scope['xpiPath']
                 if count != len(wanted): fail('VALUE')
-                try: readback = text.get_text(0, count)
+                try: readback = self.ax.Text.get_text(text, 0, count)
                 except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_READ') from exc
                 if type(readback) is not str: fail('READ')
                 if readback != wanted: fail('VALUE')
