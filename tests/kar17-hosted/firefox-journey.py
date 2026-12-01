@@ -797,6 +797,111 @@ class Driver:
                 if str(exc) not in retryable or time.monotonic() >= end: raise
                 time.sleep(.15)
 
+    def mark_install_progress(self, value):
+        callback = getattr(self, 'install_progress', None)
+        if callback is not None: callback(value)
+
+    def original_parent_ready(self, parent_window, chooser_window):
+        need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+        need(process_start(self.pid, self.scope['binaryPath'], self.scope['profileDir']) == self.start,
+             'FIREFOX_IDENTITY_CHANGED')
+        handles = []
+        unavailable = False
+        for command in ('getactivewindow', 'getwindowfocus'):
+            try: handle = native([command])
+            except Stop as exc:
+                if str(exc) != 'NATIVE_INPUT_UNAVAILABLE': raise
+                unavailable = True
+                handles.append(None)
+                continue
+            if not (handle.isascii() and handle.isdecimal() and int(handle) > 0):
+                unavailable = True
+                handles.append(None)
+                continue
+            need(handle in (parent_window, chooser_window), 'POST_CHOOSER_FOREIGN_WINDOW')
+            handles.append(handle)
+        for handle in set(h for h in handles if h is not None):
+            try: observed_pid = native(['getwindowpid', handle])
+            except Stop as exc:
+                if str(exc) != 'NATIVE_INPUT_UNAVAILABLE': raise
+                unavailable = True
+                continue
+            if not (observed_pid.isascii() and observed_pid.isdecimal() and int(observed_pid) > 0):
+                unavailable = True
+            else:
+                need(observed_pid == str(self.pid), 'POST_CHOOSER_FOREIGN_WINDOW')
+        need(not unavailable, 'POST_CHOOSER_FOREGROUND_UNAVAILABLE')
+        active, focused = handles
+        return active == parent_window and focused == parent_window
+
+    def original_debug_observation(self, parent_window, chooser_window, uri, document):
+        need(self.original_parent_ready(parent_window, chooser_window), 'POST_CHOOSER_PARENT_UNAVAILABLE')
+        def exact_documents():
+            try: return self.documents(uri)
+            except Stop: raise
+            except Exception as exc: raise Stop('POST_CHOOSER_AX_UNAVAILABLE') from exc
+        documents = exact_documents()
+        need(len(documents) <= 1, 'POST_CHOOSER_DOCUMENT_DUPLICATE')
+        need(bool(documents), 'POST_CHOOSER_DOCUMENT_UNAVAILABLE')
+        need(documents[0] == document, 'POST_CHOOSER_DOCUMENT_REPLACED')
+        try: observation = self.debugging_checked('SELECTED')
+        except Stop as exc:
+            mapping = {'DEBUG_SELECTED_DUPLICATE':'POST_CHOOSER_DOCUMENT_DUPLICATE',
+                       'DEBUG_SELECTED_AX_UNAVAILABLE':'POST_CHOOSER_AX_UNAVAILABLE'}
+            if str(exc) in mapping: raise Stop(mapping[str(exc)]) from exc
+            if str(exc) == 'DEBUG_SELECTED_FRAME_MISMATCH':
+                # Retry only after independently retaining the same selected
+                # document and positively owned original parent.
+                need(self.original_parent_ready(parent_window, chooser_window), 'POST_CHOOSER_PARENT_UNAVAILABLE')
+                current = exact_documents()
+                need(len(current) <= 1, 'POST_CHOOSER_DOCUMENT_DUPLICATE')
+                need(bool(current), 'POST_CHOOSER_DOCUMENT_UNAVAILABLE')
+                need(current[0] == document, 'POST_CHOOSER_DOCUMENT_REPLACED')
+                raise Stop('POST_CHOOSER_FRAME_UNAVAILABLE') from exc
+            raise
+        need(observation is not None, 'POST_CHOOSER_DOCUMENT_UNAVAILABLE')
+        need(observation == (uri, (document, parent_window)), 'POST_CHOOSER_DOCUMENT_REPLACED')
+        need(self.original_parent_ready(parent_window, chooser_window), 'POST_CHOOSER_PARENT_UNAVAILABLE')
+        need(self.bound_window() == parent_window, 'POST_CHOOSER_FOREGROUND_UNAVAILABLE')
+        return document
+
+    def wait_original_debug(self, parent_window, chooser_window, uri, document, seconds=8):
+        retryable = {'POST_CHOOSER_FOREGROUND_UNAVAILABLE', 'POST_CHOOSER_PARENT_UNAVAILABLE',
+                     'POST_CHOOSER_DOCUMENT_UNAVAILABLE', 'POST_CHOOSER_FRAME_UNAVAILABLE'}
+        end = time.monotonic() + seconds
+        while True:
+            try: return self.original_debug_observation(parent_window, chooser_window, uri, document)
+            except Stop as exc:
+                if str(exc) not in retryable or time.monotonic() >= end: raise
+                time.sleep(.15)
+
+    def wait_original_card(self, parent_window, chooser_window, uri, document, seconds=8):
+        pending = {'POST_CHOOSER_FOREGROUND_UNAVAILABLE', 'POST_CHOOSER_PARENT_UNAVAILABLE',
+                   'POST_CHOOSER_DOCUMENT_UNAVAILABLE', 'POST_CHOOSER_FRAME_UNAVAILABLE'}
+        last_issue = 'TEMPORARY_CARD_UNAVAILABLE'
+        def card():
+            nonlocal last_issue
+            try: observed = self.original_debug_observation(parent_window, chooser_window, uri, document)
+            except Stop as exc:
+                if str(exc) not in pending: raise
+                last_issue = str(exc)
+                return None
+            last_issue = 'TEMPORARY_CARD_UNAVAILABLE'
+            candidates = self.card_candidates(observed)
+            if not candidates: return None
+            value = select_card(candidates, self.scope['xpiPath'])
+            try: self.original_debug_observation(parent_window, chooser_window, uri, document)
+            except Stop as exc:
+                if str(exc) not in pending: raise
+                last_issue = str(exc)
+                return None
+            return value
+        try: return self.await_value(card, 'TEMPORARY_CARD_UNAVAILABLE', seconds=seconds)
+        except Stop as exc:
+            if str(exc) == 'TEMPORARY_CARD_UNAVAILABLE' and last_issue != str(exc):
+                raise Stop(last_issue) from exc
+            raise
+
     def install(self):
         self.goto('about:debugging')
         debug_uri, debug = self.await_value(lambda: self.debugging_checked('INITIAL'), 'DEBUG_INITIAL_MISSING')
@@ -804,6 +909,7 @@ class Driver:
         this_firefox = self.focus({'This Firefox'}, roles, document=debug[0], document_uri=debug_uri, debug_phase='INITIAL')
         self.activate(this_firefox, {'This Firefox'}, roles, document=debug[0], document_uri=debug_uri, debug_phase='INITIAL')
         debug_uri, debug = self.await_value(lambda: self.debugging_checked('SELECTED'), 'DEBUG_SELECTED_MISSING')
+        self.mark_install_progress('SELECTED_DEBUG_BOUND')
         install_roles = {self.ax.Role.PUSH_BUTTON}
         button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         parent_window = button[1]
@@ -815,6 +921,7 @@ class Driver:
         self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         dialog, window = self.wait_owned_chooser(parent_window, parent_title)
         need(self.owned_chooser(parent_window, parent_title) == (dialog, window), 'CHOOSER_FOREGROUND_UNAVAILABLE')
+        self.mark_install_progress('CHOOSER_BOUND')
         self.key('ctrl+l', window=window)
         location = self.wait_chooser_location(dialog, window, parent_window, parent_title)
         self.chooser_location(dialog, window, parent_window, parent_title, 'BEFORE', location, allow_prefill=True)
@@ -826,15 +933,14 @@ class Driver:
                                   allow_prefill=True, require_selection=True)
         self.type_text(self.scope['xpiPath'], window)
         self.chooser_location(dialog, window, parent_window, parent_title, 'AFTER', location)
+        self.mark_install_progress('XPI_TEXT_EXACT')
         self.key('Return', window=window)
-        def card():
-            observed = self.debugging_checked('SELECTED')
-            if not observed: return None
-            candidates = self.card_candidates(observed[1][0])
-            if not candidates: return None
-            return select_card(candidates, self.scope['xpiPath'])
-        value = self.await_value(card, 'TEMPORARY_CARD_UNAVAILABLE', seconds=8)
+        self.mark_install_progress('CHOOSER_RETURN_DISPATCHED')
+        self.wait_original_debug(parent_window, window, debug_uri, debug[0])
+        self.mark_install_progress('ORIGINAL_PARENT_FOREGROUND_BOUND')
+        value = self.wait_original_card(parent_window, window, debug_uri, debug[0])
         need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
+        self.mark_install_progress('TEMPORARY_CARD_BOUND')
         return value
 
     def open_popup(self):
@@ -866,6 +972,7 @@ class Driver:
 
 def run(scope, ax, facts, driver_type=Driver):
     driver = driver_type(scope, ax)
+    driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
     facts['stage'] = 'TEMPORARY_INSTALL'
     uuid = driver.install(); driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
     facts['packageChannel'] = 'ABOUT_DEBUGGING_TEMPORARY_XPI'
@@ -918,6 +1025,9 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_FOREGROUND_UNAVAILABLE','CHOOSER_PID_UNAVAILABLE','CHOOSER_NATIVE_TITLE_UNAVAILABLE',
     'CHOOSER_NATIVE_TYPE_UNAVAILABLE','CHOOSER_NATIVE_MODAL_UNAVAILABLE','CHOOSER_TRANSIENT_UNAVAILABLE',
     'CHOOSER_AX_DIALOG_UNAVAILABLE','CHOOSER_AX_MODAL_UNAVAILABLE','CHOOSER_GEOMETRY_UNAVAILABLE',
+    'POST_CHOOSER_FOREGROUND_UNAVAILABLE','POST_CHOOSER_FOREIGN_WINDOW','POST_CHOOSER_AX_UNAVAILABLE',
+    'POST_CHOOSER_DOCUMENT_DUPLICATE','POST_CHOOSER_DOCUMENT_REPLACED',
+    'POST_CHOOSER_PARENT_UNAVAILABLE','POST_CHOOSER_DOCUMENT_UNAVAILABLE','POST_CHOOSER_FRAME_UNAVAILABLE',
     'CHOOSER_X_GEOMETRY_UNAVAILABLE','CHOOSER_AX_RECT_UNAVAILABLE','CHOOSER_RECT_MISMATCH',
     'CHOOSER_LOC_BEFORE_NO_FOCUS','CHOOSER_LOC_BEFORE_AMBIGUOUS','CHOOSER_LOC_BEFORE_ROLE','CHOOSER_LOC_BEFORE_STATE','CHOOSER_LOC_BEFORE_WITNESS','CHOOSER_LOC_BEFORE_OWNER','CHOOSER_LOC_BEFORE_GEOMETRY','CHOOSER_LOC_BEFORE_VALUE','CHOOSER_LOC_BEFORE_CHANGED','CHOOSER_LOC_BEFORE_AX',
     'CHOOSER_LOC_AFTER_NO_FOCUS','CHOOSER_LOC_AFTER_AMBIGUOUS','CHOOSER_LOC_AFTER_ROLE','CHOOSER_LOC_AFTER_STATE','CHOOSER_LOC_AFTER_WITNESS','CHOOSER_LOC_AFTER_OWNER','CHOOSER_LOC_AFTER_GEOMETRY','CHOOSER_LOC_AFTER_VALUE','CHOOSER_LOC_AFTER_CHANGED','CHOOSER_LOC_AFTER_AX',
