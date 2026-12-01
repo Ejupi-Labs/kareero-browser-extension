@@ -607,9 +607,13 @@ class Driver:
             for entry in self.ancestors(node):
                 proof(self.shown(entry))
                 a=attrs(entry)
-                if entry != ancestor: proof(not a.get('id'))
+                if entry != ancestor:
+                    proof(not a.get('id') and entry.get_role() != self.ax.Role.DOCUMENT_WEB)
                 result.append(entry)
                 if entry == ancestor:return tuple(result)
+                parent=entry.get_parent(); proof(parent is not None)
+                count=parent.get_child_count(); proof(0 <= count <= 512)
+                proof(sum(1 for i in range(count) if parent.get_child_at_index(i) == entry) == 1)
             proof(False)
         try:
             nodes=list(self.nodes(document))
@@ -631,18 +635,23 @@ class Driver:
                     else: proof(not node_id)
                 parent=entry.get_parent(); proof(parent is not None and entry in children(parent))
             proof(reached)
-            step = 'LIST'
-            # No nested pane, document or additional list can be used as part
-            # of this branch. Other IDs outside witness chains are ignored.
-            branch=list(self.nodes(anchor))
-            for n in branch: children(n)
-            proof(not any(n != anchor and (str(attrs(n).get('id') or '').startswith('debug-target-pane-')
-                           or n.get_role() == self.ax.Role.DOCUMENT_WEB) for n in branch))
-            direct=children(anchor)
-            source_lists=[n for n in direct if self.shown(n) and tag(n,'ul',('debug-target-list','qa-debug-target-list'))
-                          and n.get_role() == self.ax.Role.LIST]
-            proof(len(source_lists) == 1); listing=source_lists[0]
-            proof(not any(n != listing and (n.get_role() == self.ax.Role.LIST or attrs(n).get('tag') == 'ul') for n in branch))
+            step = 'LIST_LOOKUP'
+            # Search only for competing source markers. Do not treat generic
+            # lists or incidental child-parent relationships as this proof.
+            branch=list(self.nodes(anchor)); markers=[]
+            for n in branch:
+                a=attrs(n); node_id=a.get('id') or ''; classes=a.get('class') or ''
+                proof(type(node_id) is str and type(classes) is str)
+                if n != anchor: proof(not node_id.startswith('debug-target-pane-'))
+                if 'qa-debug-target-list' in classes.split(): markers.append(n)
+            proof(len(markers) == 1); listing=markers[0]
+            step = 'LIST_TARGET'
+            proof(self.shown(listing) and tag(listing,'ul',('debug-target-list','qa-debug-target-list'))
+                  and listing.get_role() == self.ax.Role.LIST)
+            step = 'LIST_ANCESTRY'
+            count=anchor.get_child_count();proof(0 <= count <= 512)
+            proof(listing.get_parent() == anchor and
+                  sum(1 for i in range(count) if anchor.get_child_at_index(i) == listing) == 1)
             chain(listing,anchor)
             step = 'ITEM'
             items=children(listing)

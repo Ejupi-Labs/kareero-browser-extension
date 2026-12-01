@@ -88,7 +88,7 @@ CARD_DIAGNOSTIC_ENUMS = {
 def project_card_diagnostic(value):
     if type(value) is not dict or set(value) not in (set(CARD_DIAGNOSTIC_ENUMS),set(CARD_DIAGNOSTIC_ENUMS)|{'sourceCardStep'}):return None
     if any(type(value[key]) is not str or value[key] not in choices for key,choices in CARD_DIAGNOSTIC_ENUMS.items()):return None
-    if 'sourceCardStep' in value and (type(value['sourceCardStep']) is not str or value['sourceCardStep'] not in ('ANCHOR_LOOKUP','ANCHOR_TARGET','ANCHOR_ANCESTRY','LIST','ITEM','BODY','NAME','REMOVE','DETAIL','FIELD_ID','FIELD_LOCATION','FIELD_UUID','FIELD_MANIFEST','IDENTITY')):return None
+    if 'sourceCardStep' in value and (type(value['sourceCardStep']) is not str or value['sourceCardStep'] not in ('ANCHOR_LOOKUP','ANCHOR_TARGET','ANCHOR_ANCESTRY','LIST_LOOKUP','LIST_TARGET','LIST_ANCESTRY','ITEM','BODY','NAME','REMOVE','DETAIL','FIELD_ID','FIELD_LOCATION','FIELD_UUID','FIELD_MANIFEST','IDENTITY')):return None
     if value['list']!='UNIQUE' and value['card']!='UNOBSERVED':return None
     if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
     if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
@@ -235,8 +235,8 @@ PINS={
     'firefox-cgroup-launch.sh': 'f40c0a704aadb06394da2b108e9210ffbe40a6b4d3ad083fc64e1a8a0626a79e',
     'firefox-browser-namespace.sh': 'ebfc4ba061c25e1797929653f781f4cc6066751cce9eefe86e20c4c57bf836aa',
     'firefox-dbus-daemon.sh': '64b7a47aa5db74e9892ea2fc8d49fb0be1eef90f5d02b2e54f20b57e7ea6169e',
-    'firefox_session.py': '9f2fcdf38b084db106fe5c17c3326301f177d4dc3d89fa8df82623bf7caa3a35',
-    'firefox-journey.py': '5b0397b0d8a44f8d4e69b61b05c63716e59e52ef81e32227703dd1b0261d9e48',
+    'firefox_session.py': 'e79aaae4555287af395f3510fe5772c40712c76c74e98861ceed0832367d0058',
+    'firefox-journey.py': 'ebf4e4f2271aca04458dc7eaee740a4c26a2667d46e56872959bac9babc564ee',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': 'f8c2156f7d197f6170d81232909203404383859d77fca120b678363c15e1ba2b',
