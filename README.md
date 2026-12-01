@@ -4,7 +4,7 @@ This test companion lets you read and review one supported synthetic Odoo job li
 
 The supported test page is the owned local Odoo fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. Other pages and URLs with credentials, a query or a fragment are not supported. The original browser tab stays available.
 
-The Chromium package uses native messaging only after Send or **Check review status** is selected. Its local storage keeps the operation identity, payload digest and receipt evidence needed for recovery when the popup closes. The raw preview and browser tab or document identifiers stay out of that record. Checking can confirm an earlier receipt and separately report whether the item was waiting at the last check. Retry uses the original preview in the same popup and requires a separate action after Kareero confirms it is safe. If Kareero confirms that it refused the first attempt before recording it, read the listing again to start a new send.
+The Chromium package uses native messaging only after Send or **Check review status** is selected. Its local storage keeps the current operation identity, payload digest and receipt evidence needed for recovery when the popup closes. It also retains one earlier confirmed receipt to distinguish it from a newer uncertain send. The raw preview and browser tab or document identifiers stay out of that record. Checking can confirm an earlier receipt and separately report whether the item was waiting at the last check. Retry uses the original preview in the same popup and requires a separate action after Kareero confirms it is safe. If Kareero confirms that it refused the first attempt before recording it, read the listing again to start a new send.
 
 ## Build test packages
 

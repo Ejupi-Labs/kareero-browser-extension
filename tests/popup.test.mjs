@@ -81,7 +81,7 @@ test('popup writes listing fields as text and leaves its Read control present', 
 
 const operationId = '123e4567-e89b-42d3-a456-426614174004';
 const previousOperation = '123e4567-e89b-42d3-a456-426614174005';
-const deliveryState = (outcome, changes = {}) => ({outcome, operationToken: outcome === 'EMPTY' ? null : operationId, currentSlot: null, received: false, canSend: false, canCheck: false, canRetry: false, retryToken: null, ...changes});
+const deliveryState = (outcome, changes = {}) => ({outcome, operationToken: outcome === 'EMPTY' ? null : operationId, currentSlot: null, received: false, priorReceived: false, canSend: false, canCheck: false, canRetry: false, retryToken: null, ...changes});
 const checkedAt = '2026-11-30T12:01:00.000Z';
 const retryToken = '123e4567-e89b-42d3-a456-426614174003';
 function deliveryFixture(overrides = {}) {
@@ -284,6 +284,280 @@ test('only a positively refused initial Send permits a new Read and separate new
     else { assert.match(f.states.at(-1).delivery.message, /Check review status/); await f.controller.send(); assert.deepEqual(sent, [operationId]); }
     f.controller.dispose();
   }
+});
+
+test('a correlated previous-check refusal restores the earlier operation without consuming the current preview', async () => {
+  const afterRestart = '123e4567-e89b-42d3-a456-426614174006';
+  const checks = [], sends = []; let nextId = 0;
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true}),
+    check: async token => { checks.push(token); return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: token, received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}); },
+    send: async (current, token) => {
+      sends.push([current, token]);
+      return sends.length === 1
+        ? deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true})
+        : deliveryState('COMMITTED', {operationToken: token, received: true, canCheck: true});
+    },
+  });
+  const f = setup({delivery: d.client, makeOperationId: () => [operationId, afterRestart][nextId++]});
+  await flush(); await f.controller.check(); await f.controller.read(); const preview = f.states.at(-1).observation;
+  await f.controller.send();
+  assert.equal(f.states.at(-1).observation, preview); assert.equal(f.states.at(-1).delivery.send, true); assert.equal(f.states.at(-1).delivery.sendDisabled, true);
+  assert.match(f.states.at(-1).delivery.message, /Check the previous send/); assert.deepEqual(checks, [previousOperation]); assert.equal(sends.length, 1);
+  assert.equal(JSON.stringify(f.states).includes(previousOperation), false); assert.equal(JSON.stringify(f.states).includes(operationId), false);
+  await f.controller.send(); assert.equal(sends.length, 1);
+  await f.controller.check(); assert.deepEqual(checks, [previousOperation, previousOperation]);
+  assert.equal(f.states.at(-1).delivery.send, true); assert.equal(f.states.at(-1).delivery.sendDisabled, false);
+  await f.controller.send(); assert.deepEqual(sends.map(([, token]) => token), [operationId, afterRestart]); assert.equal(sends[0][0], sends[1][0]);
+  assert.match(f.states.at(-1).delivery.message, /^This send reached Kareero/); f.controller.dispose();
+});
+
+test('a late predecessor refusal fences an in-flight check and restores explicit checking of the prior send', async () => {
+  const pendingSend = deferred(), pendingCheck = deferred(), checks = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    send: () => pendingSend.promise,
+    check: token => { checks.push(token); return checks.length === 1 ? pendingCheck.promise : Promise.resolve(deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true})); },
+  });
+  const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read();
+  const preview = f.states.at(-1).observation; await f.controller.send();
+  const checking = f.controller.check(); await flush();
+  pendingSend.resolve(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true})); await flush();
+  assert.equal(f.states.at(-1).observation, preview); assert.equal(f.states.at(-1).delivery.sendDisabled, true);
+  assert.match(f.states.at(-1).delivery.message, /Check the previous send/);
+  pendingCheck.resolve(deliveryState('COMMITTED', {operationToken: operationId, received: true, canCheck: true})); await checking;
+  assert.match(f.states.at(-1).delivery.message, /Check the previous send/); assert.doesNotMatch(f.states.at(-1).delivery.message, /reached Kareero/);
+  await f.controller.check(); assert.deepEqual(checks, [operationId, previousOperation]); f.controller.dispose();
+});
+
+test('a predecessor rebind retains an observed receipt even when the cached response omits it', async () => {
+  for (const route of ['send', 'late', 'check']) {
+    const pending = deferred(), checking = deferred(), checks = [], sends = [];
+    const marker = () => deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true});
+    const d = deliveryFixture({
+      load: async () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true}),
+      send: (_capture, token) => { sends.push(token); return route === 'send' ? Promise.resolve(marker()) : pending.promise; },
+      check: token => { checks.push(token); if (token === previousOperation) return Promise.resolve(deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true})); return route === 'late' ? checking.promise : Promise.resolve(marker()); },
+    });
+    const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); const preview = f.states.at(-1).observation;
+    await f.controller.send();
+    if (route === 'late') {
+      const task = f.controller.check(); await flush(); pending.resolve(marker()); await flush();
+      checking.resolve(deliveryState('UNCONFIRMED', {operationToken: operationId, canCheck: true})); await task;
+    } else if (route === 'check') await f.controller.check();
+    assert.equal(f.states.at(-1).observation, preview);
+    assert.match(f.states.at(-1).delivery.message, /An earlier send reached Kareero/);
+    assert.match(f.states.at(-1).delivery.message, /Check the previous send/);
+    assert.equal(f.states.at(-1).delivery.sendDisabled, true); assert.equal(f.states.at(-1).delivery.retry, false);
+    await f.controller.send(); assert.deepEqual(sends, [operationId]);
+    await f.controller.check(); assert.equal(checks.at(-1), previousOperation);
+    assert.match(f.states.at(-1).delivery.message, /An earlier send reached Kareero/);
+    assert.equal(f.states.at(-1).delivery.send, false); f.controller.dispose();
+  }
+});
+
+test('an explicit check can resolve the exact predecessor without losing the current preview', async () => {
+  const pending = deferred(), checks = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    send: () => pending.promise,
+    check: async token => { checks.push(token); return checks.length === 1 ? deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true}) : deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true}); },
+  });
+  const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+  const preview = f.states.at(-1).observation; await f.controller.check();
+  assert.equal(f.states.at(-1).observation, preview); assert.match(f.states.at(-1).delivery.message, /Check the previous send/);
+  await f.controller.check(); assert.deepEqual(checks, [operationId, previousOperation]); f.controller.dispose();
+});
+
+test('a later read survives a bound predecessor reply while Check is pending', async () => {
+  for (const route of ['check-previous', 'check-stale', 'late-previous', 'late-stale']) {
+    const pendingSend = deferred(), pendingCheck = deferred(), checks = [], sends = [];
+    const d = deliveryFixture({
+      load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+      send: (_capture, token) => { sends.push(token); return pendingSend.promise; },
+      check: token => { checks.push(token); return token === operationId ? pendingCheck.promise : Promise.resolve(deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true})); },
+    });
+    const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+    const check = f.controller.check(); await flush(); await f.controller.read(); const newerPreview = f.states.at(-1).observation;
+    const result = route.endsWith('stale')
+      ? deliveryState('STALE_PREVIEW', {operationToken: previousOperation, canCheck: true, canSend: true, currentSlot: {state: 'OTHER', checkedAt}})
+      : deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true});
+    if (route.startsWith('late-')) { pendingSend.resolve(result); await flush(); pendingCheck.resolve(deliveryState('UNCONFIRMED', {operationToken: operationId, canCheck: true})); }
+    else pendingCheck.resolve(result);
+    await check;
+    assert.equal(f.states.at(-1).observation, newerPreview); assert.equal(f.states.at(-1).state, 'preview');
+    assert.equal(f.states.at(-1).delivery.send && !f.states.at(-1).delivery.sendDisabled, false);
+    assert.equal(f.states.at(-1).delivery.retry, false); assert.doesNotMatch(f.states.at(-1).delivery.message, /waiting at the last check/);
+    await f.controller.send(); assert.deepEqual(sends, [operationId]);
+    await f.controller.check(); assert.deepEqual(checks, [operationId, previousOperation]); f.controller.dispose();
+  }
+});
+
+test('a later read still fences an unrelated pending status', async () => {
+  const pending = deferred(), pendingSend = deferred();
+  const d = deliveryFixture({
+    load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    send: () => pendingSend.promise, check: () => pending.promise,
+  });
+  const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+  const check = f.controller.check(); await flush(); await f.controller.read(); const preview = f.states.at(-1).observation;
+  pending.resolve(deliveryState('COMMITTED', {operationToken: operationId, received: true, canCheck: true})); await check;
+  assert.equal(f.states.at(-1).observation, preview); assert.doesNotMatch(f.states.at(-1).delivery.message, /reached Kareero/);
+  assert.equal(f.states.at(-1).delivery.send, false); f.controller.dispose();
+});
+
+test('a late bound stale result clears the original preview and fences Check', async () => {
+  const pendingSend = deferred(), pendingCheck = deferred(), checks = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    send: () => pendingSend.promise,
+    check: token => { checks.push(token); return token === operationId ? pendingCheck.promise : Promise.resolve(deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true})); },
+  });
+  const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+  const check = f.controller.check(); await flush();
+  pendingSend.resolve(deliveryState('STALE_PREVIEW', {operationToken: previousOperation, canCheck: true, canSend: true})); await flush();
+  assert.equal(f.states.at(-1).state, 'stale'); assert.equal(f.states.at(-1).observation, null);
+  pendingCheck.resolve(deliveryState('COMMITTED', {operationToken: operationId, received: true, canCheck: true})); await check;
+  assert.equal(f.states.at(-1).state, 'stale'); assert.doesNotMatch(f.states.at(-1).delivery.message, /reached Kareero/);
+  await f.controller.check(); assert.deepEqual(checks, [operationId, previousOperation]); f.controller.dispose();
+});
+
+test('late and checked predecessor replies reject foreign identities and generic late results', async () => {
+  for (const [outcome, foreign] of [['PREVIOUS_CHECK_REQUIRED', operationId], ['PREVIOUS_CHECK_REQUIRED', '123e4567-e89b-42d3-a456-426614174007'], ['STALE_PREVIEW', '123e4567-e89b-42d3-a456-426614174007'], ['COMMITTED', operationId]]) {
+    const pending = deferred(), checking = deferred(), checks = [];
+    const d = deliveryFixture({
+      load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+      send: () => pending.promise,
+      check: token => { checks.push(token); return checking.promise; },
+    });
+    const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+    const task = f.controller.check(); await flush();
+    pending.resolve(deliveryState(outcome, {operationToken: foreign, canCheck: true, received: outcome === 'COMMITTED'})); await flush();
+    assert.doesNotMatch(f.states.at(-1).delivery.message, /Check the previous send|reached Kareero/);
+    checking.resolve(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: foreign, canCheck: true})); await task;
+    assert.doesNotMatch(f.states.at(-1).delivery.message, /Check the previous send|reached Kareero/); assert.deepEqual(checks, [operationId]);
+    f.controller.dispose();
+  }
+});
+
+test('a predecessor stale result clears only its original preview, never a later read', async () => {
+  for (const reread of [false, true]) {
+    const pending = deferred();
+    const d = deliveryFixture({
+      load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+      send: () => pending.promise,
+      check: async () => deliveryState('STALE_PREVIEW', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    });
+    const f = setup({delivery: d.client, timeoutMs: 20}); await flush(); await f.controller.read(); await f.controller.send();
+    if (reread) await f.controller.read();
+    const preview = f.states.at(-1).observation; await f.controller.check();
+    assert.equal(f.states.at(-1).observation, reread ? preview : null);
+    assert.equal(f.states.at(-1).state, reread ? 'preview' : 'stale'); f.controller.dispose();
+  }
+});
+
+test('previous-check refusal never attributes a missing, new or unrelated token to the old operation', async () => {
+  for (const token of [null, operationId, '123e4567-e89b-42d3-a456-426614174007']) {
+    const checks = [];
+    const d = deliveryFixture({
+      load: async () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+      send: async () => deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: token, priorReceived: true, canCheck: true}),
+      check: async requested => { checks.push(requested); return deliveryState('UNCONFIRMED', {operationToken: requested, canCheck: true}); },
+    });
+    const f = setup({delivery: d.client}); await flush(); await f.controller.read(); const preview = f.states.at(-1).observation;
+    await f.controller.send(); assert.equal(f.states.at(-1).observation, preview); assert.match(f.states.at(-1).delivery.message, /Couldn’t confirm/);
+    assert.doesNotMatch(f.states.at(-1).delivery.message, /reached Kareero/); assert.equal(f.states.at(-1).delivery.send, false);
+    await f.controller.check(); assert.deepEqual(checks, [operationId]); f.controller.dispose();
+  }
+});
+
+test('a reopened unconfirmed operation retains separate earlier receipt and point-in-time slot facts', async () => {
+  for (const slot of ['EMPTY', 'OTHER']) {
+    const d = deliveryFixture({
+      load: async () => deliveryState('UNCONFIRMED', {operationToken: operationId, priorReceived: true, canCheck: true}),
+      check: async token => deliveryState('UNCONFIRMED', {operationToken: token, priorReceived: true, canCheck: true, canSend: true, canRetry: true, retryToken, currentSlot: {state: slot, checkedAt}}),
+    });
+    const f = setup({delivery: d.client}); await flush();
+    assert.match(f.states.at(-1).delivery.message, /An earlier send reached Kareero/); assert.match(f.states.at(-1).delivery.message, /Couldn’t confirm this send/);
+    await f.controller.check(); assert.match(f.states.at(-1).delivery.message, slot === 'EMPTY' ? /No listing was waiting at the last check/ : /A listing was waiting at the last check/);
+    assert.equal(f.states.at(-1).delivery.retry, false); await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, false); f.controller.dispose();
+  }
+});
+
+test('checking a known undispatched operation preserves a newer reviewed preview', async () => {
+  const checks = [], sends = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true}),
+    check: async token => { checks.push(token); return deliveryState('NOT_DISPATCHED', {operationToken: token, canCheck: true, canSend: true}); },
+    send: async (...args) => { sends.push(args); return deliveryState('UNCONFIRMED', {operationToken: args[1], canCheck: true}); },
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read();
+  const preview = f.states.at(-1).observation;
+  assert.equal(f.states.at(-1).delivery.send, false);
+  await f.controller.check();
+  assert.deepEqual(checks, [previousOperation]); assert.deepEqual(sends, []);
+  assert.equal(f.states.at(-1).observation, preview); assert.equal(f.states.at(-1).delivery.send, true);
+  assert.equal(f.states.at(-1).delivery.retry, false); assert.match(f.states.at(-1).delivery.message, /didn’t reach Kareero/);
+  f.controller.dispose();
+});
+
+test('inconsistent undispatched receipts do not permit a new send', async () => {
+  for (const extra of [{received: true}, {currentSlot: {state: 'EMPTY', checkedAt}}, {canRetry: true}, {canSend: false}]) {
+    const d = deliveryFixture({
+      load: async () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true}),
+      check: async token => deliveryState('NOT_DISPATCHED', {operationToken: token, canCheck: true, canSend: true, ...extra}),
+    });
+    const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.check();
+    assert.equal(f.states.at(-1).delivery.send, false); assert.equal(f.states.at(-1).delivery.retry, false);
+    f.controller.dispose();
+  }
+});
+
+test('previous-check recovery preserves the reviewed preview and focused Send control', async () => {
+  const f = setup(), elements = new Map(), messages = [];
+  let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
+  f.api.runtime = {
+    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
+    sendMessage: (message, callback) => {
+      messages.push(message.action);
+      if (message.action === 'load') { callback(deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true})); loaded(); }
+      else if (message.action === 'check') callback(deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}));
+      else callback(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true}));
+    },
+  };
+  f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+  const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
+  const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.check(); await controller.read();
+  elements.get('send').focus(); await controller.send();
+  assert.equal(doc.activeElement, elements.get('send')); assert.equal(elements.get('send').hidden, false); assert.equal(elements.get('send').attributes['aria-disabled'], 'true');
+  assert.equal(elements.get('preview').hidden, false); assert.equal(elements.get('title').textContent, observation.title); assert.equal(elements.get('check').hidden, false);
+  assert.deepEqual(messages, ['load','check','send']); controller.dispose();
+});
+
+test('a late predecessor refusal preserves the focused Check control and preview', async () => {
+  const f = setup(), elements = new Map(), messages = [];
+  let loaded, sendReply, checkReply, checks = 0;
+  const loadedPromise = new Promise(resolve => { loaded = resolve; });
+  f.api.runtime = {
+    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
+    sendMessage: (message, callback) => {
+      messages.push(message.action);
+      if (message.action === 'load') { callback(deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true})); loaded(); }
+      else if (message.action === 'send') sendReply = callback;
+      else if (++checks === 1) checkReply = callback;
+      else callback(deliveryState('UNCONFIRMED', {operationToken: message.operationToken, canCheck: true}));
+    },
+  };
+  f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+  const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
+  const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.read(); await controller.send();
+  elements.get('check').focus(); const pendingCheck = controller.check(); await flush();
+  sendReply(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true})); await flush();
+  assert.equal(doc.activeElement, elements.get('check')); assert.equal(elements.get('preview').hidden, false); assert.equal(elements.get('title').textContent, observation.title);
+  checkReply(deliveryState('UNCONFIRMED', {operationToken: operationId, canCheck: true})); await pendingCheck;
+  await controller.check(); assert.deepEqual(messages, ['load', 'send', 'check', 'check']); controller.dispose();
 });
 
 test('Chromium popup loads metadata only and accepts delivery only from a trusted activation', async () => {

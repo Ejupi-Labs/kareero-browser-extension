@@ -2,7 +2,7 @@ export const FIXTURE_URL = 'http://127.0.0.1:18669/jobs/kareero-fixture-syntheti
 
 // This function is serialized by the browser and runs only in the selected document.
 // Keep it self-contained: it must not depend on extension globals or module imports.
-export function extractListing(expectedUrl, observedAt) {
+export function extractListing(expectedUrl, observedAt, requireVisible = false) {
   const allowed = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1';
   const normalize = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, ' ').trim();
   const badUnicode = value => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
@@ -30,6 +30,7 @@ export function extractListing(expectedUrl, observedAt) {
   };
   if (expectedUrl !== allowed || location.href !== allowed || typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt))) return {kind: 'changed'};
   try {
+    if (requireVisible && document.visibilityState !== 'visible') return {kind: 'unverifiable'};
     const generators = document.querySelectorAll('meta[name="generator"]');
     const ogUrls = document.querySelectorAll('meta[property="og:url"]');
     const roots = document.querySelectorAll('#wrap.js_hr_recruitment > [itemscope][itemtype="https://schema.org/JobPosting"]');
@@ -55,7 +56,8 @@ export function extractListing(expectedUrl, observedAt) {
     if (excerpt.length > 1000 || excerptResult.cut) { excerpt = excerpt.slice(0, 999); if (/[\uD800-\uDBFF]$/u.test(excerpt)) excerpt = excerpt.slice(0, -1); excerpt = `${excerpt.trimEnd()}…`; }
     excerpt ||= null;
     const observation = {schemaVersion: 1, source: {kind: 'odoo-recruitment', origin: 'http://127.0.0.1:18669', listingId: '1', originalUrl: allowed}, title, employer, excerpt, observedAt};
-    if (new TextEncoder().encode(JSON.stringify(observation)).length > 16384) return {kind: 'unverifiable'};
+    if ((requireVisible && document.visibilityState !== 'visible') ||
+        new TextEncoder().encode(JSON.stringify(observation)).length > 16384) return {kind: 'unverifiable'};
     return {kind: 'preview', observation};
   } catch { return {kind: 'unverifiable'}; }
 }

@@ -5,15 +5,29 @@ const STORAGE_KEY = 'listingDelivery';
 const DAY = 24 * 60 * 60 * 1000;
 
 function validRecord(record) {
-  if (!exactObject(record, ['version', 'operationId', 'payloadSha256', 'attemptExchangeId', 'approvedAt', 'receipt', 'initialRefused']) ||
+  if (!exactObject(record, ['version', 'operationId', 'payloadSha256', 'attemptExchangeId', 'approvedAt', 'receipt', 'initialRefused'], ['priorReceipt', 'prepared']) ||
     record.version !== 1 || !uuid(record.operationId) || !digestValue(record.payloadSha256) ||
     !uuid(record.attemptExchangeId) || record.operationId === record.attemptExchangeId ||
     !Number.isSafeInteger(record.approvedAt) || record.approvedAt < 0 ||
-    typeof record.initialRefused !== 'boolean' || (record.initialRefused && record.receipt !== null)) return false;
+    typeof record.initialRefused !== 'boolean' ||
+    (Object.hasOwn(record, 'prepared') && typeof record.prepared !== 'boolean') ||
+    ((record.initialRefused || record.prepared) && record.receipt !== null) ||
+    (record.initialRefused && record.prepared)) return false;
+  const prior = record.priorReceipt;
+  if (Object.hasOwn(record, 'priorReceipt') && prior !== null &&
+    (!exactObject(prior, ['operationId', 'payloadSha256', 'commitReceiptId', 'committedExchangeId']) ||
+      !digestValue(prior.payloadSha256) || ![prior.operationId, prior.commitReceiptId, prior.committedExchangeId].every(uuid) ||
+      new Set([prior.operationId, prior.commitReceiptId, prior.committedExchangeId, record.operationId, record.attemptExchangeId]).size !== 5)) return false;
   const receipt = record.receipt;
   return receipt === null || (exactObject(receipt, ['commitReceiptId', 'committedExchangeId']) &&
     uuid(receipt.commitReceiptId) && receipt.commitReceiptId !== record.operationId &&
     receipt.commitReceiptId !== record.attemptExchangeId && receipt.committedExchangeId === record.attemptExchangeId);
+}
+
+function sameStoredAttempt(record, expected) {
+  return !!record && !!expected && record.operationId === expected.operationId &&
+    record.payloadSha256 === expected.payloadSha256 && record.attemptExchangeId === expected.attemptExchangeId &&
+    record.approvedAt === expected.approvedAt;
 }
 
 function comparableCapture(capture) {
@@ -26,35 +40,66 @@ function comparableCapture(capture) {
   return listing ? { ...listing, binding } : null;
 }
 
-export async function captureIsCurrent(api, { binding, payload, bytes }) {
+export async function captureIsCurrent(api, { binding, payload, bytes }, signal) {
+  let invalidated = !!signal?.aborted;
+  const bindings = [
+    [api.tabs?.onActivated, ({ tabId, windowId }) => {
+      if (windowId === binding.windowId && tabId !== binding.tabId) invalidated = true;
+    }],
+    [api.windows?.onFocusChanged, windowId => {
+      if (windowId !== binding.windowId) invalidated = true;
+    }],
+  ];
+  if (invalidated || typeof api.windows?.get !== 'function' ||
+      bindings.some(([event]) => typeof event?.addListener !== 'function' ||
+      typeof event.removeListener !== 'function')) return false;
+  const listening = [];
+  function stopListening() {
+    for (const [event, listener] of listening.splice(0)) event.removeListener(listener);
+  }
+  function abort() {
+    invalidated = true;
+    stopListening();
+  }
   const activeMatches = async () => {
+    if (invalidated) return false;
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     const t = Array.isArray(tabs) && tabs.length === 1 ? tabs[0] : null;
-    return t?.active === true && t.id === binding.tabId && t.windowId === binding.windowId && t.url === FIXTURE_URL;
+    if (invalidated || t?.active !== true || t.id !== binding.tabId || t.windowId !== binding.windowId || t.url !== FIXTURE_URL) return false;
+    const window = await api.windows.get(binding.windowId);
+    return !invalidated && window?.id === binding.windowId && window.focused === true;
   };
   const exactFrame = entries => Array.isArray(entries) && entries.length === 1 &&
     entries[0]?.frameId === 0 && entries[0].documentId === binding.documentId;
-  if (!await activeMatches()) return false;
-  const extracted = await api.scripting.executeScript({
-    target: { tabId: binding.tabId, documentIds: [binding.documentId] },
-    func: extractListing,
-    args: [FIXTURE_URL, payload.observedAt],
-  });
-  if (!exactFrame(extracted) || !exactObject(extracted[0].result, ['kind', 'observation']) ||
-    extracted[0].result.kind !== 'preview') return false;
-  const current = canonicalListing(extracted[0].result.observation);
-  if (!current || current.bytes.length !== bytes.length || !current.bytes.every((byte, i) => byte === bytes[i])) return false;
-  if (!await activeMatches()) return false;
-  const witness = await api.scripting.executeScript({
-    target: { tabId: binding.tabId, frameIds: [0] }, func: () => true,
-  });
-  return exactFrame(witness) && witness[0].result === true && await activeMatches();
+  const stillReviewed = async target => {
+    if (invalidated) return false;
+    const extracted = await api.scripting.executeScript({
+      target: { tabId: binding.tabId, ...target }, func: extractListing, args: [FIXTURE_URL, payload.observedAt, true],
+    });
+    if (invalidated || !exactFrame(extracted) || !exactObject(extracted[0].result, ['kind', 'observation']) ||
+      extracted[0].result.kind !== 'preview') return false;
+    const current = canonicalListing(extracted[0].result.observation);
+    return !!current && current.bytes.length === bytes.length && current.bytes.every((byte, i) => byte === bytes[i]);
+  };
+  try {
+    for (const [event, listener] of bindings) {
+      event.addListener(listener);
+      listening.push([event, listener]);
+    }
+    signal?.addEventListener('abort', abort, { once: true });
+    if (!await activeMatches() || !await stillReviewed({ documentIds: [binding.documentId] }) || !await activeMatches()) return false;
+    return await stillReviewed({ frameIds: [0] }) && !invalidated;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    stopListening();
+  }
 }
 
 const unavailable = () => ({
   outcome: 'UNAVAILABLE', operationToken: null, currentSlot: null, received: false, canSend: false, canCheck: false,
-  canRetry: false, retryToken: null,
+  canRetry: false, retryToken: null, priorReceived: false,
 });
+const unknownSlot = { state: 'UNKNOWN', checkedAt: null };
 
 async function bounded(operation, timeoutMs, fallback) {
   let timer;
@@ -72,23 +117,77 @@ export function createDeliveryBroker({
   let queue = Promise.resolve();
   // Current occupancy and a one-use grant are intentionally never restored from storage.
   let status = null;
-  const currentStatus = record => record && status?.operationId === record.operationId && status.payloadSha256 === record.payloadSha256 ? status : null;
-  const canReplace = record => record?.initialRefused === true || currentStatus(record)?.replaceable === true;
-  const retainedOutcome = record => record?.receipt ? 'RECORDED_FOR_THIS_SEND' : record?.initialRefused ? 'BUSY_REFUSED' : 'UNCONFIRMED';
+  let observedReceipt = null;
+  let pendingReadback = null;
+  const currentStatus = record => sameStoredAttempt(record, status) ? status : null;
+  const confirmedReceipt = record => record?.receipt ?? (sameStoredAttempt(record, observedReceipt) ? observedReceipt.receipt : null);
+  const canReplace = record => !!(record?.initialRefused || record?.prepared || currentStatus(record)?.replaceable);
+  function retainedOutcome(record) {
+    if (confirmedReceipt(record)) return 'RECORDED_FOR_THIS_SEND';
+    if (record?.initialRefused) return 'BUSY_REFUSED';
+    return record?.prepared ? 'NOT_DISPATCHED' : 'UNCONFIRMED';
+  }
   const freshGrant = record => {
-    if (record?.initialRefused) return null;
+    if (record?.initialRefused || record?.prepared) return null;
     const current = currentStatus(record);
     const age = record ? now() - record.approvedAt : -1;
     return age >= 0 && age < DAY && current?.grant ? current.grant : null;
   };
   const projection = (outcome, record = null, currentSlot = null) => {
-    const retryToken = record?.receipt ? null : freshGrant(record);
+    const receipt = confirmedReceipt(record);
+    const retryToken = receipt ? null : freshGrant(record);
     return {
-      outcome, operationToken: record?.operationId ?? null, currentSlot, received: !!record?.receipt,
+      outcome, operationToken: record?.operationId ?? null, currentSlot, received: !!receipt,
+      priorReceived: !!record?.priorReceipt,
       canSend: !record || canReplace(record),
       canCheck: !!record, canRetry: retryToken !== null, retryToken,
     };
   };
+
+  function previousCheck(record) {
+    return { ...projection('PREVIOUS_CHECK_REQUIRED', record), canSend: false, canRetry: false, retryToken: null };
+  }
+
+  async function settleNoDispatch(record, checking) {
+    const withheld = { ...record, prepared: true };
+    try { await writeRecord(withheld); } catch { return null; }
+    return projection(checking ? 'NOT_DISPATCHED' : 'STALE_PREVIEW', withheld);
+  }
+
+  async function reconcileWrite(stored, { previous, attempted, stale }, checking = false) {
+    if (stored === null && previous === null) {
+      return checking ? settleNoDispatch(attempted, true) : projection('STALE_PREVIEW');
+    }
+    if (!validRecord(stored)) return null;
+    if (sameStoredAttempt(stored, previous)) {
+      if (stale) return projection('STALE_PREVIEW', stored);
+      return stored.operationId === attempted.operationId ? projection(retainedOutcome(stored), stored) : previousCheck(stored);
+    }
+    if (!sameStoredAttempt(stored, attempted)) return null;
+    if (stale && previous?.operationId !== attempted.operationId && !stored.prepared &&
+        !stored.initialRefused && !confirmedReceipt(stored)) {
+      // The final source witness withheld this new operation before native
+      // dispatch. Publish that proof only after its exact local record settles.
+      return settleNoDispatch(stored, checking);
+    }
+    return projection(stale && !checking ? 'STALE_PREVIEW' : retainedOutcome(stored), stored);
+  }
+
+  async function recoverWrite(previous, attempted, stale = false) {
+    status = null;
+    const recovery = { previous, attempted, stale };
+    const stored = await bounded(() => readRecord(), timeoutMs, undefined);
+    const resolved = await reconcileWrite(stored, recovery);
+    // Keep an unreadable operation pinned for an explicit local Check. Only a
+    // write path that never reached the native host can install this readback.
+    pendingReadback = resolved ? null : recovery;
+    return resolved ?? unavailable();
+  }
+
+  async function restoreAfterStale(previous, attempted) {
+    try { await writeRecord(previous); } catch { return recoverWrite(previous, attempted, true); }
+    return projection('STALE_PREVIEW', previous);
+  }
 
   function id(excluded = []) {
     const value = mintId();
@@ -104,6 +203,10 @@ export function createDeliveryBroker({
 
   async function rememberReceipt(record, receipt) {
     record.receipt = receipt;
+    observedReceipt = {
+      operationId: record.operationId, payloadSha256: record.payloadSha256, attemptExchangeId: record.attemptExchangeId,
+      approvedAt: record.approvedAt, receipt,
+    };
     // A verified native receipt is authoritative even if the browser cannot
     // update its recovery cache. The pre-dispatch record still permits Check.
     await Promise.resolve().then(() => writeRecord(record)).catch(() => {});
@@ -114,34 +217,57 @@ export function createDeliveryBroker({
     const held = retainedOutcome(previous);
     const retry = action === 'retry';
     const grant = freshGrant(previous);
-    if (retry && (!previous || !grant || previous.receipt || retryToken !== grant)) {
+    if (retry && (!previous || !grant || confirmedReceipt(previous) || retryToken !== grant)) {
       return { ...projection(held, previous), canRetry: false, retryToken: null };
     }
     if (!approval) return projection('STALE_PREVIEW', previous);
-    if (!retry && previous && !canReplace(previous)) return projection(held, previous);
+    if (!retry && previous && !canReplace(previous)) {
+      if (previous.operationId === operationToken) return projection(held, previous);
+      // The new operation did not reach storage or native dispatch. The popup may
+      // return to the exact previous operation it already knew it was replacing.
+      return previousCheck(previous);
+    }
     const payloadSha256 = await listingDigest(approval.bytes);
     if (retry ? previous.payloadSha256 !== payloadSha256 : previous?.payloadSha256 === payloadSha256) {
       return projection('STALE_PREVIEW', previous);
     }
 
-    if (!retry && [previous?.operationId, previous?.attemptExchangeId, previous?.receipt?.commitReceiptId].includes(operationToken)) {
-      return projection('STALE_PREVIEW', previous);
-    }
+    const previousReceipt = confirmedReceipt(previous);
+    const priorReceipt = !retry && previousReceipt ? {
+      operationId: previous.operationId, payloadSha256: previous.payloadSha256, ...previousReceipt,
+    } : previous?.priorReceipt ?? null;
+    const usedIds = [previous?.operationId, previous?.attemptExchangeId, previousReceipt?.commitReceiptId,
+      priorReceipt?.operationId, priorReceipt?.commitReceiptId, priorReceipt?.committedExchangeId];
+    if (!retry && usedIds.includes(operationToken)) return projection('STALE_PREVIEW', previous);
     const operationId = retry ? previous.operationId : operationToken;
-    const exchangeId = retry ? grant : id([operationId, previous?.operationId, previous?.attemptExchangeId]);
+    const exchangeId = retry ? grant : id([operationId, ...usedIds]);
     const record = {
       version: 1, operationId, payloadSha256, attemptExchangeId: exchangeId,
-      approvedAt: retry ? previous.approvedAt : now(), receipt: null, initialRefused: false,
+      approvedAt: retry ? previous.approvedAt : now(), receipt: null, initialRefused: false, priorReceipt, prepared: false,
     };
-    // Secure a recovery record before the external call. If the popup closes or
-    // the worker stops after dispatch, the same native operation can be checked.
-    await writeRecord(record);
-    status = null;
-    const current = await bounded(() => checkCapture(approval), timeoutMs, false);
-    if (current !== true) {
-      await writeRecord(previous);
-      return projection('STALE_PREVIEW', previous);
+    const current = async () => {
+      const witness = new AbortController();
+      try {
+        return await bounded(() => checkCapture(approval, witness.signal), timeoutMs / (retry ? 2 : 3), false);
+      } finally {
+        witness.abort();
+      }
+    };
+    const prepared = retry ? null : { ...record, prepared: true };
+    if (prepared) {
+      if (await current() !== true) return projection('STALE_PREVIEW', previous);
+      try { await writeRecord(prepared); } catch { return recoverWrite(previous, record); }
+      pendingReadback = null;
     }
+    status = null;
+    if (await current() !== true) {
+      return prepared ? restoreAfterStale(previous, record) : projection('STALE_PREVIEW', previous);
+    }
+    // A successful write is required for dispatch. Rejoin the reviewed fields
+    // afterward because they may have changed while that write was pending.
+    try { await writeRecord(record); } catch { return recoverWrite(previous, record); }
+    pendingReadback = null;
+    if (await current() !== true) return restoreAfterStale(previous, record);
     const request = { version: 1, kind: 'SUBMIT', exchangeId, operationId, payloadSha256, payload: approval.payload };
     const result = await exchange(request).catch(() => null);
     if (!result || result.outcome === 'UNAVAILABLE' ||
@@ -157,28 +283,38 @@ export function createDeliveryBroker({
   }
 
   async function check(record, operationToken) {
+    if (pendingReadback?.attempted.operationId === operationToken) {
+      status = null;
+      const resolved = await reconcileWrite(record, pendingReadback, true);
+      if (resolved) pendingReadback = null;
+      return resolved ?? unavailable();
+    }
     if (!record || record.operationId !== operationToken) return { ...unavailable(), outcome: 'UNCONFIRMED' };
+    if (record.prepared) return projection('NOT_DISPATCHED', record);
     // Beginning a later STATUS supersedes the older grant even if its reply is lost.
     status = null;
-    const { operationId, payloadSha256 } = record;
+    const { operationId, payloadSha256, attemptExchangeId, approvedAt } = record;
+    const knownReceipt = confirmedReceipt(record);
     const request = {
-      version: 1, kind: 'STATUS', exchangeId: id([operationId, record.attemptExchangeId, record.receipt?.commitReceiptId]),
+      version: 1, kind: 'STATUS', exchangeId: id([operationId, attemptExchangeId, knownReceipt?.commitReceiptId]),
       operationId, payloadSha256,
     };
     const result = await exchange(request).catch(() => null);
-    if (record.initialRefused) {
-      // An unobserved operation cannot obtain a grant. Keep the separately proved refusal.
-      return projection('BUSY_REFUSED', record, { state: 'UNKNOWN', checkedAt: null });
+    if (!result || result.outcome === 'UNAVAILABLE') {
+      return projection(retainedOutcome(record), record, result?.currentSlot ?? unknownSlot);
     }
-    if (!result || result.outcome === 'UNAVAILABLE' ||
-      (record.receipt && !result.receipt) ||
-      (result.receipt && result.receipt.committedExchangeId !== record.attemptExchangeId) ||
-      (record.receipt && record.receipt.commitReceiptId !== result.receipt?.commitReceiptId)) {
-      return projection(record.receipt ? 'RECORDED_FOR_THIS_SEND' : 'UNCONFIRMED', record, { state: 'UNKNOWN', checkedAt: null });
+    if (record.initialRefused || (result.receipt && result.receipt.committedExchangeId !== attemptExchangeId) ||
+      (knownReceipt && knownReceipt.commitReceiptId !== result.receipt?.commitReceiptId)) {
+      return projection(retainedOutcome(record), record, unknownSlot);
     }
     if (!record.receipt && result.receipt) await rememberReceipt(record, result.receipt);
-    const grant = result.retryExchangeId === record.attemptExchangeId ? null : result.retryExchangeId;
-    status = { operationId, payloadSha256, grant, replaceable: result.currentSlot.state === 'EMPTY' && !!record.receipt };
+    const older = record.priorReceipt;
+    const excludedGrantIds = [record.attemptExchangeId, older?.operationId, older?.commitReceiptId, older?.committedExchangeId];
+    const grant = excludedGrantIds.includes(result.retryExchangeId) ? null : result.retryExchangeId;
+    status = {
+      operationId, payloadSha256, attemptExchangeId, approvedAt, grant,
+      replaceable: result.currentSlot.state === 'EMPTY' && !!confirmedReceipt(record),
+    };
     return projection(result.outcome, record, result.currentSlot);
   }
 
@@ -197,7 +333,7 @@ export function createDeliveryBroker({
     switch (message.action) {
       case 'load': return {
         ...projection(record ? retainedOutcome(record) : 'EMPTY', record),
-        canSend: !record || record.initialRefused, canRetry: false, retryToken: null,
+        canSend: !record || !!(record.initialRefused || record.prepared), canRetry: false, retryToken: null,
       };
       case 'send':
       case 'retry': return submit(action, message.capture, record, message.operationToken, message.retryToken);
@@ -217,7 +353,7 @@ export function installDelivery(api) {
   const broker = createDeliveryBroker({
     readRecord: async () => (await storage.local.get(STORAGE_KEY))[STORAGE_KEY] ?? null,
     writeRecord: record => record ? storage.local.set({ [STORAGE_KEY]: record }) : storage.local.remove(STORAGE_KEY),
-    checkCapture: capture => captureIsCurrent(api, capture),
+    checkCapture: (capture, signal) => captureIsCurrent(api, capture, signal),
     sendNative: request => new Promise((resolve, reject) => {
       runtime.sendNativeMessage(HOST_NAME, request, reply => {
         if (runtime.lastError) reject(new Error('Native delivery unavailable'));
