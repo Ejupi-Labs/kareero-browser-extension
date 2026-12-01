@@ -207,11 +207,14 @@ def project_read_probe(value,progress,stage):
     probe=value.get('readSampleProbe')
     phases=('INITIAL_SCOPE','TARGET_SEARCH','TARGET_IDENTITY','TARGET_GEOMETRY','TARGET_BINDING',
             'FOCUS_ENUMERATION','FOCUS_PATH','FOCUS_STATE','FOCUS_RECHECK','SCOPE_RECHECK','TARGET_RECHECK')
+    issues=('UPWARD_PATH_UNAVAILABLE','UPWARD_PATH_SHORT','INCOMING_PATH_MISMATCH','TARGET_ALIAS_CHANGED',
+            'FOCUS_ALIAS_CHANGED','TARGET_NOT_ENUMERATED','TARGET_PATH_CHANGED','MEMBERSHIP_UNAVAILABLE','MEMBERSHIP_MISMATCH')
     if (value.get('outcome')!='INCOMPLETE' or stage!='KEYBOARD_REOPEN_AND_READ'
             or progress!=list(KEYBOARD_PROGRESS[:9]) or value.get('toolbarStep')!='POPUP_READ_FOCUS'
             or value.get('reason')!='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' or 'readFocusDiagnostic' in value
-            or type(probe) is not dict or set(probe)!={'lastPhase'}
+            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'})
             or type(probe['lastPhase']) is not str or probe['lastPhase'] not in phases):return None
+    if 'pathIssue' in probe and (probe['lastPhase']!='FOCUS_PATH' or type(probe['pathIssue']) is not str or probe['pathIssue'] not in issues):return None
     return dict(probe)
 
 

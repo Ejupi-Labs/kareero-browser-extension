@@ -1712,6 +1712,12 @@ class Driver:
         def mark(phase):
             probe=getattr(self,'_read_probe',None)
             if type(probe) is dict:probe['lastPhase']=phase
+        def path_need(condition,issue):
+            mark('FOCUS_PATH')
+            if not condition:
+                probe=getattr(self,'_read_probe',None)
+                if type(probe) is dict:probe['pathIssue']=issue
+                raise Stop('POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         mark('INITIAL_SCOPE')
         popup,window=bound
         need(self.bound_window()==window and self.pointer_popup_document()==bound
@@ -1776,21 +1782,21 @@ class Driver:
                 if node!=control and not focused:continue
                 mark('FOCUS_PATH')
                 path=self._menu_path(node)
-                need(path is not None and len(path)>=len(incoming)
-                     and all(a==b for a,b in zip(path,reversed(incoming))),
-                     'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                path_need(path is not None,'UPWARD_PATH_UNAVAILABLE')
+                path_need(len(path)>=len(incoming),'UPWARD_PATH_SHORT')
+                path_need(all(a==b for a,b in zip(path,reversed(incoming))),'INCOMING_PATH_MISMATCH')
                 path=tuple(path)
                 if node==control:
-                    if target_paths:need(path==target_paths[0],'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                    if target_paths:path_need(path==target_paths[0],'TARGET_ALIAS_CHANGED')
                     else:target_paths.append(path)
                 if not focused:continue
                 aliases=[item for item in nodes if node==item[0]]
-                if aliases:need(len(aliases)==1 and path==aliases[0][1] and incoming==aliases[0][2],
-                                'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                if aliases:path_need(len(aliases)==1 and path==aliases[0][1] and incoming==aliases[0][2],
+                                     'FOCUS_ALIAS_CHANGED')
                 else:nodes.append((node,path,incoming))
             mark('FOCUS_PATH')
-            need(len(target_paths)==1 and target_paths[0]==target_signature[0],
-                 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+            path_need(len(target_paths)==1,'TARGET_NOT_ENUMERATED')
+            path_need(target_paths[0]==target_signature[0],'TARGET_PATH_CHANGED')
             records=[]
             mark('FOCUS_STATE')
             for node,path,_ in nodes:
@@ -1799,8 +1805,10 @@ class Driver:
                 for child,parent in zip(path,path[1:]):
                     if child==document:break
                     count=parent.get_child_count()
-                    need(0<=count<=512 and sum(parent.get_child_at_index(i)==child for i in range(count))==1,
-                         'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
+                    path_need(0<=count<=512,'MEMBERSHIP_UNAVAILABLE')
+                    path_need(sum(parent.get_child_at_index(i)==child for i in range(count))==1,
+                              'MEMBERSHIP_MISMATCH')
+                mark('FOCUS_STATE')
                 try:
                     interfaces=node.get_interfaces()
                     if valid_interfaces(interfaces):

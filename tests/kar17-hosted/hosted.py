@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'c55c643aee4b352443cbdf0716f31c40a1ead0dadf1f29212a87457703900be6',
+    'browser-session.py': 'e58959ebbd2cdd16f87fa0ad8a0f6326b84dee7cee553f686b45776c584bfd27',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'ab7185a7c8fe483468b986b88900fede36a554d5381f04f9b687af5399a29558',
+    'chrome-journey.py': 'c8ae4327e3ae16d1ff868d28fc63ba2dcd97f65223472ea730b8a8bd02141f85',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -435,11 +435,14 @@ def project_read_probe(value,progress,stage):
     probe=value.get('readSampleProbe')
     phases=('INITIAL_SCOPE','TARGET_SEARCH','TARGET_IDENTITY','TARGET_GEOMETRY','TARGET_BINDING',
             'FOCUS_ENUMERATION','FOCUS_PATH','FOCUS_STATE','FOCUS_RECHECK','SCOPE_RECHECK','TARGET_RECHECK')
+    issues=('UPWARD_PATH_UNAVAILABLE','UPWARD_PATH_SHORT','INCOMING_PATH_MISMATCH','TARGET_ALIAS_CHANGED',
+            'FOCUS_ALIAS_CHANGED','TARGET_NOT_ENUMERATED','TARGET_PATH_CHANGED','MEMBERSHIP_UNAVAILABLE','MEMBERSHIP_MISMATCH')
     if (value.get('outcome')!='INCOMPLETE' or stage!='KEYBOARD_REOPEN_AND_READ'
             or progress!=list(KEYBOARD_PROGRESS[:9]) or value.get('toolbarStep')!='POPUP_READ_FOCUS'
             or value.get('reason')!='POPUP_DOCUMENT_FOCUS_UNAVAILABLE' or 'readFocusDiagnostic' in value
-            or type(probe) is not dict or set(probe)!={'lastPhase'}
+            or type(probe) is not dict or set(probe) not in ({'lastPhase'},{'lastPhase','pathIssue'})
             or type(probe['lastPhase']) is not str or probe['lastPhase'] not in phases):return None
+    if 'pathIssue' in probe and (probe['lastPhase']!='FOCUS_PATH' or type(probe['pathIssue']) is not str or probe['pathIssue'] not in issues):return None
     return dict(probe)
 
 
