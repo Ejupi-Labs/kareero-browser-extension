@@ -34,14 +34,15 @@ MANIFEST_SHA = '8c4d8aa3a375e9d289aa7ae0a847f8cfe0eec0e7e3849b0e50bcd8cd944caad0
 PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
-    'browser-namespace.sh': '69d4d385e28022e7660bfa3a016ee6235117eae1cbc9c862b4a1233d263bc39a',
+    'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
     'browser-session.py': 'd905d3b5f45954a63968ad924119ea04b890734c53ee772b3b8952165c8a56b4',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
+    'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '830027c9e8699a61d6a9a54fa41d9ae68d0dd9b577fe6cd254d003906b3b4998',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
-    'cgroup-launch.sh': 'ef5f8468081ed0d2e8699e9968c2fc38a8e6b5d56e79cc763a208f280ec11ccc',
+    'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
 PUBLIC_STAGES = {'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
                  'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'}
@@ -332,27 +333,58 @@ def wrapper_exit(code):
 
 def parse_wrapper_output(raw):
     if len(raw) > 65536:
-        return 'NOT_OBSERVED', 'SESSION_RECEIPT_OVERSIZE', None
+        return 'NOT_OBSERVED', 'SESSION_RECEIPT_OVERSIZE', None, None
+    success = {'ALREADY_DISABLED', 'CHANGED_TO_DISABLED'}
+    failure = {'NAMESPACE_NOT_DISTINCT', 'TOPOLOGY_UNAVAILABLE', 'READ_INVALID',
+               'NAMESPACE_CHANGED', 'POST_NOT_ZERO', 'UNAVAILABLE'}
     lines = raw.splitlines()
     count = 0
-    for line in lines:
+    forwarding = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
         if count < len(WRAPPER_STAGES) and line == ('KAR17_STAGE:' + WRAPPER_STAGES[count]).encode('ascii'):
+            if WRAPPER_STAGES[count] == 'WORKDIR' and forwarding not in success:
+                break
             count += 1
+            index += 1
+            continue
+        if (count and WRAPPER_STAGES[count - 1] == 'FORWARDING' and forwarding is None
+                and line.startswith(b'KAR17_FORWARD:')):
+            try:
+                candidate = line[len(b'KAR17_FORWARD:'):].decode('ascii')
+            except UnicodeError:
+                break
+            if candidate not in success | failure:
+                break
+            forwarding = candidate
+            index += 1
             continue
         break
     stage = WRAPPER_STAGES[count - 1] if count else 'NOT_OBSERVED'
-    rest = lines[count:]
+    rest = lines[index:]
     if not rest:
-        return stage, 'SESSION_RECEIPT_MISSING', None
+        if forwarding in failure:
+            return stage, 'PRIVATE_FORWARDING_' + forwarding, None, forwarding
+        return stage, 'SESSION_RECEIPT_MISSING', None, forwarding
     if count != len(WRAPPER_STAGES) or len(rest) != 1:
-        return stage, 'SESSION_RECEIPT_MALFORMED', None
+        return stage, 'SESSION_RECEIPT_MALFORMED', None, forwarding
     try:
         data = json.loads(rest[0])
     except (ValueError, UnicodeError):
-        return stage, 'SESSION_RECEIPT_MALFORMED', None
+        return stage, 'SESSION_RECEIPT_MALFORMED', None, forwarding
     if type(data) is not dict or data.get('schema') != 'kar17-chrome-session-v1':
-        return stage, 'SESSION_RECEIPT_MALFORMED', None
-    return stage, None, data
+        return stage, 'SESSION_RECEIPT_MALFORMED', None, forwarding
+    return stage, None, data, forwarding
+
+
+def host_network_state():
+    first = os.stat('/proc/self/ns/net')
+    value = Path('/proc/sys/net/ipv4/ip_forward').read_bytes()
+    second = os.stat('/proc/self/ns/net')
+    if (first.st_dev, first.st_ino) != (second.st_dev, second.st_ino) or value not in (b'0\n', b'1\n'):
+        raise ValueError('host network')
+    return (first.st_dev, first.st_ino, value[:1].decode('ascii'))
 
 
 def public_session(data):
@@ -412,6 +444,7 @@ def main(args):
     fixture = fixture_module = relay = relay_fd = None
     work = scope = cgroup = None
     uid = gid = None
+    host_network_before = None
     account = None
     session_terminal = False
     account_attempted = False
@@ -495,7 +528,7 @@ def main(args):
              and stat.S_IMODE(info.st_mode) == 0o2710, 'SCOPE_SETUP_UNAVAILABLE', unknown=True)
         scope_identity = (info.st_dev, info.st_ino)
         for leaf in ('relay.py', 'browser-namespace.sh', 'browser-session.py', 'fixture-evidence.py',
-                     'chrome-journey.py', 'cgroup-launch.sh'):
+                     'chrome-journey.py', 'cgroup-launch.sh', 'netns-forward.py'):
             target = scope / leaf
             fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, 'wb') as stream:
@@ -537,8 +570,13 @@ def main(args):
             time.sleep(.1)
         need(fixture.snapshot() == fixture.inventory, 'FIXTURE_REBIND_UNAVAILABLE')
         facts['stage'] = 'BROWSER_SESSION'
+        try:
+            host_network_before = host_network_state()
+        except (OSError, ValueError, UnicodeError):
+            raise Stop('HOST_NETWORK_UNAVAILABLE', unknown=True)
+        host_net = str(host_network_before[0]) + ':' + str(host_network_before[1])
         with tempfile.TemporaryFile(dir=work) as output:
-            proc = subprocess.Popen(['/usr/bin/sudo', '-n', '/bin/bash', str(scope / 'cgroup-launch.sh'), token, str(scope), account],
+            proc = subprocess.Popen(['/usr/bin/sudo', '-n', '/bin/bash', str(scope / 'cgroup-launch.sh'), token, str(scope), account, host_net],
                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, close_fds=True)
             facts['browserCleanup'] = 'ATTEMPTED_UNCONFIRMED'
             deadline = time.monotonic() + 220
@@ -572,8 +610,10 @@ def main(args):
             session_terminal = True
             facts['wrapperExit'] = wrapper_exit(proc.returncode)
             output.seek(0)
-            stage, receipt_error, session = parse_wrapper_output(output.read(65537))
+            stage, receipt_error, session, forwarding = parse_wrapper_output(output.read(65537))
             facts['wrapperStage'] = stage
+            if forwarding is not None:
+                facts['privateForwarding'] = forwarding
             need(receipt_error is None, receipt_error or 'SESSION_RECEIPT_MALFORMED')
             projected = public_session(session)
             facts['session'] = projected
@@ -597,6 +637,13 @@ def main(args):
         facts['reason'] = deferred_gateway_failure or (exc.stage if fixture_module is not None and isinstance(exc, fixture_module.FixtureUnavailable)
                                                        and exc.stage in FIXTURE_REASONS else 'OWNED_SCOPE_UNAVAILABLE')
     finally:
+        if host_network_before is not None:
+            try:
+                facts['hostForwarding'] = 'UNCHANGED' if host_network_state() == host_network_before else 'CHANGED'
+            except (OSError, ValueError, UnicodeError):
+                facts['hostForwarding'] = 'UNAVAILABLE'
+            if facts['hostForwarding'] != 'UNCHANGED' and 'reason' not in facts:
+                facts['reason'] = 'HOST_FORWARDING_UNCONFIRMED'
         if fixture is not None:
             if fixture.role_observation == 'APP_TCP_READ_MATCHED':
                 facts['fixtureRole'] = 'APP_TCP_READ_MATCHED'
@@ -685,6 +732,7 @@ def main(args):
     if (facts.get('stage') == 'POSTFLIGHT' and session_terminal and scope_joined and browser_closed and fixture_closed
             and facts.get('cgroupCleanup') == 'CLOSED' and facts.get('browserCleanup') == 'CGROUP_AND_UID_EMPTY'
             and facts.get('extensionCustody') == 'EXACT_PACKAGE_BEFORE_AFTER'
+            and facts.get('hostForwarding') == 'UNCHANGED'
             and facts.get('relayCleanup') == 'JOINED' and facts.get('scopeCleanup') == 'CLOSED'
             and facts.get('accountCleanup') == 'REMOVED' and facts.get('workCleanup') == 'CLOSED'):
         facts['outcome'] = 'CHROME_READ_PREVIEW_OBSERVED'

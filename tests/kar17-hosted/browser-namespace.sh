@@ -3,9 +3,11 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 printf '%s\n' 'KAR17_STAGE:NAMESPACE_VALIDATE'
-[[ "$#" == 2 && "$(id -u)" == 0 ]] || exit 20
+[[ "$#" == 3 && "$(id -u)" == 0 ]] || exit 20
 scope=$1
 account=$2
+host_net=$3
+[[ "$host_net" =~ ^[0-9]+:[0-9]+$ ]] || exit 21
 [[ "$scope" =~ ^/run/kar17-hosted-[0-9a-f]{32}$ ]] || exit 21
 [[ "$account" =~ ^kar17[a-f0-9]{16}$ ]] || exit 21
 [[ -d "$scope" && ! -L "$scope" && -d /mnt && ! -L /mnt ]] || exit 21
@@ -39,7 +41,10 @@ mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /proc
 printf '%s\n' 'KAR17_STAGE:LOOPBACK'
 ip link set lo up
 printf '%s\n' 'KAR17_STAGE:FORWARDING'
-[[ "$(cat /proc/sys/net/ipv4/ip_forward)" == 0 ]] || exit 23
+private_net=$(stat -Lc '%d:%i' /proc/self/ns/net) || exit 23
+[[ "$private_net" =~ ^[0-9]+:[0-9]+$ && "$private_net" != "$host_net" ]] || exit 23
+/usr/bin/python3 -B "$scope/netns-forward.py" "$host_net" "$private_net"
+[[ "$(stat -Lc '%d:%i' /proc/self/ns/net)" == "$private_net" ]] || exit 23
 
 # Environment is explicit and contains no runner credentials or host proxies.
 printf '%s\n' 'KAR17_STAGE:WORKDIR'

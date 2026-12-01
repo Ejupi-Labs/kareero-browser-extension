@@ -3,10 +3,12 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 printf '%s\n' 'KAR17_STAGE:CGROUP_VALIDATE'
-[[ "$#" == 3 && "$(id -u)" == 0 ]] || exit 20
+[[ "$#" == 4 && "$(id -u)" == 0 ]] || exit 20
 token=$1
 scope=$2
 account=$3
+host_net=$4
+[[ "$host_net" =~ ^[0-9]+:[0-9]+$ && "$(stat -Lc '%d:%i' /proc/self/ns/net)" == "$host_net" ]] || exit 21
 [[ "$token" =~ ^[0-9a-f]{32}$ && "$scope" == "/run/kar17-hosted-$token" ]] || exit 21
 [[ "$account" == "kar17${token:0:16}" ]] || exit 21
 group="/sys/fs/cgroup/kar17-$token"
@@ -16,4 +18,4 @@ printf '%s\n' "$$" > "$group/cgroup.procs"
 printf '%s\n' 'KAR17_STAGE:NAMESPACE_CREATE'
 exec /usr/bin/timeout --signal=TERM --kill-after=5s 200s \
     /usr/bin/unshare --mount --net --fork \
-    /bin/bash "$scope/browser-namespace.sh" "$scope" "$account"
+    /bin/bash "$scope/browser-namespace.sh" "$scope" "$account" "$host_net"
