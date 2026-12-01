@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'b0cad2911b89744d602435968a561baaa3c239b2dc85a5cef8957c2a4f6e547b',
+    'browser-session.py': '12c59a7f8553b7ff3a6c4363bf14e7232af387845901548ae9751fd427a02323',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': 'd937d57949bbe292a45f3af7c6df3c06fa7c6ce1ac1eec5518525741516e35df',
+    'chrome-journey.py': '9f77dd60df8015c2c28e2312d7a4d0cc80be1708c67386c2854807fb5cda4283',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -569,6 +569,12 @@ def public_session(data):
         if exact_excerpt_evidence(journey):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(journey.get('excerptMatchObservation'))
+        scope=journey.get('keyScope')
+        if (type(scope) is dict and set(scope)=={'phase','result'} and type(scope['phase']) is str and type(scope['result']) is str
+                and scope['phase'] in ('FOCUS','OWNER','POPUP','LISTING','GEOMETRY','REBIND','COMPLETE')
+                and scope['result'] in ('CHECKING','UNAVAILABLE','CHANGED','TIMEOUT','MATCHED')
+                and ((scope['phase']=='COMPLETE') == (scope['result']=='MATCHED'))):
+            output['keyScope']=dict(scope)
         if journey.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':
             output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
             binding=journey.get('postKeyBinding');focus=journey.get('postKeyFocus')

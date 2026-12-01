@@ -349,6 +349,12 @@ def public_driver(result):
         if exact_excerpt_evidence(result):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(result.get('excerptMatchObservation'))
+        scope=result.get('keyScope')
+        if (type(scope) is dict and set(scope)=={'phase','result'} and type(scope['phase']) is str and type(scope['result']) is str
+                and scope['phase'] in ('FOCUS','OWNER','POPUP','LISTING','GEOMETRY','REBIND','COMPLETE')
+                and scope['result'] in ('CHECKING','UNAVAILABLE','CHANGED','TIMEOUT','MATCHED')
+                and ((scope['phase']=='COMPLETE') == (scope['result']=='MATCHED'))):
+            output['keyScope']=dict(scope)
         if result.get('previewKeyScroll')=='NATIVE_PAGE_DOWN_RETURNED':
             output['previewKeyScroll']='NATIVE_PAGE_DOWN_RETURNED'
             binding=result.get('postKeyBinding');focus=result.get('postKeyFocus')

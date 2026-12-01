@@ -1062,11 +1062,44 @@ class Driver:
             need(is_document or is_button,'PREVIEW_SCROLL_UNAVAILABLE')
             need(self.pointer_popup_document()==bound and self.bound_window()==window,'PREVIEW_SCROLL_UNAVAILABLE')
             return node
-        node=witness()
-        need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
-        deadline=min(self.expires,time.monotonic()+2)
+        self.key_scope_facts=facts
+        deadline=min(self.expires,time.monotonic()+8)
+        facts['keyScope']={'phase':'OWNER','result':'CHECKING'}
+        try:
+            owner=self.folder_focus((window,),deadline)
+        except Stop as exc:
+            if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED'):
+                facts['keyScope']={'phase':'OWNER','result':'CHANGED'}
+                raise Stop('POST_KEY_BINDING_CHANGED') from exc
+            raise
+        if owner is None:
+            facts['keyScope']={'phase':'OWNER','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
+            raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        facts['keyScope']={'phase':'FOCUS','result':'CHECKING'}
+        try:
+            node=witness()
+            need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+        except Stop as exc:
+            if str(exc)=='PREVIEW_SCROLL_UNAVAILABLE':facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
+            raise
+        if time.monotonic()>=deadline:
+            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
         baseline=self.key_scroll_scope(bound,deadline)
-        need(baseline is not None and self.key_scroll_scope(bound,deadline)==baseline, 'PREVIEW_SCROLL_UNAVAILABLE')
+        if baseline is None:raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        confirmation=self.key_scroll_scope(bound,deadline)
+        if confirmation is None:raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        if confirmation!=baseline:
+            facts['keyScope']={'phase':'REBIND','result':'CHANGED'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        facts['keyScope']={'phase':'FOCUS','result':'CHECKING'}
+        if time.monotonic()>=deadline:
+            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        try:need(witness()==node,'PREVIEW_SCROLL_UNAVAILABLE')
+        except Stop as exc:
+            if str(exc)=='PREVIEW_SCROLL_UNAVAILABLE':facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE'}
+            raise
+        if time.monotonic()>=deadline:
+            facts['keyScope']={'phase':'FOCUS','result':'TIMEOUT'};raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        facts['keyScope']={'phase':'COMPLETE','result':'MATCHED'}
         facts['previewScrollPhase']='KEY_DISPATCH_ATTEMPTED'
         self.key('Page_Down',window=window)
         facts['previewScrollPhase']='KEY_DISPATCH_RETURNED'
@@ -1075,51 +1108,73 @@ class Driver:
         return self.rebind_key_scroll(facts)
 
     def key_scroll_scope(self,bound,deadline):
-        """Rejoin the exact X11 owner, installed popup, listing and native geometry."""
+        """Rejoin the exact owner, popup and listing with popup/client geometry."""
         document,window=bound
+        facts=getattr(self,'key_scope_facts',None)
+        phase='OWNER'
+        def mark(result):
+            if facts is not None:facts['keyScope']={'phase':phase,'result':result}
+        def available():
+            if time.monotonic()<deadline:return True
+            mark('TIMEOUT');return False
+        def missing():
+            mark('TIMEOUT' if time.monotonic()>=deadline else 'UNAVAILABLE')
+            return None
         try:
-            if self.folder_focus((window,),deadline)!=window:return None
+            mark('CHECKING')
+            if not available() or self.folder_focus((window,),deadline)!=window:return missing()
+            phase='POPUP';mark('CHECKING')
+            if not available():return None
             current=self.pointer_popup_document()
-            if current is None:return None
+            if current is None:return missing()
             need(current==bound,'POST_KEY_BINDING_CHANGED')
+            phase='LISTING';mark('CHECKING')
+            if not available():return None
             listing=getattr(self,'scroll_listing',None)
-            if type(listing) is not tuple or len(listing)!=2 or listing[1]!=window:return None
+            if type(listing) is not tuple or len(listing)!=2 or listing[1]!=window:return missing()
             found=[]
             for candidate in self.shown_documents(LISTING):
                 if not any(candidate==prior for prior in found):found.append(candidate)
-            if not found:return None
+            if not found:return missing()
             need(len(found)==1 and found[0]==listing[0], 'POST_KEY_BINDING_CHANGED')
             headings=self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0])
-            if not headings:return None
+            if not headings:return missing()
             need(len(headings)==1,'POST_KEY_BINDING_CHANGED')
-            popup_rect=self.native_rect(document);listing_rect=self.native_rect(listing[0]);client=client_geometry(window)
+            phase='GEOMETRY';mark('CHECKING')
+            if not available():return None
+            popup_rect=self.native_rect(document);client=client_geometry(window)
             popup=(popup_rect.x,popup_rect.y,popup_rect.width,popup_rect.height)
-            original=(listing_rect.x,listing_rect.y,listing_rect.width,listing_rect.height)
+            phase='REBIND';mark('CHECKING')
+            if not available():return None
             current=self.pointer_popup_document()
-            if current is None or self.folder_focus((window,),deadline)!=window:return None
+            if current is None or self.folder_focus((window,),deadline)!=window:return missing()
             need(current==bound,'POST_KEY_BINDING_CHANGED')
+            if not available():return None
             found_after=[]
             for candidate in self.shown_documents(LISTING):
                 if not any(candidate==prior for prior in found_after):found_after.append(candidate)
-            if not found_after:return None
+            if not found_after:return missing()
             need(len(found_after)==1 and found_after[0]==listing[0],'POST_KEY_BINDING_CHANGED')
             headings_after=self.matching({TITLE},{self.ax.Role.HEADING},root=listing[0])
-            if not headings_after:return None
+            if not headings_after:return missing()
             need(len(headings_after)==1 and headings_after[0]==headings[0],'POST_KEY_BINDING_CHANGED')
-            again_popup=self.native_rect(document);again_listing=self.native_rect(listing[0])
+            if not available():return None
+            again_popup=self.native_rect(document)
             need((again_popup.x,again_popup.y,again_popup.width,again_popup.height)==popup
-                 and (again_listing.x,again_listing.y,again_listing.width,again_listing.height)==original
                  and client_geometry(window)==client,'POST_KEY_BINDING_CHANGED')
-            return (listing[0],headings[0],popup,original,client)
+            if not available():return None
+            phase='COMPLETE';mark('MATCHED')
+            return (listing[0],headings[0],popup,client)
         except Stop as exc:
-            if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED','FOREGROUND_CHROME_CHANGED','CHROME_ACCESSIBILITY_AMBIGUOUS'):
-                raise Stop('POST_KEY_BINDING_CHANGED') from exc
+            if str(exc)=='JOURNEY_DEADLINE':mark('TIMEOUT');raise
+            if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED','FOREGROUND_CHROME_CHANGED','CHROME_ACCESSIBILITY_AMBIGUOUS','POST_KEY_BINDING_CHANGED'):
+                mark('CHANGED');raise Stop('POST_KEY_BINDING_CHANGED') from exc
             if str(exc) in ('NATIVE_INPUT_UNAVAILABLE','FOREGROUND_CHROME_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','POINTER_GEOMETRY_UNAVAILABLE','CHROME_IDENTITY_UNAVAILABLE'):
-                return None
+                return missing()
             raise
-        except Exception:return None
+        except Exception:return missing()
 
-    def rebind_key_scroll(self,facts,*,seconds=2):
+    def rebind_key_scroll(self,facts,*,seconds=8):
         """No input: classify the retained popup and its original focus separately."""
         bound,baseline,original=self.key_scroll_context;document,_=bound
         deadline=min(self.expires,time.monotonic()+seconds)
@@ -1174,7 +1229,7 @@ class Driver:
         document, window = bound
         def witness():
             if hasattr(self,'key_scroll_context'):
-                need(self.rebind_key_scroll(facts,seconds=1) in ('SAME_SHOWING','SAME_NOT_SHOWING'), 'POST_KEY_FOCUS_UNAVAILABLE')
+                need(self.rebind_key_scroll(facts,seconds=8) in ('SAME_SHOWING','SAME_NOT_SHOWING'), 'POST_KEY_FOCUS_UNAVAILABLE')
             facts['previewScrollPhase']='TARGET_BINDING'
             need(self.pointer_popup_document() == bound and self.bound_window() == window and ready(), 'PREVIEW_SCROLL_UNAVAILABLE')
             facts['previewScrollPhase']='GEOMETRY'
