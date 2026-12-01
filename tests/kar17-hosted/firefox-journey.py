@@ -656,11 +656,24 @@ class Driver:
         dialog = found[0]
         need(dialog.get_process_id() == self.pid, 'CHOOSER_PID_UNAVAILABLE')
         need(dialog.get_state_set().contains(self.ax.StateType.MODAL), 'CHOOSER_AX_MODAL_UNAVAILABLE')
-        try: matches = self.matches_window(dialog, window)
-        except Stop as exc:
-            if str(exc) != 'NATIVE_GEOMETRY_UNAVAILABLE': raise
-            raise Stop('CHOOSER_GEOMETRY_UNAVAILABLE') from exc
-        need(matches, 'CHOOSER_GEOMETRY_UNAVAILABLE')
+        # This is the unique, exact owned AX modal itself, not a frame ancestor.
+        try: client = address_client_geometry(window)
+        except Stop as exc: raise Stop('CHOOSER_X_GEOMETRY_UNAVAILABLE') from exc
+        try:
+            r = self.rect(dialog)
+            own_rect = (r.x, r.y, r.width, r.height)
+        except Exception as exc: raise Stop('CHOOSER_AX_RECT_UNAVAILABLE') from exc
+        matches = address_geometry(client, own_rect, client, client)
+        if not matches:
+            matches = address_geometry(client, own_rect, client, client, frame_extents(window))
+        need(matches, 'CHOOSER_RECT_MISMATCH')
+        need(self.chooser_foreground(parent_window) == window, 'CHOOSER_FOREGROUND_UNAVAILABLE')
+        need(transient_for(window, parent_window), 'CHOOSER_TRANSIENT_UNAVAILABLE')
+        again = self.matching(chooser_names(parent_title), roles)
+        need(len(again) == 1 and again[0] == dialog and again[0].get_name() == title,
+             'CHOOSER_AX_DIALOG_UNAVAILABLE')
+        need(dialog.get_process_id() == self.pid, 'CHOOSER_PID_UNAVAILABLE')
+        need(dialog.get_state_set().contains(self.ax.StateType.MODAL), 'CHOOSER_AX_MODAL_UNAVAILABLE')
         need(self.chooser_foreground(parent_window) == window, 'CHOOSER_FOREGROUND_UNAVAILABLE')
         return dialog, window
 
@@ -669,7 +682,7 @@ class Driver:
                      'CHOOSER_NATIVE_TITLE_UNAVAILABLE', 'CHOOSER_NATIVE_TYPE_UNAVAILABLE',
                      'CHOOSER_NATIVE_MODAL_UNAVAILABLE', 'CHOOSER_TRANSIENT_UNAVAILABLE',
                      'CHOOSER_AX_DIALOG_UNAVAILABLE', 'CHOOSER_AX_MODAL_UNAVAILABLE',
-                     'CHOOSER_GEOMETRY_UNAVAILABLE'}
+                     'CHOOSER_X_GEOMETRY_UNAVAILABLE', 'CHOOSER_AX_RECT_UNAVAILABLE', 'CHOOSER_RECT_MISMATCH'}
         end = time.monotonic() + seconds
         while True:
             try: return self.owned_chooser(parent_window, parent_title)
@@ -701,7 +714,8 @@ class Driver:
                             'CHOOSER_NATIVE_TITLE_UNAVAILABLE', 'CHOOSER_NATIVE_TYPE_UNAVAILABLE',
                             'CHOOSER_NATIVE_MODAL_UNAVAILABLE', 'CHOOSER_TRANSIENT_UNAVAILABLE',
                             'CHOOSER_AX_DIALOG_UNAVAILABLE', 'CHOOSER_AX_MODAL_UNAVAILABLE',
-                            'CHOOSER_GEOMETRY_UNAVAILABLE', 'FOREGROUND_FIREFOX_UNAVAILABLE',
+                            'CHOOSER_X_GEOMETRY_UNAVAILABLE', 'CHOOSER_AX_RECT_UNAVAILABLE',
+                            'CHOOSER_RECT_MISMATCH', 'FOREGROUND_FIREFOX_UNAVAILABLE',
                             'FOREGROUND_FIREFOX_CHANGED', 'ADDRESS_GEOMETRY_UNAVAILABLE',
                             'ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
                 return None
@@ -827,6 +841,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_FOREGROUND_UNAVAILABLE','CHOOSER_PID_UNAVAILABLE','CHOOSER_NATIVE_TITLE_UNAVAILABLE',
     'CHOOSER_NATIVE_TYPE_UNAVAILABLE','CHOOSER_NATIVE_MODAL_UNAVAILABLE','CHOOSER_TRANSIENT_UNAVAILABLE',
     'CHOOSER_AX_DIALOG_UNAVAILABLE','CHOOSER_AX_MODAL_UNAVAILABLE','CHOOSER_GEOMETRY_UNAVAILABLE',
+    'CHOOSER_X_GEOMETRY_UNAVAILABLE','CHOOSER_AX_RECT_UNAVAILABLE','CHOOSER_RECT_MISMATCH',
     'TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
