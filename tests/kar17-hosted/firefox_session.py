@@ -140,10 +140,35 @@ CARD_DIAGNOSTIC_ENUMS = {
     'installError': {'UNOBSERVED','VISIBLE','AMBIGUOUS'},
 }
 
+def project_source_body(value):
+    if type(value) is not dict or set(value)!={'condition','bodyMarker','pathStatus','path'}:return None
+    conditions={'CHILD_SCAN','CANDIDATE_COUNT','CANDIDATE_VISIBILITY','CANDIDATE_PARENT','CANDIDATE_ORDER','BODY_ATTRIBUTES','WRAPPER_ATTRIBUTES','WRAPPER_NAMED','HOST_TYPE','SLOT_NAME','BODY_CHAIN'}
+    if type(value['condition']) is not str or value['condition'] not in conditions:return None
+    if type(value['bodyMarker']) is not str or value['bodyMarker'] not in ('UNAVAILABLE','NONE','UNIQUE','MULTIPLE'):return None
+    if type(value['pathStatus']) is not str or value['pathStatus'] not in ('UNAVAILABLE','TOO_DEEP','HIDDEN','ANCESTRY_MISMATCH','COMPLETE'):return None
+    path=value['path']
+    if type(path) is not list or len(path)>8:return None
+    if value['pathStatus']!='COMPLETE':return dict(value) if not path and (value['bodyMarker']=='UNIQUE' or value['pathStatus']=='UNAVAILABLE') else None
+    if value['bodyMarker']!='UNIQUE' or len(path)<2:return None
+    tag_map={'ITEM':'LI','SOURCE_BODY':'DIV','MOZ_CARD':'MOZ_CARD','ARTICLE':'ARTICLE','DETAILS':'DIV','CONTENT':'DIV','SLOT':'SLOT'}
+    for index,item in enumerate(path):
+        if type(item) is not dict or set(item)!={'tag','role','marker','named','idOther'}:return None
+        if type(item['tag']) is not str or item['tag'] not in ('LI','DIV','ARTICLE','MOZ_CARD','SLOT','OTHER'):return None
+        if type(item['role']) is not str or item['role'] not in ('LIST_ITEM','PANEL','SECTION','FILLER','ARTICLE','GROUPING','STATIC','TEXT','OTHER'):return None
+        if type(item['marker']) is not str or item['marker'] not in (*tag_map,'OTHER'):return None
+        if type(item['named']) is not bool or type(item['idOther']) is not bool:return None
+        if item['marker'] in tag_map and item['tag']!=tag_map[item['marker']]:return None
+        if item['marker']=='ITEM' and index!=0:return None
+        if item['marker']=='SOURCE_BODY' and index!=len(path)-1:return None
+    if path[0]['marker']!='ITEM' or path[0]['role']!='LIST_ITEM' or path[-1]['marker']!='SOURCE_BODY':return None
+    return {'condition':value['condition'],'bodyMarker':value['bodyMarker'],'pathStatus':value['pathStatus'],'path':[dict(item) for item in path]}
+
+
 def project_card_diagnostic(value):
-    if type(value) is not dict or set(value) not in (set(CARD_DIAGNOSTIC_ENUMS),set(CARD_DIAGNOSTIC_ENUMS)|{'sourceCardStep'}):return None
+    if type(value) is not dict or not set(CARD_DIAGNOSTIC_ENUMS)<=set(value) or set(value)-set(CARD_DIAGNOSTIC_ENUMS)-{'sourceCardStep','sourceBody'}:return None
     if any(type(value[key]) is not str or value[key] not in choices for key,choices in CARD_DIAGNOSTIC_ENUMS.items()):return None
     if 'sourceCardStep' in value and (type(value['sourceCardStep']) is not str or value['sourceCardStep'] not in ('ANCHOR_LOOKUP','ANCHOR_TARGET','ANCHOR_ANCESTRY','LIST_LOOKUP','LIST_TARGET','LIST_ANCESTRY','ITEM','BODY','NAME','REMOVE','DETAIL','FIELD_ID','FIELD_LOCATION','FIELD_UUID','FIELD_MANIFEST','IDENTITY')):return None
+    if 'sourceBody' in value and (value.get('sourceCardStep')!='BODY' or project_source_body(value['sourceBody']) is None):return None
     if value['list']!='UNIQUE' and value['card']!='UNOBSERVED':return None
     if value['card']!='UNIQUE' and any(value[key]!='UNOBSERVED' for key in ('extensionId','location','uuid','manifest')):return None
     if value['pane']!='UNOBSERVED' and value['heading']!='UNIQUE':return None
@@ -175,7 +200,9 @@ def project_card_diagnostic(value):
         if value['anchor']!='UNIQUE' or value['emptyTopology'] not in ('DIRECT_SHOWING','WRAPPED_SHOWING'):return None
         if value['emptyCue']=='VISIBLE_FIXED' and (value['emptyPath']!='CLEAN' or value['listPath']!='UNOBSERVED' or value['emptyMarkerRole'] not in ('PARAGRAPH','TEXT','STATIC')):return None
         if value['emptyCue']=='AMBIGUOUS' and (value['listPath']!='AMBIGUOUS' or value['emptyPath']!='AMBIGUOUS'):return None
-    return dict(value)
+    result=dict(value)
+    if 'sourceBody' in result:result['sourceBody']=project_source_body(result['sourceBody'])
+    return result
 
 
 def qualified_install_progress(value,stage):

@@ -588,6 +588,8 @@ class Driver:
     def source_anchored_card(self, document):
         """Strict alternate proof; returns private AX bindings or None."""
         self.source_card_step = None
+        self.source_body_item = None
+        self.source_body_condition = None
         step = 'ANCHOR_LOOKUP'
         allowed_wrapper_ids = []
         def proof(condition): need(condition, 'TEMPORARY_CARD_UNAVAILABLE')
@@ -662,6 +664,8 @@ class Driver:
                   and tag(items[0],'li',('debug-target-item__list-item',)))
             item=items[0]; chain(item,anchor)
             step = 'BODY'
+            self.source_body_item = item
+            body_condition = 'CHILD_SCAN'
             # Gecko may flatten any of the default moz-card shadow wrappers.
             # Admit only an ordered, unique subsequence of source structures.
             wrapper_specs=(('moz-card',None,None), ('article',None,'moz-card'),
@@ -669,6 +673,7 @@ class Driver:
                            ('slot',None,None))
             cursor=item; wrappers=[]; last_rank=-1
             while True:
+                body_condition = 'CHILD_SCAN'
                 count=cursor.get_child_count();proof(0 <= count <= 512)
                 candidates=[]
                 for i in range(count):
@@ -683,19 +688,31 @@ class Driver:
                     elif node_id == 'moz-card-details': candidates.append((node,2))
                     elif node_id == 'content': candidates.append((node,3))
                     elif name == 'slot': candidates.append((node,4))
+                body_condition = 'CANDIDATE_COUNT'
                 proof(len(candidates) == 1); node,rank=candidates[0]
-                proof(self.shown(node) and node.get_parent() == cursor and rank > last_rank)
+                body_condition = 'CANDIDATE_VISIBILITY'
+                proof(self.shown(node))
+                body_condition = 'CANDIDATE_PARENT'
+                proof(node.get_parent() == cursor)
+                body_condition = 'CANDIDATE_ORDER'
+                proof(rank > last_rank)
                 if rank == 5:
+                    body_condition = 'BODY_ATTRIBUTES'
                     proof(tag(node,'div',('debug-target-item','qa-debug-target-item')) and not attrs(node).get('id'))
                     body=node; break
                 expected_tag,expected_id,expected_class=wrapper_specs[rank]; a=attrs(node)
+                body_condition = 'WRAPPER_ATTRIBUTES'
                 proof(a.get('tag') == expected_tag and (a.get('id') or None) == expected_id
-                      and (not expected_class or expected_class in (a.get('class') or '').split())
-                      and not node.get_name())
-                if rank == 0: proof(a.get('type') in (None,'','default'))
-                if rank == 4: proof(not a.get('name'))
+                      and (not expected_class or expected_class in (a.get('class') or '').split()))
+                body_condition = 'WRAPPER_NAMED'
+                proof(not node.get_name())
+                if rank == 0:
+                    body_condition = 'HOST_TYPE'; proof(a.get('type') in (None,'','default'))
+                if rank == 4:
+                    body_condition = 'SLOT_NAME'; proof(not a.get('name'))
                 if expected_id: allowed_wrapper_ids.append((node,expected_id))
                 wrappers.append(node); last_rank=rank; cursor=node
+            body_condition = 'BODY_CHAIN'
             chain(body,anchor)
             step = 'NAME'
             body_nodes=[n for n in self.nodes(body) if self.shown(n)]
@@ -748,10 +765,76 @@ class Driver:
         except Stop as exc:
             if str(exc) != 'TEMPORARY_CARD_UNAVAILABLE': raise
             self.source_card_step = step
+            if step == 'BODY': self.source_body_condition = body_condition
             return None
         except Exception:
             self.source_card_step = step
+            if step == 'BODY': self.source_body_condition = body_condition
             return None
+
+    def source_body_diagnostic(self, item, condition):
+        """Fixed, bounded topology only; never returns AX names or attributes."""
+        result={'condition':condition, 'bodyMarker':'UNAVAILABLE', 'pathStatus':'UNAVAILABLE', 'path':[]}
+        allowed_conditions={'CHILD_SCAN','CANDIDATE_COUNT','CANDIDATE_VISIBILITY','CANDIDATE_PARENT',
+                            'CANDIDATE_ORDER','BODY_ATTRIBUTES','WRAPPER_ATTRIBUTES','WRAPPER_NAMED',
+                            'HOST_TYPE','SLOT_NAME','BODY_CHAIN'}
+        if condition not in allowed_conditions or item is None:return None
+        try:
+            pending=[(item,None)]; observed=[]; markers=[]
+            while pending:
+                need(time.monotonic() < self.expires, 'JOURNEY_DEADLINE')
+                node,parent_index=pending.pop()
+                if len(observed) >= 128 or any(node == old[0] for old in observed):return result
+                a=node.get_attributes()
+                if type(a) is not dict or type(a.get('class') or '') is not str:return result
+                idx=len(observed);observed.append((node,parent_index,a))
+                tokens=set((a.get('class') or '').split())
+                if a.get('tag') == 'div' and {'debug-target-item','qa-debug-target-item'}.issubset(tokens):markers.append(idx)
+                count=node.get_child_count()
+                if type(count) is not int or not 0 <= count <= 128:return result
+                children=[node.get_child_at_index(i) for i in range(count)]
+                if any(child is None for child in children):return result
+                pending.extend((child,idx) for child in reversed(children))
+            result['bodyMarker']='NONE' if not markers else 'UNIQUE' if len(markers)==1 else 'MULTIPLE'
+            if len(markers)!=1:return result
+            path=[];idx=markers[0]
+            while idx is not None:
+                path.append(idx);idx=observed[idx][1]
+                if len(path)>8:result['pathStatus']='TOO_DEEP';return result
+            path.reverse()
+            if not path or observed[path[0]][0] != item:return result
+            path_info=[]
+            for position,idx in enumerate(path):
+                node,parent_index,a=observed[idx]
+                if not self.shown(node):result['pathStatus']='HIDDEN';return result
+                if position:
+                    parent=observed[path[position-1]][0]
+                    count=parent.get_child_count()
+                    if node.get_parent() != parent or sum(1 for i in range(count) if parent.get_child_at_index(i)==node)!=1:
+                        result['pathStatus']='ANCESTRY_MISMATCH';return result
+                name=node.get_name();node_id=a.get('id') or '';tag_value=a.get('tag') or '';classes=a.get('class') or ''
+                if name is not None and type(name) is not str:return result
+                if any(type(x) is not str for x in (node_id,tag_value,classes)):return result
+                tokens=set(classes.split());tag=tag_value.upper().replace('-','_')
+                if tag not in {'LI','DIV','ARTICLE','MOZ_CARD','SLOT'}:tag='OTHER'
+                role_value=node.get_role();role='OTHER'
+                for r in ('LIST_ITEM','PANEL','SECTION','FILLER','ARTICLE','GROUPING','STATIC','TEXT'):
+                    if hasattr(self.ax.Role,r) and role_value == getattr(self.ax.Role,r):role=r;break
+                if tag_value=='moz-card':kind='MOZ_CARD'
+                elif tag_value=='article' and 'moz-card' in tokens:kind='ARTICLE'
+                elif tag_value=='div' and node_id=='moz-card-details':kind='DETAILS'
+                elif tag_value=='div' and node_id=='content':kind='CONTENT'
+                elif tag_value=='slot':kind='SLOT'
+                elif idx==markers[0]:kind='SOURCE_BODY'
+                elif position==0:kind='ITEM'
+                else:kind='OTHER'
+                path_id_known=(kind=='DETAILS' and node_id=='moz-card-details') or (kind=='CONTENT' and node_id=='content')
+                path_info.append({'tag':tag,'role':role,'marker':kind,'named':bool(name),'idOther':bool(node_id and not path_id_known)})
+            result['path']=path_info;result['pathStatus']='COMPLETE';return result
+        except Stop as exc:
+            if str(exc)=='JOURNEY_DEADLINE':raise
+            return result
+        except Exception:return result
 
     def recheck_source_anchored_card(self):
         expected = getattr(self, 'source_anchored_binding', None)
@@ -1340,6 +1423,8 @@ class Driver:
             self.source_card_step = None
             equivalent = self.source_anchored_card(observed)
             failed_step = self.source_card_step
+            failed_item = getattr(self,'source_body_item',None)
+            failed_condition = getattr(self,'source_body_condition',None)
             if equivalent is not None:
                 value = select_card([equivalent[0]], self.scope['xpiPath'])
                 try: self.original_debug_observation(parent_window, chooser_window, uri, document)
@@ -1362,6 +1447,15 @@ class Driver:
                 if str(exc) == 'JOURNEY_DEADLINE': raise
             except Exception: pass
             if diagnostic is not None:
+                if failed_step == 'BODY':
+                    try:
+                        shape=self.source_body_diagnostic(failed_item,failed_condition)
+                        verified=self.source_anchored_card(observed)
+                        if (shape is not None and verified is None and self.source_card_step == 'BODY'
+                                and self.source_body_item == failed_item and self.source_body_condition == failed_condition):
+                            diagnostic['sourceBody']=shape
+                    except Stop as exc:
+                        if str(exc)=='JOURNEY_DEADLINE':raise
                 try: self.original_debug_observation(parent_window, chooser_window, uri, document)
                 except Stop as exc:
                     if str(exc) not in pending: raise
@@ -1473,7 +1567,9 @@ def run(scope, ax, facts, driver_type=Driver):
     driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
     facts['stage'] = 'TEMPORARY_INSTALL'
     uuid = driver.install()
-    if 'cardDiagnostic' in facts: facts['cardDiagnostic'].pop('sourceCardStep', None)
+    if 'cardDiagnostic' in facts:
+        facts['cardDiagnostic'].pop('sourceCardStep', None)
+        facts['cardDiagnostic'].pop('sourceBody', None)
     recheck = getattr(driver, 'recheck_source_anchored_card', None)
     if recheck is not None: recheck()
     driver.popup_uri = 'moz-extension://' + uuid + '/popup.html'
