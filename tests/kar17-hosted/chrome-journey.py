@@ -21,6 +21,8 @@ EXTENSION_MENU_NAMES = frozenset({EXTENSION, EXTENSION + ', No access needed',
     EXTENSION + ', Ask on every visit. Select to change site permissions',
     EXTENSION + ', Always on this site. Select to change site permissions',
     EXTENSION + ', Always on all sites. Select to change site permissions'})
+TOOLBAR_NAMES = frozenset({EXTENSION, EXTENSION + '\nWants access to this site',
+    EXTENSION + '\nHas access to this site'})
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
@@ -499,18 +501,66 @@ class Driver:
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
 
+    def pin_toolbar(self, identifier, facts):
+        """Use the owned extension details control; do not mutate profile state directly."""
+        need(type(identifier) is str and re.fullmatch(r'[a-p]{32}',identifier), 'PIN_DETAILS_UNAVAILABLE')
+        uri='chrome://extensions/?id='+identifier
+        self.goto(uri)
+        bound=self.await_value(lambda:self.showing_bound_document(uri),'PIN_DETAILS_UNAVAILABLE',seconds=8)
+        document,window=bound
+        roles={self.ax.Role.TOGGLE_BUTTON,self.ax.Role.CHECK_BOX}
+        if switch:=getattr(self.ax.Role,'SWITCH',None):roles.add(switch)
+        def target(*, waiting=False):
+            need(self.showing_bound_document(uri)==bound and self.bound_window()==window,'PIN_DETAILS_CHANGED')
+            headings=self.matching({EXTENSION},{self.ax.Role.HEADING},root=document)
+            if not headings and waiting:return None
+            need(len(headings)==1,'PIN_EXTENSION_UNAVAILABLE')
+            controls=self.matching({'Pin to toolbar'},roles,root=document)
+            if not controls and waiting:return None
+            need(len(controls)==1,'PIN_CONTROL_UNAVAILABLE')
+            node=controls[0]
+            need(self.document_ancestor(node)==document and self.matches_window(node,window), 'PIN_CONTROL_UNAVAILABLE')
+            state=node.get_state_set()
+            need(state.contains(self.ax.StateType.ENABLED) and state.contains(self.ax.StateType.SENSITIVE)
+                 and state.contains(self.ax.StateType.CHECKABLE), 'PIN_CONTROL_UNAVAILABLE')
+            return node
+        control=self.await_value(lambda:target(waiting=True),'PIN_CONTROL_UNAVAILABLE',seconds=5)
+        was_checked=control.get_state_set().contains(self.ax.StateType.CHECKED)
+        facts['toolbarPinBefore']='CHECKED' if was_checked else 'UNCHECKED'
+        if not was_checked:
+            for i in range(41):
+                current=target()
+                need(current==control,'PIN_CONTROL_CHANGED')
+                if current.get_state_set().contains(self.ax.StateType.FOCUSED):break
+                need(i<40,'PIN_FOCUS_UNAVAILABLE')
+                self.key('Tab',window=window);time.sleep(.1)
+            need(target()==control and self.selected({'Pin to toolbar'},roles)==control
+                 and control.get_state_set().contains(self.ax.StateType.FOCUSED), 'PIN_CONTROL_CHANGED')
+            self.key('space',window=window)
+            facts['toolbarPinAction']='NATIVE_DISPATCH_RETURNED'
+            def checked():
+                current=target()
+                need(current==control,'PIN_CONTROL_CHANGED')
+                return current.get_state_set().contains(self.ax.StateType.CHECKED)
+            self.await_value(checked,'PIN_NOT_CONFIRMED',seconds=5)
+        need(target()==control and control.get_state_set().contains(self.ax.StateType.CHECKED),'PIN_NOT_CONFIRMED')
+        facts['toolbarPinAfter']='CHECKED'
+        facts['toolbarSetup']='DETAILS_PIN_OBSERVED'
+
     def open_popup(self, facts):
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
-        names = {'Extensions', EXTENSION}
+        names = TOOLBAR_NAMES
         entry = self.focus(names, roles, step='shift+Tab', attempts=12)
-        was_menu = entry[0].get_name() == 'Extensions'
+        node,window=entry
+        def toolbar_bound():
+            return (self.bound_window()==window and self.document_ancestor(node) is None
+                    and self.selected(names,roles)==node and self.matches_window(node,window)
+                    and any(parent.get_role()==self.ax.Role.TOOL_BAR and self.shown(parent)
+                            for parent in self.ancestors(node)))
+        need(toolbar_bound() and toolbar_bound(), 'PINNED_TOOLBAR_BINDING_UNAVAILABLE')
         self.activate_selected(entry, names, roles)
-        if was_menu:
-            facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
-            facts['menuSnapshot'] = self.menu_snapshot()
-            self.focus_menu_action(self.menu_binding)
         facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
@@ -543,6 +593,7 @@ def run(scope, ax, facts):
     # This fixture ID is scoped to the run; the outer receipt may omit it.
     facts['installedExtensionId'] = identifier
     facts['packageChannel'] = 'DEVELOPER_LOAD_UNPACKED'
+    driver.pin_toolbar(identifier, facts)
     facts['stage'] = 'OWNED_LISTING'
     driver.goto(LISTING)
     driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')

@@ -46,7 +46,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_
     'CHROME_ACCESSIBILITY_UNAVAILABLE', 'CHROME_ACCESSIBILITY_AMBIGUOUS', 'ACCESSIBILITY_GEOMETRY_UNAVAILABLE',
     'NAMED_KEY_FOCUS_UNAVAILABLE', 'INSTALL_CONTROL_UNAVAILABLE', 'INSTALL_CONTROL_AMBIGUOUS',
     'ADDRESS_BAR_FOCUS_UNAVAILABLE', 'DEVELOPER_MODE_CONTROL_UNAVAILABLE', 'FOLDER_CHOOSER_UNAVAILABLE',
-    'FOLDER_CHOOSER_BINDING_CHANGED', 'FOLDER_PARENT_RETURN_UNAVAILABLE', 'POST_INSTALL_PARENT_UNAVAILABLE', 'POST_INSTALL_FOREIGN_WINDOW', 'POST_INSTALL_FOREIGN_OWNER', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
+    'FOLDER_CHOOSER_BINDING_CHANGED', 'FOLDER_PARENT_RETURN_UNAVAILABLE', 'POST_INSTALL_PARENT_UNAVAILABLE', 'POST_INSTALL_FOREIGN_WINDOW', 'POST_INSTALL_FOREIGN_OWNER', 'PIN_DETAILS_UNAVAILABLE', 'PIN_DETAILS_CHANGED', 'PIN_EXTENSION_UNAVAILABLE', 'PIN_CONTROL_UNAVAILABLE', 'PIN_CONTROL_CHANGED', 'PIN_FOCUS_UNAVAILABLE', 'PIN_NOT_CONFIRMED', 'PINNED_TOOLBAR_BINDING_UNAVAILABLE', 'PREEXISTING_EXTENSION_UNAVAILABLE', 'INSTALLED_ID_AMBIGUOUS', 'INSTALLED_ID_UNAVAILABLE',
     'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE', 'OWNED_LISTING_UNAVAILABLE', 'INITIAL_POPUP_UNAVAILABLE',
     'EXPLICIT_LINUX_SCOPE_REQUIRED', 'FOREGROUND_CHROME_CHANGED', 'NAMED_ACTION_BINDING_UNAVAILABLE',
     'NATIVE_GEOMETRY_UNAVAILABLE', 'POPUP_DOCUMENT_FOCUS_UNAVAILABLE',
@@ -225,11 +225,21 @@ def public_driver(result):
     for key, value in allowed.items():
         if result.get(key) == value:
             output[key] = value
-    if result.get('outcome') == 'READ_PREVIEW_OBSERVED' and stage == 'COMPLETE' and all(output.get(k) == v for k, v in allowed.items()):
+    if result.get('outcome') == 'READ_PREVIEW_OBSERVED' and stage == 'COMPLETE' and all(output.get(k) == v for k, v in allowed.items()) and result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED' and result.get('toolbarPinBefore') in ('CHECKED','UNCHECKED') and result.get('toolbarPinAfter')=='CHECKED' and (result.get('toolbarPinBefore')=='CHECKED' or result.get('toolbarPinAction')=='NATIVE_DISPATCH_RETURNED'):
         output['outcome'] = 'READ_PREVIEW_OBSERVED'
     else:
         reason = result.get('reason')
         output['reason'] = reason if reason in REASONS else 'DRIVER_RECEIPT_UNAVAILABLE'
+    pin_before=result.get('toolbarPinBefore')
+    pin_action=result.get('toolbarPinAction')
+    pin_after=result.get('toolbarPinAfter')
+    if stage in ('LOAD_UNPACKED','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE') and pin_before in ('CHECKED','UNCHECKED'):
+        output['toolbarPinBefore']=pin_before
+        if pin_before=='UNCHECKED' and pin_action=='NATIVE_DISPATCH_RETURNED':
+            output['toolbarPinAction']=pin_action
+        if pin_after=='CHECKED' and (pin_before=='CHECKED' or pin_action=='NATIVE_DISPATCH_RETURNED'):
+            output['toolbarPinAfter']='CHECKED'
+            if result.get('toolbarSetup')=='DETAILS_PIN_OBSERVED':output['toolbarSetup']='DETAILS_PIN_OBSERVED'
     snapshot = project_menu_snapshot(result.get('menuSnapshot'))
     if stage in ('FIRST_TOOLBAR_OPEN', 'KEYBOARD_REOPEN_AND_READ', 'COMPLETE') and snapshot is not None:
         output['menuSnapshot'] = snapshot
