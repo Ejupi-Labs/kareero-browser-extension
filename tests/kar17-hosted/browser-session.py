@@ -10,14 +10,31 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 CHROME = '/opt/google/chrome/chrome'
 DISPLAY = ':83'
+STARTUP_MESSAGES = {
+    b'zygote_host_impl_linux.cc': (
+        (b'No usable sandbox!', 'SANDBOX_START_ERROR'),
+        (b'Failed to receive boot message from zygote', 'ZYGOTE_HANDSHAKE_ERROR'),
+        (b'Failed to receive hello message from zygote', 'ZYGOTE_HANDSHAKE_ERROR'),
+        (b'Zygote process exited prematurely with exit code', 'ZYGOTE_HANDSHAKE_ERROR'),
+    ),
+    b'ozone_platform_x11.cc': ((b'Missing X server or $DISPLAY', 'X11_START_ERROR'),),
+    b'process_singleton_posix.cc': ((b'Failed to create ', 'PROFILE_SINGLETON_ERROR'),),
+}
+CHROME_LOG_LINE = re.compile(
+    rb'\[[0-9]+:[0-9]+:[0-9/.]+:(?:ERROR|FATAL):(?:[A-Za-z0-9_.-]+/){0,12}'
+    rb'([A-Za-z0-9_.-]+)(?::[0-9]+|\([0-9]+\))\] (.*)'
+)
+MAX_LOG_LINE = 4096
 ROLES = ('xvfb', 'wm', 'relay', 'chrome')
 STAGES = frozenset({'PREFLIGHT', 'LOAD_UNPACKED', 'OWNED_LISTING', 'FIRST_TOOLBAR_OPEN',
                     'KEYBOARD_REOPEN_AND_READ', 'COMPLETE'})
@@ -200,9 +217,48 @@ def public_driver(result):
     return output
 
 
-def start(command, env):
+def startup_log_code(line):
+    # The stock setuid helper writes this fixed prefix without the Chrome log header.
+    if line.startswith(b'Failed to move to new namespace: '):
+        return 'SANDBOX_NAMESPACE_ERROR'
+    match = CHROME_LOG_LINE.fullmatch(line)
+    if match:
+        for prefix, code in STARTUP_MESSAGES.get(match[1], ()):
+            if match[2].startswith(prefix):
+                return code
+    return None
+
+
+def collect_startup_log(pipe, stop, observed):
+    pending = b''
+    skipped = False
+    try:
+        while not stop.is_set():
+            if not select.select([pipe], [], [], .2)[0]:
+                continue
+            chunk = os.read(pipe.fileno(), MAX_LOG_LINE)
+            if not chunk:
+                observed['read'] = True
+                return
+            observed['read'] = True
+            lines = (pending + chunk).split(b'\n')
+            pending = lines.pop()
+            for line in lines:
+                if not skipped and len(line) <= MAX_LOG_LINE:
+                    code = startup_log_code(line)
+                    if code is not None:
+                        observed['codes'].add(code)
+                skipped = False
+            if len(pending) > MAX_LOG_LINE:
+                pending = b''
+                skipped = True
+    except (OSError, ValueError):
+        observed['error'] = True
+
+
+def start(command, env, *, capture_stderr=False):
     child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, close_fds=True)
+                             stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL, close_fds=True)
     try:
         pidfd = os.pidfd_open(child.pid)
     except OSError:
@@ -231,6 +287,9 @@ def main():
              'cleanup': 'UNKNOWN', 'outerFamily': 'UNMEASURED'}
     children = {}
     root = None
+    startup_thread = None
+    startup_stop = threading.Event()
+    startup_log = {'read': False, 'error': False, 'codes': set()}
     try:
         scope = Path(os.environ['KAR17_SCOPE_DIR'])
         uid, gid = os.geteuid(), os.getegid()
@@ -298,8 +357,16 @@ def main():
         run_evidence(scope, env)
         facts['fixture'] = 'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE'
         children['chrome'] = start([CHROME, '--user-data-dir=' + str(profile), '--force-renderer-accessibility',
-                                    'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'], env)
+                                    '--no-first-run',
+                                    'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'],
+                                   env, capture_stderr=True)
+        facts['startupMode'] = 'FIRST_RUN_FLOW_SUPPRESSED'
         root = children['chrome'][0]
+        startup_thread = threading.Thread(target=collect_startup_log, args=(root.stderr, startup_stop, startup_log), daemon=True)
+        try:
+            startup_thread.start()
+        except RuntimeError as exc:
+            raise Stop('STARTUP_LOG_CAPTURE_UNAVAILABLE') from exc
         deadline = time.monotonic() + 20
         while True:
             need(root.poll() is None, 'CHROME_PROCESS_EXITED')
@@ -363,6 +430,22 @@ def main():
                 except (OSError, subprocess.SubprocessError):
                     closed = False
         facts['cleanup'] = 'DIRECT_CHILDREN_JOINED' if closed else 'UNKNOWN'
+        if startup_thread is not None:
+            startup_stop.set()
+            if startup_thread.ident is not None:
+                startup_thread.join(timeout=1)
+            if startup_thread.is_alive():
+                facts['startupLog'] = 'OBSERVATION_UNAVAILABLE'
+            else:
+                root.stderr.close()
+                if startup_log['error']:
+                    facts['startupLog'] = 'OBSERVATION_UNAVAILABLE'
+                else:
+                    facts['startupLog'] = ('ALLOWLISTED_CODE_OBSERVED' if startup_log['codes'] else
+                                           'NO_ALLOWLISTED_CODE_OBSERVED' if startup_log['read'] else
+                                           'OBSERVATION_UNAVAILABLE')
+                    if startup_log['codes']:
+                        facts['startupLogCodes'] = sorted(startup_log['codes'])
     print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
     return 0 if facts['outcome'] == 'JOURNEY_OBSERVED_CLEANUP_PENDING' and facts['cleanup'] == 'DIRECT_CHILDREN_JOINED' else 1
 

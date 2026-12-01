@@ -36,7 +36,7 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'be9df3a93161bb14051b2c2ee37d163ecbcc19f3f559de3d950a22cdf554d895',
+    'browser-session.py': '1ec47604d6334034b4da8a666b551e949a737de3fc2d524f09289528aa2da444',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
     'chrome-journey.py': '33012b120f8c572ba3d217e86881086d020c90e73b0d9090db71e160d520cde0',
@@ -52,7 +52,7 @@ SESSION_REASONS = {'ACCOUNT_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DBUS_UNAVAILABLE
                    'RELAY_LISTENER_UNAVAILABLE', 'FIXTURE_READER_CLEANUP_UNCONFIRMED', 'FIXTURE_READER_DEADLINE',
                    'FIXTURE_RECEIPT_UNAVAILABLE', 'FIXTURE_LISTING_UNAVAILABLE', 'CHROME_START_UNAVAILABLE',
                    'OUTER_SCOPE_ATTESTATION_UNAVAILABLE', 'DRIVER_RECEIPT_UNAVAILABLE', 'JOURNEY_INCOMPLETE',
-                   'RENDERER_RECHECK_UNAVAILABLE', 'CHROME_PROCESS_EXITED', 'OWNED_PROCESS_UNAVAILABLE', 'OWNED_PROCESS_CUSTODY_UNKNOWN',
+                   'RENDERER_RECHECK_UNAVAILABLE', 'CHROME_PROCESS_EXITED', 'STARTUP_LOG_CAPTURE_UNAVAILABLE', 'OWNED_PROCESS_UNAVAILABLE', 'OWNED_PROCESS_CUSTODY_UNKNOWN',
                    'SCOPED_COMMAND_UNAVAILABLE', 'SESSION_UNAVAILABLE'}
 DRIVER_REASONS = {'NONROOT_SCOPE_UNAVAILABLE', 'SCOPE_UNAVAILABLE', 'DISPLAY_SCOPE_UNAVAILABLE',
                   'SCOPED_FILE_UNAVAILABLE', 'INSTALLED_INPUT_UNAVAILABLE', 'NATIVE_INPUT_UNAVAILABLE',
@@ -447,6 +447,18 @@ def public_session(data):
         output['sandboxProbe'] = data['sandboxProbe']
     if data.get('startupSurface') in ('OWNED_LISTING_OBSERVED', 'OWNED_WINDOW_LISTING_NOT_CONFIRMED', 'OWNED_SURFACE_UNAVAILABLE'):
         output['startupSurface'] = data['startupSurface']
+    if data.get('startupMode') == 'FIRST_RUN_FLOW_SUPPRESSED':
+        output['startupMode'] = 'FIRST_RUN_FLOW_SUPPRESSED'
+    log_codes = data.get('startupLogCodes')
+    allowed_log_codes = {'SANDBOX_START_ERROR', 'SANDBOX_NAMESPACE_ERROR', 'ZYGOTE_HANDSHAKE_ERROR',
+                         'X11_START_ERROR', 'PROFILE_SINGLETON_ERROR'}
+    if (data.get('startupLog') == 'ALLOWLISTED_CODE_OBSERVED' and type(log_codes) is list
+            and 0 < len(log_codes) <= len(allowed_log_codes)
+            and all(type(value) is str and value in allowed_log_codes for value in log_codes)
+            and log_codes == sorted(set(log_codes))):
+        output.update(startupLog='ALLOWLISTED_CODE_OBSERVED', startupLogCodes=log_codes)
+    elif data.get('startupLog') in ('NO_ALLOWLISTED_CODE_OBSERVED', 'OBSERVATION_UNAVAILABLE'):
+        output['startupLog'] = data['startupLog']
     required = {'network', 'dockerSocket', 'fixture', 'hostAbsent', 'nativeMessaging', 'outerBinding', 'renderer', 'rendererAfter',
                 'accessibility', 'cleanup', 'packageChannel', 'initialPreview', 'firstEscape', 'keyboardOpen',
                 'readFocus', 'readEnter', 'preview', 'secondEscape'}
