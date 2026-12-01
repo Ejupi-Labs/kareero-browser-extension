@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid as uuidlib
 
 try:
     import firefox_identity as identity
@@ -23,6 +24,7 @@ TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
 UTC_READ = re.compile(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z \(UTC\)\Z')
 MAX_NODES = 3200
+SUPPORT_URL = 'about:support#addons'
 DEBUGGING_URLS = ('about:debugging', 'about:debugging#/setup', 'about:debugging#/runtime/this-firefox')
 
 
@@ -64,6 +66,51 @@ def owned_file(path, limit, private=False):
         raise Stop('SCOPED_FILE_UNAVAILABLE') from exc
     need(len(value) == info.st_size, 'SCOPED_FILE_UNAVAILABLE')
     return value
+
+
+def profile_uuid_from_bytes(raw):
+    """Return only this ID's canonical UUID or None; never return prefs text."""
+    try:
+        text=raw.decode('utf-8')
+        if not text.endswith('\n'): raise ValueError()
+        lines=[line.strip() for line in text.splitlines() if '"extensions.webextensions.uuids"' in line]
+        if not lines:return None
+        if len(lines)!=1:raise ValueError()
+        match=re.fullmatch(r'user_pref\("extensions\.webextensions\.uuids",\s*("(?:\\.|[^"\\])*")\);',lines[0])
+        if not match:raise ValueError()
+        mapping=json.loads(json.loads(match.group(1)),object_pairs_hook=unique_json)
+        if type(mapping) is not dict:raise ValueError()
+        if identity.EXTENSION_ID not in mapping:return None
+        value=mapping[identity.EXTENSION_ID]
+        if type(value) is not str or str(uuidlib.UUID(value))!=value:raise ValueError()
+        return value
+    except (UnicodeError,ValueError,TypeError,AttributeError):
+        raise Stop('PROFILE_UUID_UNAVAILABLE') from None
+
+
+def stable_profile_uuid(profile):
+    """One fixed owner-only prefs leaf; no preferences printed or modified."""
+    try:
+        flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+        directory=os.open(profile,flags|os.O_DIRECTORY)
+        try:
+            root=os.fstat(directory);current=Path(profile).lstat()
+            need(stat.S_ISDIR(root.st_mode) and root.st_uid==os.geteuid() and stat.S_IMODE(root.st_mode)&0o077==0
+                 and (root.st_dev,root.st_ino)==(current.st_dev,current.st_ino),'PROFILE_UUID_UNAVAILABLE')
+            fd=os.open('prefs.js',flags,dir_fd=directory)
+            with os.fdopen(fd,'rb') as leaf:
+                before=os.fstat(leaf.fileno())
+                need(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and before.st_uid==os.geteuid()
+                     and stat.S_IMODE(before.st_mode)&0o077==0 and 0<before.st_size<=1048576,'PROFILE_UUID_UNAVAILABLE')
+                raw=leaf.read(1048577);after=os.fstat(leaf.fileno())
+            again=os.stat('prefs.js',dir_fd=directory,follow_symlinks=False)
+            sig=lambda v:(v.st_dev,v.st_ino,v.st_size,v.st_mtime_ns,v.st_ctime_ns,v.st_mode,v.st_uid,v.st_nlink)
+            final_root=Path(profile).lstat()
+            need(sig(before)==sig(after)==sig(again) and len(raw)==before.st_size
+                 and (root.st_dev,root.st_ino)==(final_root.st_dev,final_root.st_ino),'PROFILE_UUID_UNAVAILABLE')
+            return profile_uuid_from_bytes(raw)
+        finally:os.close(directory)
+    except (OSError,ValueError,TypeError):raise Stop('PROFILE_UUID_UNAVAILABLE') from None
 
 
 def checked_xpi(path):
@@ -480,6 +527,136 @@ class Driver:
         window = self.bound_window(); documents = self.documents(uri)
         if len(documents) != 1 or not self.matches_window(documents[0], window): return None
         return (documents[0], window) if self.bound_window() == window else None
+
+    def support_inventory(self):
+        """One owned Add-ons heading and complete native table; no raw output."""
+        bound=self.document(SUPPORT_URL)
+        if bound is None:return None
+        doc,window=bound
+        try:
+            if not hasattr(self.ax,'Table') or not hasattr(self.ax.StateType,'DEFUNCT'):return None
+            def valid(n):
+                state=n.get_state_set()
+                return state is not None and not state.contains(self.ax.StateType.DEFUNCT)
+            if not valid(doc) or not self.shown(doc):return None
+            def direct(parent,child):
+                count=parent.get_child_count()
+                return type(count) is int and 0<=count<=512 and child.get_parent()==parent and sum(1 for i in range(count) if parent.get_child_at_index(i)==child)==1
+            def connected(node):
+                for depth in range(24):
+                    if node==doc:return True
+                    parent=node.get_parent()
+                    if parent is None or not valid(node) or not direct(parent,node):return False
+                    node=parent
+                return False
+            def text_value(cell):
+                value=cell.get_name()
+                if value:return value
+                count=cell.get_child_count()
+                if count==0:return ''
+                if count!=1:return None
+                child=cell.get_child_at_index(0)
+                if child is None or not valid(child) or not direct(cell,child) or child.get_child_count()!=0:return None
+                return child.get_name()
+            def visible_value(cell,index):
+                if not self.shown(cell):return False
+                if index==4:return True # location content is deliberately unread
+                name=cell.get_name();count=cell.get_child_count()
+                if count==0:return bool(name)
+                if count!=1:return False
+                child=cell.get_child_at_index(0)
+                if child is None or not valid(child) or not direct(cell,child) or not self.shown(child) or child.get_child_count()!=0:return False
+                value=child.get_name()
+                return bool(value) and (not name or name==value)
+            headings=[]
+            for n in self.nodes(doc):
+                a=n.get_attributes()
+                if type(a) is not dict:return None
+                if a.get('id')=='addons':headings.append(n)
+            if len(headings)!=1:return None
+            heading=headings[0];a=heading.get_attributes()
+            if a.get('tag')!='h2' or heading.get_name()!='Add-ons' or not self.shown(heading) or not valid(heading) or not connected(heading):return None
+            parent=heading.get_parent();count=parent.get_child_count()
+            positions=[i for i in range(count) if parent.get_child_at_index(i)==heading]
+            if len(positions)!=1 or positions[0]+1>=count:return None
+            table=parent.get_child_at_index(positions[0]+1)
+            if table is None or not direct(parent,table) or not valid(table) or not self.shown(table) or not connected(table):return None
+            a=table.get_attributes()
+            if type(a) is not dict or a.get('tag')!='table':return None
+            interface=table.get_table_iface()
+            if interface is None:return None
+            row_count=self.ax.Table.get_n_rows(interface);cols=self.ax.Table.get_n_columns(interface)
+            if type(row_count) is not int or not 2<=row_count<=129 or cols!=6:return None
+            headers=[];header_row=None
+            for j,expected in enumerate(('Name','Type','Version','Enabled','Location','ID')):
+                cell=self.ax.Table.get_accessible_at(interface,0,j)
+                if cell is None or not valid(cell) or text_value(cell)!=expected:return None
+                attrs=cell.get_attributes()
+                if type(attrs) is not dict or attrs.get('tag')!='th':return None
+                if header_row is None:header_row=cell.get_parent()
+                if header_row is None or cell.get_parent()!=header_row or not direct(header_row,cell) or header_row.get_child_at_index(j)!=cell:return None
+                headers.append(cell)
+            if not valid(header_row) or header_row.get_child_count()!=6:return None
+            hp=header_row.get_parent();ha=header_row.get_attributes()
+            if type(ha) is not dict or ha.get('tag')!='tr' or hp is None or not direct(hp,header_row):return None
+            if hp != table:
+                pa=hp.get_attributes()
+                if type(pa) is not dict or pa.get('tag')!='thead' or not valid(hp) or not direct(table,hp):return None
+            def row_parent_valid(row):
+                p=row.get_parent()
+                if p is None or not valid(row) or not direct(p,row):return False
+                if p==table:return True
+                attrs=p.get_attributes()
+                return (type(attrs) is dict and attrs.get('tag')=='tbody' and attrs.get('id')=='addons-tbody'
+                        and valid(p) and direct(table,p))
+            rows=[];bindings=[];candidate_visible=[]
+            for i in range(1,row_count):
+                cells=[self.ax.Table.get_accessible_at(interface,i,j) for j in range(6)]
+                if any(c is None or not valid(c) for c in cells):return None
+                row=cells[0].get_parent()
+                if row is None or not row_parent_valid(row) or any(row==old[0] for old in bindings) or row.get_child_count()!=6:return None
+                a=row.get_attributes()
+                if type(a) is not dict or a.get('tag')!='tr':return None
+                values=[]
+                for j,cell in enumerate(cells):
+                    attrs=cell.get_attributes()
+                    if type(attrs) is not dict or attrs.get('tag')!='td' or not direct(row,cell) or row.get_child_at_index(j)!=cell:return None
+                    if j==4:values.append(None);continue
+                    value=text_value(cell)
+                    if type(value) is not str or len(value)>4096 or not value:return None
+                    values.append(value)
+                rows.append(values);bindings.append((row,*cells))
+                candidate_visible.append(self.shown(row) and all(visible_value(c,j) for j,c in enumerate(cells)))
+            candidates=[i for i,v in enumerate(rows) if v[0]==identity.EXTENSION_NAME or v[5]==identity.EXTENSION_ID]
+            if not candidates:status='ABSENT'
+            elif len(candidates)==1 and rows[candidates[0]][0]==identity.EXTENSION_NAME and rows[candidates[0]][1]=='extension' and rows[candidates[0]][2]=='0.1.0' and rows[candidates[0]][3]=='true' and rows[candidates[0]][5]==identity.EXTENSION_ID:
+                if not candidate_visible[candidates[0]]:return None
+                status='ACTIVE_MATCH'
+            else:status='CONFLICT'
+            # Rebind exact objects, values, complete table shape and document.
+            if self.document(SUPPORT_URL)!=(doc,window) or not valid(doc) or not self.shown(doc) or not connected(heading) or not connected(table) or not direct(parent,heading) or heading.get_name()!='Add-ons' or parent.get_child_at_index(positions[0]+1)!=table:return None
+            if not valid(header_row) or not direct(hp,header_row) or (hp!=table and (not valid(hp) or not direct(table,hp))):return None
+            if table.get_table_iface()!=interface or self.ax.Table.get_n_rows(interface)!=row_count or self.ax.Table.get_n_columns(interface)!=6:return None
+            for j,cell in enumerate(headers):
+                ca=cell.get_attributes()
+                if (type(ca) is not dict or ca.get('tag')!='th' or self.ax.Table.get_accessible_at(interface,0,j)!=cell or not valid(cell) or not direct(header_row,cell)
+                        or header_row.get_child_at_index(j)!=cell or text_value(cell)!=('Name','Type','Version','Enabled','Location','ID')[j]):return None
+            for i,(binding,values) in enumerate(zip(bindings,rows),1):
+                row,*cells=binding
+                if not row_parent_valid(row) or row.get_child_count()!=6:return None
+                if status=='ACTIVE_MATCH' and i-1==candidates[0] and (not self.shown(row) or not all(visible_value(c,j) for j,c in enumerate(cells))):return None
+                for j,(cell,value) in enumerate(zip(cells,values)):
+                    ca=cell.get_attributes()
+                    if type(ca) is not dict or ca.get('tag')!='td' or self.ax.Table.get_accessible_at(interface,i,j)!=cell or not valid(cell) or not direct(row,cell) or row.get_child_at_index(j)!=cell:return None
+                    if j!=4 and text_value(cell)!=value:return None
+            return status if self.document(SUPPORT_URL)==(doc,window) else None
+        except Stop:raise
+        except Exception:return None
+
+    def bound_profile_uuid(self):
+        window=self.bound_window();value=stable_profile_uuid(self.scope['profileDir'])
+        need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+        return value
 
     def popup(self):
         if not self.popup_uri: return None
@@ -1509,6 +1686,21 @@ class Driver:
             raise
 
     def install(self):
+        original_window=self.bound_window()
+        self.goto(SUPPORT_URL)
+        initial=self.await_value(self.support_inventory,'SUPPORT_INITIAL_UNAVAILABLE')
+        need(self.bound_window()==original_window,'FOREGROUND_FIREFOX_CHANGED')
+        callback=getattr(self,'inventory_evidence',None)
+        if callback is not None:callback({'view':'ABOUT_SUPPORT','before':'ABSENT' if initial=='ABSENT' else 'CONFLICT','after':'NOT_OBSERVED','popupOrigin':'UNAVAILABLE'})
+        need(initial=='ABSENT','SUPPORT_INITIAL_CONFLICT')
+        def prior_mapping():
+            try:return (True,self.bound_profile_uuid())
+            except Stop as exc:
+                if str(exc)=='PROFILE_UUID_UNAVAILABLE':return None
+                raise
+        prior=prior_mapping()
+        prior_known=prior is not None
+        prior_uuid=prior[1] if prior_known else None
         self.goto('about:debugging')
         debug_uri, debug = self.await_value(lambda: self.debugging_checked('INITIAL'), 'DEBUG_INITIAL_MISSING')
         roles = {self.ax.Role.LINK, self.ax.Role.PUSH_BUTTON}
@@ -1519,6 +1711,7 @@ class Driver:
         install_roles = {self.ax.Role.PUSH_BUTTON}
         button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         parent_window = button[1]
+        need(parent_window == original_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_window() == parent_window, 'FOREGROUND_FIREFOX_CHANGED')
         try: parent_title = native(['getwindowname', parent_window])
         except Stop as exc: raise Stop('CHOOSER_PARENT_TITLE_UNAVAILABLE') from exc
@@ -1565,12 +1758,44 @@ class Driver:
         self.mark_install_progress('CHOOSER_RETURN_DISPATCHED')
         self.wait_original_debug(parent_window, window, debug_uri, debug[0])
         self.mark_install_progress('ORIGINAL_PARENT_FOREGROUND_BOUND')
-        value = self.wait_original_card(parent_window, window, debug_uri, debug[0])
+        # One passive read of the already rebound temporary view; no input or
+        # retry. The native document is rebound again before any projection.
+        observed=self.original_debug_observation(parent_window,window,debug_uri,debug[0])
+        item_diagnostic=None
+        try:item_diagnostic=self.temporary_card_diagnostic(observed)
+        except Stop as exc:
+            if str(exc)=='JOURNEY_DEADLINE':raise
+        except Exception:pass
+        self.original_debug_observation(parent_window,window,debug_uri,debug[0])
+        item_callback=getattr(self,'item_evidence',None)
+        if item_callback is not None:item_callback('DIAGNOSTIC_REBOUND' if item_diagnostic is not None else 'UNAVAILABLE')
+        diagnostic_callback=getattr(self,'card_diagnostic',None)
+        if item_diagnostic is not None and diagnostic_callback is not None:diagnostic_callback(item_diagnostic)
+        self.goto(SUPPORT_URL)
+        final=self.await_value(self.support_inventory,'SUPPORT_FINAL_UNAVAILABLE')
+        need(self.bound_window()==original_window,'FOREGROUND_FIREFOX_CHANGED')
+        if final != 'ACTIVE_MATCH':
+            if callback is not None:callback({'view':'ABOUT_SUPPORT','before':'ABSENT','after':'NO_MATCH' if final=='ABSENT' else 'CONFLICT','popupOrigin':'UNAVAILABLE'})
+            raise Stop('SUPPORT_FINAL_NO_MATCH' if final=='ABSENT' else 'SUPPORT_FINAL_CONFLICT')
         need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
-        self.mark_install_progress('TEMPORARY_CARD_BOUND')
+        if callback is not None:callback({'view':'ABOUT_SUPPORT','before':'ABSENT','after':'ACTIVE_MATCH','popupOrigin':'UNAVAILABLE'})
+        need(prior_known,'PROFILE_UUID_UNAVAILABLE')
+        need(prior_uuid is None,'PROFILE_UUID_NOT_NEW')
+        def current_mapping():
+            try:return self.bound_profile_uuid()
+            except Stop as exc:
+                if str(exc)=='PROFILE_UUID_UNAVAILABLE':return None
+                raise
+        value=self.await_value(current_mapping,'PROFILE_UUID_UNAVAILABLE')
+        need(value != prior_uuid,'PROFILE_UUID_UNAVAILABLE')
+        if callback is not None:callback({'view':'ABOUT_SUPPORT','before':'ABSENT','after':'ACTIVE_MATCH','popupOrigin':'PROFILE_MAPPING_ONLY'})
+        self.expected_uuid=value;self.expected_window=original_window
         return value
 
     def open_popup(self):
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        need(self.bound_profile_uuid()==self.expected_uuid, 'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
         need(not self.documents(self.popup_uri), 'POPUP_PREEXISTING_UNAVAILABLE')
         self.key('ctrl+l')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
@@ -1583,7 +1808,11 @@ class Driver:
                 if str(exc) != 'NAMED_KEY_FOCUS_UNAVAILABLE': raise
         need(action is not None and primary_action(action[0].get_name()), 'PRIMARY_ACTION_UNAVAILABLE')
         self.activate(action, {identity.EXTENSION_NAME}, roles, chrome=True, panel=True)
-        return self.await_value(self.popup, 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        observed=self.await_value(self.popup, 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
+        need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
+        need(self.bound_profile_uuid()==self.expected_uuid and self.popup()==observed, 'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
+        return observed
 
     def listing_returned(self):
         listing = self.document(LISTING)
@@ -1602,6 +1831,11 @@ def run(scope, ax, facts, driver_type=Driver):
     driver.install_progress = lambda value: facts.__setitem__('installProgress', value)
     driver.chooser_progress = lambda value: facts.__setitem__('chooserProgress', value)
     driver.card_diagnostic = lambda value: facts.__setitem__('cardDiagnostic', value)
+    driver.item_evidence = lambda value: facts.__setitem__('temporaryItem', value)
+    def inventory_evidence(value):
+        facts['installEvidence']=value
+        if value['after']=='ACTIVE_MATCH':facts['packageChannel']='ABOUT_DEBUGGING_TEMPORARY_XPI'
+    driver.inventory_evidence = inventory_evidence
     facts['stage'] = 'TEMPORARY_INSTALL'
     uuid = driver.install()
     if 'cardDiagnostic' in facts:
@@ -1616,6 +1850,7 @@ def run(scope, ax, facts, driver_type=Driver):
     driver.await_value(lambda: driver.listing_returned(), 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
     first = driver.open_popup(); driver.read_focus(first)
+    if 'installEvidence' in facts: facts['installEvidence']['popupOrigin']='NAMED_POPUP_MATCH'
     names = driver.text(first[0])
     need('Listing preview' in names and TITLE not in names and EXCERPT not in names, 'INITIAL_POPUP_UNAVAILABLE')
     facts['initialPreview'] = 'EMPTY_OBSERVED'
@@ -1672,6 +1907,8 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'CHOOSER_LOC_BEFORE_TEXT','CHOOSER_LOC_BEFORE_COUNT','CHOOSER_LOC_BEFORE_NONEMPTY','CHOOSER_LOC_BEFORE_SELECTION',
     'CHOOSER_LOC_AFTER_TEXT','CHOOSER_LOC_AFTER_COUNT','CHOOSER_LOC_AFTER_READ',
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
+    'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
+    'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})

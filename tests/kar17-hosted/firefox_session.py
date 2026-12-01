@@ -56,6 +56,8 @@ REASONS = {'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILA
     'TEMPORARY_CARD_RECHECK_UNAVAILABLE',
     'CHOOSER_LOCATION_BEFORE_UNAVAILABLE','CHOOSER_LOCATION_AFTER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE',
     'POPUP_PREEXISTING_UNAVAILABLE','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE',
+    'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
+    'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
     'OWNED_LISTING_UNAVAILABLE','INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE',
     'EXPLICIT_LINUX_SCOPE_REQUIRED','DEPENDENCY_UNAVAILABLE','HOSTED_INTERACTION_UNAVAILABLE'}
 
@@ -205,22 +207,51 @@ def project_card_diagnostic(value):
     return result
 
 
-def qualified_install_progress(value,stage):
-    progress=value.get('installProgress')
-    if type(progress) is not str or progress not in INSTALL_PROGRESS:return None
-    if progress!='TEMPORARY_CARD_BOUND':
-        if stage!='TEMPORARY_INSTALL' or any(key in value for key in (*FACTS,'popupNativeWidth','popupNativeHeight')):return None
-        return progress
-    if stage not in ('TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'):
-        return None
-    if value.get('packageChannel')!='ABOUT_DEBUGGING_TEMPORARY_XPI':return None
+def project_install_evidence(value,stage):
+    evidence=value.get('installEvidence')
+    keys={'view','before','after','popupOrigin'}
+    if type(evidence) is not dict or set(evidence)!=keys or any(type(v) is not str for v in evidence.values()):return None
+    before=evidence['before'];after=evidence['after'];origin=evidence['popupOrigin'];progress=value.get('installProgress')
+    if evidence['view']!='ABOUT_SUPPORT' or before not in ('ABSENT','CONFLICT') or after not in ('NOT_OBSERVED','NO_MATCH','CONFLICT','ACTIVE_MATCH') or origin not in ('UNAVAILABLE','PROFILE_MAPPING_ONLY','NAMED_POPUP_MATCH'):return None
+    if progress is not None and (type(progress) is not str or progress not in INSTALL_PROGRESS[:-1]):return None
+    if before=='CONFLICT' and (after!='NOT_OBSERVED' or progress is not None or value.get('reason')!='SUPPORT_INITIAL_CONFLICT'):return None
+    reason=value.get('reason')
+    if before=='ABSENT' and reason in ('SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT'):return None
+    if after=='ACTIVE_MATCH' and reason in ('SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH'):return None
+    if after=='NOT_OBSERVED' and reason in ('SUPPORT_FINAL_NO_MATCH','SUPPORT_FINAL_CONFLICT'):return None
+    item=value.get('temporaryItem')
+    if item is not None and (item not in ('DIAGNOSTIC_REBOUND','UNAVAILABLE') or progress!='ORIGINAL_PARENT_FOREGROUND_BOUND'):return None
+    if reason=='SUPPORT_FINAL_UNAVAILABLE' and (after!='NOT_OBSERVED' or progress!='ORIGINAL_PARENT_FOREGROUND_BOUND' or item not in ('DIAGNOSTIC_REBOUND','UNAVAILABLE')):return None
+    if after!='NOT_OBSERVED' and (before!='ABSENT' or progress!='ORIGINAL_PARENT_FOREGROUND_BOUND' or item not in ('DIAGNOSTIC_REBOUND','UNAVAILABLE')):return None
+    if after in ('NOT_OBSERVED','NO_MATCH','CONFLICT'):
+        if value.get('outcome')!='INCOMPLETE' or stage!='TEMPORARY_INSTALL' or origin!='UNAVAILABLE' or any(k in value for k in (*FACTS,'popupNativeWidth','popupNativeHeight')):return None
+        if after=='NO_MATCH' and value.get('reason')!='SUPPORT_FINAL_NO_MATCH':return None
+        if after=='CONFLICT' and value.get('reason')!='SUPPORT_FINAL_CONFLICT':return None
+        return dict(evidence)
+    if value.get('packageChannel')!=FACTS['packageChannel'] or stage not in STAGES-{'PREFLIGHT'}:return None
+    if stage!='COMPLETE' and value.get('outcome')!='INCOMPLETE':return None
+    if stage=='COMPLETE' and value.get('outcome')!='READ_PREVIEW_OBSERVED':return None
+    if stage!='TEMPORARY_INSTALL' and origin=='UNAVAILABLE':return None
+    if origin=='NAMED_POPUP_MATCH' and stage not in ('FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'):return None
+    if any(k in value for k in tuple(FACTS)[1:]) and origin!='NAMED_POPUP_MATCH':return None
     missing=False
     for key,expected in FACTS.items():
         if key not in value:missing=True
         elif missing or value[key]!=expected:return None
-    if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and any(key in value for key in (*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return None
-    if stage=='FIRST_TOOLBAR_OPEN' and any(key in value for key in (*tuple(FACTS)[3:],'popupNativeWidth','popupNativeHeight')):return None
-    if any(key in value for key in ('popupNativeWidth','popupNativeHeight')) and value.get('preview')!=FACTS['preview']:return None
+    if stage in ('TEMPORARY_INSTALL','OWNED_LISTING') and any(k in value for k in (*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return None
+    if stage=='FIRST_TOOLBAR_OPEN' and any(k in value for k in (*tuple(FACTS)[3:],'popupNativeWidth','popupNativeHeight')):return None
+    if any(k in value for k in ('popupNativeWidth','popupNativeHeight')) and value.get('preview')!=FACTS['preview']:return None
+    return dict(evidence)
+
+
+def qualified_install_progress(value,stage):
+    if 'installEvidence' in value:
+        if project_install_evidence(value,stage) is None:return None
+        progress=value.get('installProgress')
+        return progress if type(progress) is str and progress in INSTALL_PROGRESS[:-1] else None
+    progress=value.get('installProgress')
+    if type(progress) is not str or progress not in INSTALL_PROGRESS[:-1]:return None
+    if stage!='TEMPORARY_INSTALL' or any(key in value for key in (*FACTS,'popupNativeWidth','popupNativeHeight')):return None
     return progress
 
 def project_driver(value):
@@ -228,9 +259,13 @@ def project_driver(value):
             or type(value.get('stage')) is not str or value['stage'] not in STAGES):
         return {'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
     result={'outcome':'INCOMPLETE','stage':value['stage']}
+    evidence=project_install_evidence(value,value['stage']) if 'installEvidence' in value else None
+    if evidence is not None:
+        result['installEvidence']=evidence
+        if value.get('temporaryItem') in ('DIAGNOSTIC_REBOUND','UNAVAILABLE'):result['temporaryItem']=value['temporaryItem']
     progress=qualified_install_progress(value,value['stage'])
     if progress is not None:result['installProgress']=progress
-    if progress=='TEMPORARY_CARD_BOUND':
+    if evidence is not None and evidence['after']=='ACTIVE_MATCH':
         for key, expected in FACTS.items():
             if value.get(key)==expected:result[key]=expected
     if value.get('outcome')=='READ_PREVIEW_OBSERVED' and value['stage']=='COMPLETE' and all(result.get(k)==v for k,v in FACTS.items()):
@@ -243,11 +278,12 @@ def project_driver(value):
             and progress=='CHOOSER_BOUND' and type(chooser) is str and chooser in ('CTRL_L_ENTERED','CTRL_L_DISPATCHED','LOCATION_WAIT_ENTERED','LOCATION_BOUND','LOCATION_RECHECK_ENTERED','LOCATION_RECHECK_BOUND','SELECT_ALL_ENTERED','SELECT_ALL_DISPATCHED','SELECTION_CHECK_1_ENTERED','SELECTION_CHECK_1_BOUND','SELECTION_CHECK_2_ENTERED','SELECTION_CHECK_2_BOUND','TYPE_ENTERED','TYPE_DISPATCHED','READBACK_ENTERED','READBACK_BOUND')):
         result['chooserProgress']=chooser
     if (value.get('outcome')=='INCOMPLETE' and value['stage']=='TEMPORARY_INSTALL'
-            and progress=='ORIGINAL_PARENT_FOREGROUND_BOUND' and value.get('reason')=='TEMPORARY_CARD_UNAVAILABLE'):
+            and progress=='ORIGINAL_PARENT_FOREGROUND_BOUND' and (value.get('reason')=='TEMPORARY_CARD_UNAVAILABLE'
+                 or (evidence is not None and evidence['after']!='ACTIVE_MATCH' and value.get('temporaryItem')=='DIAGNOSTIC_REBOUND'))):
         diagnostic=project_card_diagnostic(value.get('cardDiagnostic'))
         if diagnostic is not None:result['cardDiagnostic']=diagnostic
     for key in ('popupNativeWidth','popupNativeHeight'):
-        if progress=='TEMPORARY_CARD_BOUND' and type(value.get(key)) is int and 0<value[key]<=8192:
+        if evidence is not None and evidence['after']=='ACTIVE_MATCH' and type(value.get(key)) is int and 0<value[key]<=8192:
             result[key]=value[key]
     return result
 
