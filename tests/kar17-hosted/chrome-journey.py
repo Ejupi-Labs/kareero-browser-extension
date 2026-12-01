@@ -638,26 +638,83 @@ class Driver:
             return {'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'UNAVAILABLE','primary':'NOT_SAMPLED',
                     'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED','issue':'GEOMETRY_UNAVAILABLE'}
 
-    def focus_menu_action(self, binding, *, attempts=6):
-        """Down is permitted only while the same owned menu and primary rebind."""
-        need(binding is not None,'NAMED_ACTION_BINDING_UNAVAILABLE')
-        for index in range(attempts+1):
-            snapshot=self._menu_sample()
-            need(self.menu_binding==binding and snapshot['menu']=='ONE' and snapshot['primary']=='ONE'
-                 and snapshot['sameWindow']=='MATCHED','NAMED_ACTION_BINDING_UNAVAILABLE')
-            menu,sentinel,primary,window=binding
+    def keyboard_listing_sample(self,window):
+        expected=getattr(self,'keyboard_listing',None)
+        if type(expected) is not tuple or len(expected)!=3 or expected[1]!=window:return 'UNAVAILABLE'
+        try:
+            found=self.showing_bound_document(LISTING)
+            if found is None:return 'UNAVAILABLE'
+            if found!=(expected[0],window):return 'CHANGED'
+            headings=self.matching({TITLE},{self.ax.Role.HEADING},root=expected[0])
+            if len(headings)!=1:return 'UNAVAILABLE'
+            if headings[0]!=expected[2]:return 'CHANGED'
+            if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
+            return 'MATCHED'
+        except Stop:raise
+        except Exception:return 'UNAVAILABLE'
+
+    def focus_menu_action(self, binding, *, attempts=6, facts=None, visit='FIRST'):
+        """Resample unavailable bindings without repeating any dispatched input."""
+        facts={} if facts is None else facts
+        returned=0;deadline=min(self.expires,time.monotonic()+8)
+        def mark(phase,result):facts['keyboardTraversal']={'visit':visit,'phase':phase,'result':result,'downReturned':returned}
+        if binding is None:mark('SAMPLE','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+        menu,sentinel,primary,window=binding
+        def sample():
+            while time.monotonic()<deadline:
+                mark('SAMPLE','CHECKING')
+                try:foreground=self.folder_focus((window,),deadline)
+                except Stop as exc:
+                    if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','CHROME_IDENTITY_CHANGED'):
+                        mark('SAMPLE','CHANGED')
+                    raise
+                if foreground is None:
+                    mark('SAMPLE','UNAVAILABLE');time.sleep(.1);continue
+                try:snapshot=self._menu_sample()
+                except Stop as exc:
+                    if str(exc) in ('FOREGROUND_CHROME_CHANGED','CHROME_IDENTITY_CHANGED'):
+                        mark('SAMPLE','CHANGED');raise
+                    if str(exc)=='FOREGROUND_CHROME_UNAVAILABLE':
+                        mark('SAMPLE','UNAVAILABLE');raise
+                    if str(exc) not in ('NATIVE_INPUT_UNAVAILABLE','CHROME_ACCESSIBILITY_UNAVAILABLE'):
+                        raise
+                    mark('SAMPLE','UNAVAILABLE');time.sleep(.1);continue
+                if snapshot.get('menu')=='MULTIPLE' or snapshot.get('primary')=='MULTIPLE':
+                    mark('SAMPLE','AMBIGUOUS');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if (snapshot.get('menu')=='ONE' and snapshot.get('primary')=='ONE' and snapshot.get('sameWindow')=='NOT_MATCHED'):
+                    mark('SAMPLE','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if (snapshot.get('menu')=='ONE' and snapshot.get('primary')=='ONE' and snapshot.get('sameWindow')=='MATCHED'):
+                    if self.menu_binding!=binding:
+                        mark('SAMPLE','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                    return snapshot
+                mark('SAMPLE','UNAVAILABLE');time.sleep(.1)
+            mark('SAMPLE','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+        while True:
+            snapshot=sample()
+            mark('LISTING','CHECKING')
+            try:listing=self.keyboard_listing_sample(window)
+            except Stop as exc:
+                if str(exc) in ('FOREGROUND_CHROME_CHANGED','CHROME_IDENTITY_CHANGED'):mark('LISTING','CHANGED')
+                raise
+            if listing=='CHANGED':mark('LISTING','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+            if listing!='MATCHED':
+                mark('LISTING','UNAVAILABLE')
+                if time.monotonic()>=deadline:raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                time.sleep(.1);continue
+            snapshot=sample()
+            mark('FOCUS','CHECKING')
             if snapshot['focus']=='FOCUSED':
-                need(self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})==primary,
-                     'NAMED_ACTION_BINDING_UNAVAILABLE')
-                again=self._menu_sample()
-                need(self.menu_binding==binding and again['focus']=='FOCUSED'
-                     and self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})==primary
-                     and self.bound_window()==window,'NAMED_ACTION_BINDING_UNAVAILABLE')
-                self.key('Return',window=window)
+                selected=self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})
+                if selected is None:mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if selected!=primary:mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                if self.bound_window()!=window:mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
+                mark('ACTION','ENTERED');self.key('Return',window=window);mark('ACTION','RETURNED')
                 return
-            if index<attempts:
-                self.key('Down',window=window);time.sleep(.10)
-        raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
+            if snapshot['focus']!='NOT_FOCUSED':mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+            mark('FOCUS','NOT_FOCUSED')
+            if returned>=attempts:raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
+            if time.monotonic()>=deadline:mark('FOCUS','UNAVAILABLE');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+            mark('DOWN','ENTERED');self.key('Down',window=window);returned+=1;mark('DOWN','RETURNED');time.sleep(.10)
 
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
@@ -727,6 +784,7 @@ class Driver:
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
 
     def open_unpinned_popup(self, facts, progress):
+        facts.pop('keyboardTraversal',None)
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}
@@ -742,7 +800,7 @@ class Driver:
         if was_menu:
             facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
             facts['menuSnapshot'] = self.menu_snapshot()
-            self.focus_menu_action(self.menu_binding)
+            self.focus_menu_action(self.menu_binding,facts=facts,visit=progress)
             facts['keyboardProgress'].append(progress + '_ACTION_RETURNED')
         facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
         self.pointer_parent_window=window
@@ -1469,6 +1527,11 @@ def run_unpinned_keyboard(scope, ax, facts):
     facts['stage'] = 'OWNED_LISTING'
     driver.goto(LISTING)
     driver.await_value(driver.listing_title, 'OWNED_LISTING_UNAVAILABLE')
+    listing=driver.showing_bound_document(LISTING)
+    need(listing is not None,'OWNED_LISTING_UNAVAILABLE')
+    headings=driver.matching({TITLE},{ax.Role.HEADING},root=listing[0])
+    need(len(headings)==1,'OWNED_LISTING_UNAVAILABLE')
+    driver.keyboard_listing=(listing[0],listing[1],headings[0])
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
     facts['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';facts['keyboardProgress']=[]
     first = driver.open_unpinned_popup(facts,'FIRST')

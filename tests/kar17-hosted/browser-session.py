@@ -215,6 +215,23 @@ def project_keyboard_progress(value,stage):
     return list(progress)
 
 
+def project_keyboard_traversal(value,progress):
+    keys={'visit','phase','result','downReturned'}
+    if type(value) is not dict or set(value)!=keys or type(progress) is not list:return None
+    visit=value['visit'];phase=value['phase'];result=value['result'];count=value['downReturned']
+    if visit not in ('FIRST','SECOND') or type(count) is not int or not 0<=count<=6:return None
+    allowed={'SAMPLE':('CHECKING','UNAVAILABLE','CHANGED','AMBIGUOUS'),
+             'LISTING':('CHECKING','UNAVAILABLE','CHANGED'),
+             'FOCUS':('CHECKING','UNAVAILABLE','CHANGED','NOT_FOCUSED'),
+             'DOWN':('ENTERED','RETURNED'),'ACTION':('ENTERED','RETURNED')}
+    if type(phase) is not str or phase not in allowed or type(result) is not str or result not in allowed[phase]:return None
+    if (visit=='FIRST' and not 1<=len(progress)<=6) or (visit=='SECOND' and len(progress)<7):return None
+    if phase=='DOWN' and result=='RETURNED' and count==0:return None
+    if phase=='DOWN' and result=='ENTERED' and count>=6:return None
+    if (len(progress)>=(2 if visit=='FIRST' else 8)) != (phase=='ACTION' and result=='RETURNED'):return None
+    return dict(value)
+
+
 def project_post_key_drift(value):
     keys={'comparison','heading','popupGeometry','clientGeometry'}
     if type(value) is not dict or set(value)!=keys:return None
@@ -361,6 +378,8 @@ def public_driver(result):
             output[key]=value
     if unpinned:
         output['keyboardMethod']='UNPINNED_EXTENSIONS_MENU';output['keyboardProgress']=keyboard_progress
+        traversal=project_keyboard_traversal(result.get('keyboardTraversal'),keyboard_progress)
+        if traversal is not None:output['keyboardTraversal']=traversal
     pointer_keys=list(POINTER_FACTS)
     pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
