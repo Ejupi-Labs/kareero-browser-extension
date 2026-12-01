@@ -368,19 +368,45 @@ def run(scope, ax, facts):
     facts['outcome'] = 'READ_PREVIEW_OBSERVED'
 
 
+def startup_surface(driver):
+    """Read an already focused owned window without dispatching input."""
+    try:
+        window = driver.bound_window()
+        observed = bool(driver.listing_title())
+        if driver.bound_window() != window:
+            return 'OWNED_SURFACE_UNAVAILABLE'
+        return 'OWNED_LISTING_OBSERVED' if observed else 'OWNED_WINDOW_LISTING_NOT_CONFIRMED'
+    except Stop:
+        return 'OWNED_SURFACE_UNAVAILABLE'
+
+
+def accessibility():
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    need(Atspi.init() in (0, 1), 'ACCESSIBILITY_BUS_UNAVAILABLE')
+    Atspi.set_timeout(700, 1200)
+    return Atspi
+
+
 def main(argv):
+    if len(argv) == 2 and argv[0] == '--observe-startup':
+        surface = 'OWNED_SURFACE_UNAVAILABLE'
+        try:
+            need(sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
+            scope = checked_scope(argv[1])
+            surface = startup_surface(Driver(scope, accessibility()))
+        except (Exception, KeyboardInterrupt):
+            pass
+        print(json.dumps({'schema': 'kar17-chrome-startup-observation-v1', 'surface': surface}, sort_keys=True))
+        return 0
     facts = {'schema': 'kar17-chrome-journey-v1', 'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT',
              'compact': 'NOT_MEASURED', 'cssViewport': 'NOT_MEASURED', 'paintedFocus': 'NOT_MEASURED',
              'unsupported': 'NOT_RUN', 'denial': 'NOT_RUN'}
     try:
         need(len(argv) == 1 and sys.platform == 'linux', 'EXPLICIT_LINUX_SCOPE_REQUIRED')
         scope = checked_scope(argv[0])
-        import gi
-        gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
-        need(Atspi.init() in (0, 1), 'ACCESSIBILITY_BUS_UNAVAILABLE')
-        Atspi.set_timeout(700, 1200)
-        run(scope, Atspi, facts)
+        run(scope, accessibility(), facts)
     except Stop as exc:
         facts['reason'] = str(exc)
     except (Exception, KeyboardInterrupt):

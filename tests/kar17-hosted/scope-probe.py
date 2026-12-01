@@ -128,6 +128,33 @@ def sandbox_args_safe(args):
     return not any(arg == option or arg.startswith(option + b'=') for arg in tokens for option in bypass)
 
 
+def descends_from(records, pid, root):
+    current, seen = records[pid]['parent'], {pid}
+    while current != root and current in records and current not in seen:
+        seen.add(current)
+        current = records[current]['parent']
+    return current == root
+
+
+def chrome_child_observation(records, root):
+    """Classify process-shape evidence without emitting identifiers or arguments."""
+    found = False
+    zygote = False
+    for pid, candidate in records.items():
+        if pid == root or candidate['exe'] != '/opt/google/chrome/chrome':
+            continue
+        if not descends_from(records, pid, root):
+            continue
+        found = True
+        private_words = b' '.join(candidate['args']).split()
+        if b'--type=renderer' in private_words:
+            return 'RENDERER_MARKER_PRESENT_UNRECOGNIZED'
+        zygote |= b'--type=zygote' in private_words
+    if zygote:
+        return 'ZYGOTE_WITHOUT_RENDERER_MARKER'
+    return 'CHROME_CHILD_WITHOUT_RENDERER_MARKER' if found else 'NO_BOUND_CHROME_CHILD'
+
+
 def qualifying_renderer(records, root):
     if root not in records or not records[root].get('nspid') or not records[root].get('pidns'):
         return None, 'RENDERER_ROOT_IDENTITY_UNAVAILABLE'
@@ -138,11 +165,7 @@ def qualifying_renderer(records, root):
         if pid == root or candidate['exe'] != '/opt/google/chrome/chrome' or not renderer_cmdline(candidate['args']):
             continue
         rank = max(rank, 1)
-        current, seen = candidate['parent'], {pid}
-        while current != root and current in records and current not in seen:
-            seen.add(current)
-            current = records[current]['parent']
-        if current != root:
+        if not descends_from(records, pid, root):
             continue
         rank = max(rank, 2)
         if (not candidate.get('nspid') or not candidate.get('pidns')
@@ -270,7 +293,10 @@ def probe(token, uid, phase):
         return fail()
     renderer, renderer_reason = qualifying_renderer(records, chrome)
     if renderer is None:
-        return {'outcome': 'UNAVAILABLE', 'reason': renderer_reason}
+        result = {'outcome': 'UNAVAILABLE', 'reason': renderer_reason}
+        if renderer_reason == 'RENDERER_NO_CANDIDATE':
+            result['chromeChildObservation'] = chrome_child_observation(records, chrome)
+        return result
     if not all(only_loopback(pid, require_lo=identity == chrome_net) for identity, pid in process_nets.items()):
         return fail()
     for member, start in starts.items():

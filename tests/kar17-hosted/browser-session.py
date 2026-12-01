@@ -142,6 +142,24 @@ def run_evidence(scope, env):
          'scope': 'LOOPBACK_SYNTHETIC_LISTING', 'outcome': 'STOCK_HTML_MATCHED'}, 'FIXTURE_LISTING_UNAVAILABLE')
 
 
+def observe_chrome_startup(scope, descriptor, env):
+    try:
+        child = subprocess.run(['/usr/bin/python3', '-B', str(scope / 'chrome-journey.py'),
+                                '--observe-startup', str(descriptor)], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=7, check=False)
+        if child.returncode != 0 or len(child.stdout) > 1024:
+            return 'OWNED_SURFACE_UNAVAILABLE'
+        data = json.loads(child.stdout)
+        if (type(data) is dict and set(data) == {'schema', 'surface'}
+                and data['schema'] == 'kar17-chrome-startup-observation-v1'
+                and data['surface'] in ('OWNED_LISTING_OBSERVED', 'OWNED_WINDOW_LISTING_NOT_CONFIRMED',
+                                        'OWNED_SURFACE_UNAVAILABLE')):
+            return data['surface']
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return 'OWNED_SURFACE_UNAVAILABLE'
+
+
 def outer_attested(scope, host_uid, browser_gid, phase='pre'):
     try:
         fd = os.open(scope / ('outer-attestation' if phase == 'pre' else 'outer-attestation-after'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -304,7 +322,10 @@ def main():
             json.dump(descriptor, stream, separators=(',', ':'))
         deadline = time.monotonic() + 20
         while not outer_attested(scope, int(os.environ['KAR17_HOST_UID']), gid):
-            need(root.poll() is None and time.monotonic() < deadline, 'OUTER_SCOPE_ATTESTATION_UNAVAILABLE')
+            need(root.poll() is None, 'CHROME_PROCESS_EXITED')
+            if time.monotonic() >= deadline:
+                facts['startupSurface'] = observe_chrome_startup(scope, descriptor_path, env)
+                raise Stop('OUTER_SCOPE_ATTESTATION_UNAVAILABLE')
             time.sleep(.1)
         facts.update(outerBinding='OWNER_SCOPE_VERIFIED', renderer='HOST_NESTED_PID_SECCOMP_2')
         facts['stage'] = 'JOURNEY'

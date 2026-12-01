@@ -35,12 +35,12 @@ PINS = {
     'fixture-owner.py': '8514aa625052891065fb9e7828abe949b8f232f8cae4f3f6367614ff84f5a22c',
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': '4477445a04fb7b3f2ab32ce106635842a647eb7fd0efa25ed3747f95260f738d',
-    'browser-session.py': 'a55a1b2d17ad5a79b62831138d1c76e1231815148923d2ff6dbc8595b48f1da1',
+    'browser-session.py': 'be9df3a93161bb14051b2c2ee37d163ecbcc19f3f559de3d950a22cdf554d895',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '6a43bdd0b21510244b512c3d52aebb7bada093f3bf403cc79f201d9678e8d0e4',
+    'chrome-journey.py': '33012b120f8c572ba3d217e86881086d020c90e73b0d9090db71e160d520cde0',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
-    'scope-probe.py': '2ee8f5d9b0fbd5574a87da8cfd35dc315c6e0b42f748e36c34c9514659a1f5af',
+    'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
     'cgroup-launch.sh': 'f5ee59242ddf05e1424ca0bab680935cb477240a330a4a3ec211e7905b7ee063',
 }
@@ -398,6 +398,24 @@ def host_network_state():
     return (first.st_dev, first.st_ino, value[:1].decode('ascii'))
 
 
+def renderer_observation(code, result):
+    if code != 2 or type(result) is not dict or result.get('outcome') != 'UNAVAILABLE':
+        return {}
+    reason = result.get('reason')
+    if reason == 'RENDERER_NO_CANDIDATE':
+        child = result.get('chromeChildObservation')
+        if (set(result) == {'outcome', 'reason', 'chromeChildObservation'}
+                and child in ('NO_BOUND_CHROME_CHILD', 'CHROME_CHILD_WITHOUT_RENDERER_MARKER',
+                              'ZYGOTE_WITHOUT_RENDERER_MARKER', 'RENDERER_MARKER_PRESENT_UNRECOGNIZED')):
+            return {'rendererObservation': reason, 'chromeChildObservation': child}
+    elif (set(result) == {'outcome', 'reason'}
+          and reason in ('RENDERER_ROOT_IDENTITY_UNAVAILABLE', 'RENDERER_ANCESTRY_UNAVAILABLE',
+                         'RENDERER_PID_NAMESPACE_UNAVAILABLE', 'RENDERER_SECCOMP_NOT_2',
+                         'RENDERER_SECCOMP_UNAVAILABLE')):
+        return {'rendererObservation': reason}
+    return {}
+
+
 def public_session(data):
     if not isinstance(data, dict) or data.get('schema') != 'kar17-chrome-session-v1':
         return {'outcome': 'INCOMPLETE', 'stage': 'PREFLIGHT'}
@@ -426,6 +444,8 @@ def public_session(data):
             output[key] = expected
     if data.get('sandboxProbe') in ('SECCOMP_2_SEPARATE_MOUNT', 'MOUNT_READ_DENIED', 'CHROME_MOUNT_READ_DENIED', 'QUALIFYING_RENDERER_NOT_OBSERVED', 'CHROME_IDENTITY_CHANGED'):
         output['sandboxProbe'] = data['sandboxProbe']
+    if data.get('startupSurface') in ('OWNED_LISTING_OBSERVED', 'OWNED_WINDOW_LISTING_NOT_CONFIRMED', 'OWNED_SURFACE_UNAVAILABLE'):
+        output['startupSurface'] = data['startupSurface']
     required = {'network', 'dockerSocket', 'fixture', 'hostAbsent', 'nativeMessaging', 'outerBinding', 'renderer', 'rendererAfter',
                 'accessibility', 'cleanup', 'packageChannel', 'initialPreview', 'firstEscape', 'keyboardOpen',
                 'readFocus', 'readEnter', 'preview', 'secondEscape'}
@@ -615,6 +635,7 @@ def main(args):
                             deferred_gateway_failure = 'SCOPE_BINDING_CHANGED'
                         elif disposition == 'MATCHED':
                             facts.pop('rendererObservation', None)
+                            facts.pop('chromeChildObservation', None)
                             deferred_gateway_failure = preinput_gate(fixture, fixture_module.FixtureUnavailable,
                                               lambda: write_attestation(scope, gid, phase))
                             if deferred_gateway_failure is None:
@@ -625,12 +646,11 @@ def main(args):
                                 else:
                                     scope_rechecked = True
                                     facts['rendererScope'] = 'PRE_AND_POST_MATCHED'
-                        elif (code == 2 and type(result) is dict and set(result) == {'outcome', 'reason'}
-                              and result['outcome'] == 'UNAVAILABLE' and type(result['reason']) is str
-                              and result['reason'] in {'RENDERER_NO_CANDIDATE', 'RENDERER_ROOT_IDENTITY_UNAVAILABLE',
-                                  'RENDERER_ANCESTRY_UNAVAILABLE', 'RENDERER_PID_NAMESPACE_UNAVAILABLE',
-                                  'RENDERER_SECCOMP_NOT_2', 'RENDERER_SECCOMP_UNAVAILABLE'}):
-                            facts['rendererObservation'] = result['reason']
+                        else:
+                            observed = renderer_observation(code, result)
+                            if observed:
+                                facts.pop('chromeChildObservation', None)
+                                facts.update(observed)
                     except Stop as exc:
                         if exc.unknown:
                             raise
