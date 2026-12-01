@@ -17,6 +17,12 @@ SPEC=importlib.util.spec_from_file_location('kar17_hosted_common',BASE/'hosted.p
 common=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 
+FIREFOX_DEB_URL='https://ppa.launchpadcontent.net/mozillateam/ppa/ubuntu/pool/main/f/firefox/firefox_161.0%2Bbuild1-0ubuntu0.24.04.1~mt1_arm64.deb'
+FIREFOX_DEB_SHA='7f3c1519d30a670baa742e3999b5080703accc78e1ac3c8742988eb197e87126'
+FIREFOX_DEB_SIZE=83581930
+FIREFOX_BINARY_SHA='ee95398ca1cf435822b5a8e92a04108320f849dc1a1d9b6275c1f2c0f4d17a70'
+FIREFOX_BINARY_SIZE=549384
+
 XPI_SHA=firefox_identity.XPI_SHA256
 STAGES={'PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','FIRST_TOOLBAR_OPEN','KEYBOARD_REOPEN_AND_READ','COMPLETE'}
 FACTS={'packageChannel':'ABOUT_DEBUGGING_TEMPORARY_XPI','initialPreview':'EMPTY_OBSERVED',
@@ -128,7 +134,7 @@ PINS={
     'firefox_session.py': 'eb755b02d35711b4586cb6f0293988f0323e2705e0ec175cbf2be85e254294d5',
     'firefox-journey.py': '535b517991f9139a357ceefed1f74faa360703f0df1f94b28f4c22a8e19519b9',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
-    'firefox_runtime.py': '7310bd65eface4ae558a1e86f9f1b02a96dcef610fb73493942157531ab333af',
+    'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': '5ca5387d61149663ed7e1a71d335f29d15b991774f8920bbe4516e7c6fd6d7a6',
 }
 
@@ -157,6 +163,74 @@ def write_config(scope,gid,package):
                 'PACKAGE_BINDING_UNAVAILABLE',unknown=True)
 
 
+def _archive_identity(path):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as leaf:
+        info=os.fstat(leaf.fileno())
+        common.need(stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and info.st_nlink==1
+                    and info.st_size==FIREFOX_DEB_SIZE and not stat.S_IMODE(info.st_mode)&0o022,
+                    'FIREFOX_ARCHIVE_MISMATCH')
+        digest=hashlib.sha256()
+        while chunk:=leaf.read(1024*1024):digest.update(chunk)
+        after=os.fstat(leaf.fileno()); current=path.lstat()
+        identify=lambda x:(x.st_dev,x.st_ino,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+        common.need(identify(info)==identify(after)==identify(current) and digest.hexdigest()==FIREFOX_DEB_SHA,
+                    'FIREFOX_ARCHIVE_MISMATCH')
+        return identify(info)
+
+
+def archive_identity(path):
+    try:return _archive_identity(path)
+    except (OSError,ValueError):raise common.Stop('FIREFOX_ARCHIVE_MISMATCH')
+
+
+def install_pinned_firefox(work):
+    # Reinstall only the exact already-installed version; never silently downgrade.
+    current=common.run(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}','firefox'],
+                       'FIREFOX_EXISTING_PACKAGE_UNAVAILABLE',output=True)
+    common.need(current==('ii |'+firefox_runtime.EXPECTED_VERSION+'|arm64').encode(),
+                'FIREFOX_EXISTING_PACKAGE_MISMATCH')
+    deb=work/'firefox-arm64.deb'
+    common.need(not os.path.lexists(deb),'FIREFOX_ARCHIVE_MISMATCH')
+    common.run(['/usr/bin/curl','--fail','--silent','--noproxy','*','--proto','=https','--max-time','300',
+                '--max-filesize',str(FIREFOX_DEB_SIZE),'--output',str(deb),FIREFOX_DEB_URL],
+               'FIREFOX_DOWNLOAD_UNAVAILABLE',timeout=310)
+    identity=archive_identity(deb)
+    for field,expected in (('Package','firefox'),('Version',firefox_runtime.EXPECTED_VERSION),('Architecture','arm64')):
+        got=common.run(['/usr/bin/dpkg-deb','-f',str(deb),field],'FIREFOX_ARCHIVE_MISMATCH',output=True)
+        common.need(got==expected.encode()+b'\n','FIREFOX_ARCHIVE_MISMATCH')
+    unpacked=work/'firefox-unpacked';unpacked.mkdir(mode=0o700)
+    common.run(['/usr/bin/dpkg-deb','-x',str(deb),str(unpacked)],'FIREFOX_ARCHIVE_MISMATCH',timeout=60)
+    try:
+        extracted=(unpacked/'usr/lib/firefox/firefox').resolve(strict=True)
+        common.need(extracted.is_relative_to(unpacked.resolve(strict=True)) and extracted.is_file(),
+                    'FIREFOX_ARCHIVE_MISMATCH')
+        item=extracted.lstat()
+    except (OSError,ValueError):raise common.Stop('FIREFOX_ARCHIVE_MISMATCH')
+    common.need(stat.S_ISREG(item.st_mode) and item.st_uid==os.geteuid() and item.st_nlink==1
+                and not stat.S_IMODE(item.st_mode)&0o022 and item.st_size==FIREFOX_BINARY_SIZE,
+                'FIREFOX_ARCHIVE_MISMATCH')
+    extracted_identity=(item.st_dev,item.st_ino,item.st_size,item.st_mtime_ns,item.st_ctime_ns)
+    binary_sha=common.file_hash(extracted)
+    common.need(binary_sha==FIREFOX_BINARY_SHA,'FIREFOX_ARCHIVE_MISMATCH')
+    common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
+    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
+               'APT_UNAVAILABLE',privileged=True,timeout=420)
+    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--reinstall',
+                '--no-install-recommends','install',str(deb)],
+               'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
+    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
+                'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
+                'at-spi2-core','dbus-x11','iproute2'],'APT_UNAVAILABLE',privileged=True,timeout=600)
+    common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
+    try:final=extracted.lstat()
+    except OSError:raise common.Stop('FIREFOX_ARCHIVE_MISMATCH')
+    common.need(stat.S_ISREG(final.st_mode) and not extracted.is_symlink()
+                and (final.st_dev,final.st_ino,final.st_size,final.st_mtime_ns,final.st_ctime_ns)==extracted_identity
+                and common.file_hash(extracted)==binary_sha,'FIREFOX_ARCHIVE_MISMATCH')
+    return binary_sha
+
+
 def inspect_bound_package(facts,binary):
     try:
         return firefox_runtime.inspect_package(binary)
@@ -176,7 +250,7 @@ def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, bro
     return (facts.get('stage')=='POSTFLIGHT' and type(session) is dict
             and session.get('outcome')=='OBSERVED_PENDING_OUTER_CUSTODY'
             and facts.get('firefoxScope')=='PRE_AND_POST_MATCHED' and facts.get('package')=='APPROVED_XPI'
-            and facts.get('firefoxPackage')=='RUNNER_DISTRIBUTION_BOUND' and facts.get('wrapperStage')=='DBUS_START'
+            and facts.get('firefoxPackage')=='EXACT_DEB_EXECUTABLE_BOUND' and facts.get('firefoxArchive')=='EXACT_DEB_REINSTALLED' and facts.get('wrapperStage')=='DBUS_START'
             and facts.get('wrapperExit')=='EXIT_ZERO' and facts.get('privateForwarding') in ('ALREADY_DISABLED','CHANGED_TO_DISABLED')
             and session_terminal and scope_joined and scope_rechecked
             and browser_closed and fixture_closed and facts.get('cgroupCleanup')=='CLOSED'
@@ -219,19 +293,16 @@ def main(args):
         work_identity=(work.stat().st_dev,work.stat().st_ino)
         facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
         facts['stage']='FIREFOX_PACKAGE'
+        archive_binary_sha=install_pinned_firefox(work);facts['firefoxArchive']='EXACT_DEB_REINSTALLED'
         binary=os.path.realpath('/usr/lib/firefox/firefox')
         package=inspect_bound_package(facts,binary)
         common.need(type(package.get('version')) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,80}',package['version'])
                     and package.get('architecture')=='arm64' and type(package.get('sha256')) is str
-                    and re.fullmatch(r'[0-9a-f]{64}',package['sha256']) is not None, 'FIREFOX_PACKAGE_UNAVAILABLE')
-        facts.update(firefoxPackage='RUNNER_DISTRIBUTION_BOUND',firefoxVersion=package['version'],
+                    and re.fullmatch(r'[0-9a-f]{64}',package['sha256']) is not None
+                    and package['sha256']==archive_binary_sha,'FIREFOX_PACKAGE_UNAVAILABLE')
+        facts.update(firefoxPackage='EXACT_DEB_EXECUTABLE_BOUND',firefoxVersion=package['version'],
                      architecture='arm64',firefoxSha256=package['sha256'],xpiSha256=XPI_SHA,
                      packageVerification=package['packageVerification'],localeVerification=package['localeVerification'])
-        common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
-                   'APT_UNAVAILABLE',privileged=True,timeout=420)
-        common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
-                    'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
-                    'at-spi2-core','dbus-x11','iproute2'],'APT_UNAVAILABLE',privileged=True,timeout=600)
         package_after=inspect_bound_package(facts,binary)
         common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
         spec=importlib.util.spec_from_file_location('fixture_owner',BASE/'fixture-owner.py')

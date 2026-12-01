@@ -29,7 +29,7 @@ LOCALE_TARGET = '/etc/firefox/syspref.js'
 LOCALE_SUFFIX = b'pref("intl.locale.requested","en_US");\n'
 LOCALE_MD5 = '09e457e65435a1a043521f2bd19cd2a1'
 LOCALE_SHA256 = '4f8e1d860c59299e44ca762d2380908c4b54aa576b5010ebb8cfe8c831948d0f'
-PACKAGE_STAGES = frozenset(('PATH','METADATA','VERIFY','LOCALE_LINK','LOCALE_CONTENT','ELF_IDENTITY'))
+PACKAGE_STAGES = frozenset(('PATH','METADATA','VERIFY_COMMAND','VERIFY_DIFFERENCE','LOCALE_LINK','LOCALE_CONTENT','ELF_IDENTITY'))
 
 class PackageUnavailable(ValueError):
     def __init__(self, stage):
@@ -198,11 +198,9 @@ def inspect_package(binary_path):
             raise ValueError('package')
         return version,architecture
     version,architecture=_stage('METADATA',metadata_check)
-    def verify_check():
-        classification=package_verification(command('/usr/bin/dpkg','--verify-format=rpm','--verify','firefox'))
-        if classification is None:raise ValueError('package')
-        return classification
-    verification=_stage('VERIFY',verify_check)
+    verified=_stage('VERIFY_COMMAND',lambda:command('/usr/bin/dpkg','--verify-format=rpm','--verify','firefox'))
+    verification=package_verification(verified)
+    if verification is None:raise PackageUnavailable('VERIFY_DIFFERENCE')
     link_before=_stage('LOCALE_LINK',verify_locale_link)
     def locale_check():
         contents=protected_read(Path(LOCALE_TARGET),65536,0o644)
