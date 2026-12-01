@@ -23,6 +23,7 @@ TITLE = 'Kareero Fixture — Synthetic Research Associate'
 EXCERPT = 'Synthetic vacancy for the local Kareero recruitment fixture.'
 UTC_READ = re.compile(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z \(UTC\)\Z')
 MAX_NODES = 3200
+DEBUGGING_URLS = ('about:debugging', 'about:debugging#/setup', 'about:debugging#/runtime/this-firefox')
 
 
 class Stop(Exception):
@@ -313,22 +314,31 @@ class Driver:
         return r
 
     def matches_window(self, node, window):
-        geometry = native(['getwindowgeometry', '--shell', window]); fields = {}
-        for line in geometry.splitlines():
-            if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
-                fields[match[1]] = int(match[2])
-        need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
-             and fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
         for parent in self.ancestors(node):
-            if parent.get_role() not in {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG} or not self.shown(parent):
+            role = parent.get_role()
+            if role not in {self.ax.Role.FRAME, self.ax.Role.WINDOW, self.ax.Role.DIALOG} or not self.shown(parent):
                 continue
             if not parent.get_state_set().contains(self.ax.StateType.ACTIVE):
                 continue
             try: r = self.rect(parent)
             except Stop: continue
-            if all(abs(a - b) <= 2 for a, b in ((r.x, fields['X']), (r.y, fields['Y']),
-                                                  (r.width, fields['WIDTH']), (r.height, fields['HEIGHT']))):
-                return True
+            if role == self.ax.Role.DIALOG:
+                # Preserve the existing native chooser's geometry contract.
+                geometry = native(['getwindowgeometry', '--shell', window]); fields = {}
+                for line in geometry.splitlines():
+                    if match := re.fullmatch(r'(WINDOW|X|Y|WIDTH|HEIGHT|SCREEN)=(-?[0-9]+)', line):
+                        fields[match[1]] = int(match[2])
+                need(set(fields) == {'WINDOW', 'X', 'Y', 'WIDTH', 'HEIGHT', 'SCREEN'}
+                     and fields['WINDOW'] == int(window), 'NATIVE_GEOMETRY_UNAVAILABLE')
+                if all(abs(a - b) <= 2 for a, b in ((r.x, fields['X']), (r.y, fields['Y']),
+                                                      (r.width, fields['WIDTH']), (r.height, fields['HEIGHT']))):
+                    return True
+            else:
+                try: client = address_client_geometry(window)
+                except Stop as exc: raise Stop('NATIVE_GEOMETRY_UNAVAILABLE') from exc
+                frame = (r.x, r.y, r.width, r.height)
+                if address_geometry(client, frame, client, client): return True
+                if address_geometry(client, frame, client, client, frame_extents(window)): return True
         return False
 
     def matching(self, names, roles, root=None):
@@ -347,13 +357,21 @@ class Driver:
             need(time.monotonic() < end, reason)
             time.sleep(.15)
 
-    def focus(self, names, roles, step='Tab', attempts=24, document=None):
+    def focus(self, names, roles, step='Tab', attempts=24, document=None, document_uri=None, debug_phase=None):
         for i in range(attempts + 1):
-            window = self.bound_window(); node = self.selected(names, roles)
+            window = self.bound_window()
+            if debug_phase is not None:
+                observed = self.debugging_checked(debug_phase)
+                need(observed == (document_uri, (document, window)), 'DEBUG_' + debug_phase + '_REPLACED')
+            node = self.selected(names, roles)
             if (node is not None and self.matches_window(node, window) and self.bound_window() == window
                     and (document is None or self.document_ancestor(node) == document)):
                 return node, window
-            if i < attempts: self.key(step, window=window); time.sleep(.10)
+            if i < attempts:
+                if debug_phase is not None:
+                    need(self.debugging_checked(debug_phase) == (document_uri, (document, window)),
+                         'DEBUG_' + debug_phase + '_REPLACED')
+                self.key(step, window=window); time.sleep(.10)
         raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
 
     def chrome_panel(self, node):
@@ -371,7 +389,7 @@ class Driver:
                         item.y + item.height <= p.y + p.height <= f.y + f.height)(self.rect(panel)) for panel in panels)
         except Stop: return False
 
-    def activate(self, captured, names, roles, document=None, document_uri=None, chrome=False, panel=False):
+    def activate(self, captured, names, roles, document=None, document_uri=None, chrome=False, panel=False, debug_phase=None):
         previous, window = captured
         need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
         matches = self.matching(names, roles)
@@ -383,7 +401,12 @@ class Driver:
         if panel:
             need(self.chrome_panel(current), 'TOOLBAR_BINDING_UNAVAILABLE')
         if document is not None:
-            binding = self.popup() if document_uri is None else self.document(document_uri)
+            if document_uri in DEBUGGING_URLS:
+                observation = self.debugging_checked(debug_phase)
+                need(observation == (document_uri, (document, window)), 'DEBUG_' + debug_phase + '_REPLACED')
+                binding = observation[1]
+            else:
+                binding = self.popup() if document_uri is None else self.document(document_uri)
             need(binding == (document, window) and self.document_ancestor(current) == document,
                  'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
         self.key('Return', window=window)
@@ -560,28 +583,60 @@ class Driver:
         return cards
 
     def debugging(self):
+        window = self.bound_window()
         candidates = []
-        for uri in ('about:debugging', 'about:debugging#/setup', 'about:debugging#/runtime/this-firefox'):
-            bound = self.document(uri)
-            if bound: candidates.append((uri, bound))
-        need(len(candidates) <= 1, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
-        return candidates[0] if candidates else None
+        try:
+            for node in self.nodes(self.roots()):
+                if node.get_role() != self.ax.Role.DOCUMENT_WEB or not self.shown(node): continue
+                interface = node.get_document_iface()
+                if interface is None: raise Stop('DEBUG_DOCUMENT_AX_UNAVAILABLE')
+                uri = interface.get_document_attribute_value('DocURL')
+                if type(uri) is not str or not uri: raise Stop('DEBUG_DOCUMENT_AX_UNAVAILABLE')
+                if uri in DEBUGGING_URLS: candidates.append((uri, node))
+        except Stop: raise
+        except Exception as exc: raise Stop('DEBUG_DOCUMENT_AX_UNAVAILABLE') from exc
+        need(len(candidates) <= 1, 'DEBUG_DOCUMENT_DUPLICATE')
+        if not candidates:
+            need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+            return None
+        uri, node = candidates[0]
+        try: matched = self.matches_window(node, window)
+        except Stop as exc:
+            if str(exc) != 'NATIVE_GEOMETRY_UNAVAILABLE': raise
+            raise Stop('DEBUG_DOCUMENT_FRAME_MISMATCH') from exc
+        need(matched, 'DEBUG_DOCUMENT_FRAME_MISMATCH')
+        need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+        return uri, (node, window)
+
+    def debugging_checked(self, phase):
+        need(phase in ('INITIAL', 'SELECTED'), 'DEBUG_DOCUMENT_AX_UNAVAILABLE')
+        try:
+            observation = self.debugging()
+            # After selection the prior setup route is not proof of readiness.
+            if phase == 'SELECTED' and observation is not None and observation[0] != DEBUGGING_URLS[2]:
+                return None
+            return observation
+        except Stop as exc:
+            names = {'DEBUG_DOCUMENT_DUPLICATE':'DUPLICATE', 'DEBUG_DOCUMENT_AX_UNAVAILABLE':'AX_UNAVAILABLE',
+                     'DEBUG_DOCUMENT_FRAME_MISMATCH':'FRAME_MISMATCH'}
+            if str(exc) not in names: raise
+            raise Stop('DEBUG_' + phase + '_' + names[str(exc)]) from exc
 
     def install(self):
         self.goto('about:debugging')
-        debug_uri, debug = self.await_value(self.debugging, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
+        debug_uri, debug = self.await_value(lambda: self.debugging_checked('INITIAL'), 'DEBUG_INITIAL_MISSING')
         roles = {self.ax.Role.LINK, self.ax.Role.PUSH_BUTTON}
-        this_firefox = self.focus({'This Firefox'}, roles, document=debug[0])
-        self.activate(this_firefox, {'This Firefox'}, roles, document=debug[0], document_uri=debug_uri)
-        debug_uri, debug = self.await_value(self.debugging, 'DEBUGGING_DOCUMENT_UNAVAILABLE')
+        this_firefox = self.focus({'This Firefox'}, roles, document=debug[0], document_uri=debug_uri, debug_phase='INITIAL')
+        self.activate(this_firefox, {'This Firefox'}, roles, document=debug[0], document_uri=debug_uri, debug_phase='INITIAL')
+        debug_uri, debug = self.await_value(lambda: self.debugging_checked('SELECTED'), 'DEBUG_SELECTED_MISSING')
         install_roles = {self.ax.Role.PUSH_BUTTON}
-        button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0])
+        button = self.focus({'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         parent_window = button[1]
         need(self.bound_window() == parent_window, 'FOREGROUND_FIREFOX_CHANGED')
         parent_title = native(['getwindowname', parent_window])
         need(bool(parent_title) and len(parent_title) <= 256 and not any(ord(c) < 32 for c in parent_title),
              'NATIVE_CHOOSER_UNAVAILABLE')
-        self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri)
+        self.activate(button, {'Load Temporary Add-on…'}, install_roles, document=debug[0], document_uri=debug_uri, debug_phase='SELECTED')
         chooser_roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
         def chooser():
             w = self.bound_window()
@@ -602,7 +657,7 @@ class Driver:
              self.ancestors(location[0]), window, self.bound_window(), transient_for(window, parent_window)), 'NATIVE_CHOOSER_UNAVAILABLE')
         self.key('Return', window=window)
         def card():
-            observed = self.debugging()
+            observed = self.debugging_checked('SELECTED')
             if not observed: return None
             candidates = self.card_candidates(observed[1][0])
             if not candidates: return None
@@ -683,7 +738,10 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'NAMED_ACTION_BINDING_UNAVAILABLE','POPUP_DOCUMENT_FOCUS_UNAVAILABLE','ADDRESS_BAR_FOCUS_UNAVAILABLE',
     'ADDRESS_FOCUS_MISSING','ADDRESS_FOCUS_DUPLICATE','ADDRESS_TARGET_UNAVAILABLE',
     'ADDRESS_FRAME_UNAVAILABLE','ADDRESS_GEOMETRY_UNAVAILABLE',
-    'DEBUGGING_DOCUMENT_UNAVAILABLE','TOOLBAR_BINDING_UNAVAILABLE',
+    'DEBUGGING_DOCUMENT_UNAVAILABLE',
+    'DEBUG_INITIAL_MISSING','DEBUG_INITIAL_DUPLICATE','DEBUG_INITIAL_AX_UNAVAILABLE','DEBUG_INITIAL_FRAME_MISMATCH','DEBUG_INITIAL_REPLACED',
+    'DEBUG_SELECTED_MISSING','DEBUG_SELECTED_DUPLICATE','DEBUG_SELECTED_AX_UNAVAILABLE','DEBUG_SELECTED_FRAME_MISMATCH','DEBUG_SELECTED_REPLACED',
+    'TOOLBAR_BINDING_UNAVAILABLE',
     'NATIVE_CHOOSER_UNAVAILABLE','TEMPORARY_CARD_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
