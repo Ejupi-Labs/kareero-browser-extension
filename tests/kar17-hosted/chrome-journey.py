@@ -59,6 +59,13 @@ def preview_observation(displayed):
     return result
 
 
+def classify_scroll_movement(before, after):
+    if before is None or after is None:return 'UNAVAILABLE'
+    node,rect,viewport,client=before; node2,rect2,viewport2,client2=after
+    if node!=node2 or viewport!=viewport2 or client!=client2 or (rect[0],rect[2],rect[3])!=(rect2[0],rect2[2],rect2[3]):return 'UNAVAILABLE'
+    return 'MOVED' if rect[1]!=rect2[1] else 'UNCHANGED'
+
+
 def unavailable_preview_observation():
     return {'binding': 'UNAVAILABLE', 'status': 'NOT_SAMPLED',
             **{key: 'NOT_SAMPLED' for key in (*PREVIEW_FIELDS, 'timestamp')}}
@@ -1003,6 +1010,31 @@ class Driver:
             return {'heading':'UNAVAILABLE','paragraph':'UNAVAILABLE','geometry':'NOT_SAMPLED','content':'NOT_SAMPLED'}
         except Exception:return {'heading':'UNAVAILABLE','paragraph':'UNAVAILABLE','geometry':'NOT_SAMPLED','content':'NOT_SAMPLED'}
 
+    def scroll_marker(self, bound):
+        """Measure a fixed popup heading without exporting coordinates or text."""
+        document,window=bound
+        try:
+            if self.pointer_popup_document()!=bound or self.bound_window()!=window:return None
+            found=[]
+            for node in self.nodes(document):
+                attributes=node.get_attributes()
+                if (type(attributes) is dict and attributes.get('id')=='page-title' and attributes.get('tag')=='h1'
+                        and node.get_role()==self.ax.Role.HEADING and node.get_name()=='Listing preview'
+                        and not any(node==prior for prior in found)):found.append(node)
+            if len(found)!=1:return None
+            item=found[0];component=item.get_component_iface()
+            if component is None:return None
+            rect=component.get_extents(self.ax.CoordType.SCREEN)
+            if not (-8192<=rect.x<=8192 and -8192<=rect.y<=8192 and 0<rect.width<=8192 and 0<rect.height<=8192):return None
+            viewport=self.native_rect(document);client=client_geometry(window)
+            if self.pointer_popup_document()!=bound or self.bound_window()!=window:return None
+            return (item,(rect.x,rect.y,rect.width,rect.height),
+                    (viewport.x,viewport.y,viewport.width,viewport.height),client)
+        except Stop as exc:
+            if str(exc) in ('PREVIEW_SCROLL_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE','POINTER_GEOMETRY_UNAVAILABLE') :return None
+            raise
+        except Exception:return None
+
     def scroll_owned_popup(self, bound, ready, facts):
         """One wheel step in the same bound popup after a positive component hit."""
         document, window = bound
@@ -1021,18 +1053,52 @@ class Driver:
             need(hit is not None and (hit == document or self.document_ancestor(hit) == document), 'PREVIEW_SCROLL_UNAVAILABLE')
             need(self.pointer_popup_document() == bound and self.bound_window() == window, 'PREVIEW_SCROLL_UNAVAILABLE')
             return (x,y,w,h,px,py,hit)
+        def io(args):
+            try:return native(args)
+            except subprocess.TimeoutExpired as exc:
+                facts['previewScrollFailure']='NATIVE_TIMEOUT';raise Stop('PREVIEW_SCROLL_UNAVAILABLE') from exc
+            except OSError as exc:
+                facts['previewScrollFailure']='NATIVE_OS_ERROR';raise Stop('PREVIEW_SCROLL_UNAVAILABLE') from exc
+            except Stop as exc:
+                facts['previewScrollFailure']='NATIVE_COMMAND_UNAVAILABLE';raise Stop('PREVIEW_SCROLL_UNAVAILABLE') from exc
+            except (UnicodeError, ValueError) as exc:
+                facts['previewScrollFailure']='POSITION_UNAVAILABLE';raise Stop('PREVIEW_SCROLL_UNAVAILABLE') from exc
+        def position():
+            text=io(['getmouselocation','--shell']); values={}
+            for line in text.splitlines():
+                if match:=re.fullmatch(r'(X|Y|SCREEN)=(-?[0-9]+)',line):
+                    key=match[1]
+                    if key in values:
+                        facts['previewScrollFailure']='POSITION_UNAVAILABLE';raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+                    values[key]=int(match[2])
+            if set(values)!={'X','Y','SCREEN'} or values['SCREEN']!=0:
+                facts['previewScrollFailure']='POSITION_UNAVAILABLE';raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+            return values['X'],values['Y']
         before = witness()
-        facts['previewScrollPhase']='MOVE_ATTEMPTED'
-        native(['mousemove','--sync',str(before[4]),str(before[5])])
-        facts['previewScrollPhase']='MOVE_RETURNED'
+        facts['previewScrollPhase']='POSITION_INITIAL'
+        current=position();target=(before[4],before[5])
+        if current==target:
+            facts['previewPointer']='ALREADY_AT_TARGET'
+        else:
+            facts['previewScrollPhase']='MOVE_ATTEMPTED'
+            io(['mousemove',str(target[0]),str(target[1])])
+            facts['previewScrollPhase']='MOVE_RETURNED'
+            deadline=min(self.expires,time.monotonic()+2)
+            while True:
+                need(witness()==before, 'PREVIEW_SCROLL_UNAVAILABLE')
+                facts['previewScrollPhase']='POSITION_WAIT'
+                if position()==target:break
+                if time.monotonic()>=deadline:
+                    facts['previewScrollFailure']='POSITION_NOT_CONFIRMED';raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+                time.sleep(.05)
+            facts['previewPointer']='MOVED_TO_TARGET'
         need(witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
         facts['previewScrollPhase']='POINTER_POSITION'
-        position = native(['getmouselocation','--shell']); coords = {}
-        for line in position.splitlines():
-            if match := re.fullmatch(r'(X|Y)=(-?[0-9]+)',line): coords[match[1]] = int(match[2])
-        need(coords == {'X': before[4], 'Y': before[5]} and witness() == before, 'PREVIEW_SCROLL_UNAVAILABLE')
+        if position()!=target:
+            facts['previewScrollFailure']='POSITION_NOT_CONFIRMED';raise Stop('PREVIEW_SCROLL_UNAVAILABLE')
+        need(witness()==before,'PREVIEW_SCROLL_UNAVAILABLE')
         facts['previewScrollPhase']='DISPATCH_ATTEMPTED'
-        native(['click','5'])
+        io(['click','5'])
         facts['previewScrollPhase']='DISPATCH_RETURNED'
 
     def listing_title(self):
@@ -1231,10 +1297,12 @@ def run_pointer(scope, ax, facts):
         facts['excerptBeforeScroll'] = facts['excerptObservation'].copy()
         for index in range(4):
             facts['previewScrollAttempt']=index+1
+            facts.pop('previewPointer',None);facts.pop('previewScrollFailure',None)
             def ready():
                 if driver.pointer_popup_document() != popup:return False
                 observed = preview_observation(driver.visible_text(popup[0]))
                 return preview_state['ready'] and observed['status'] in ('READY','NONE_OBSERVED') and driver.pointer_popup_document() == popup
+            marker_before=driver.scroll_marker(popup)
             try:
                 driver.scroll_owned_popup(popup, ready, facts)
             except Stop as scroll_error:
@@ -1243,6 +1311,9 @@ def run_pointer(scope, ax, facts):
                 raise Stop('PREVIEW_FIELDS_UNAVAILABLE') from scroll_error
             facts['previewScroll'] = 'NATIVE_STEP_RETURNED'
             preview_state['scrolls'] += 1
+            facts['previewScrollPhase']='MOVEMENT_OBSERVATION'
+            marker_after=driver.scroll_marker(popup)
+            facts.setdefault('previewScrollMovement',[]).append(classify_scroll_movement(marker_before,marker_after))
             facts['previewScrollPhase']='POST_OBSERVATION'
             try:
                 driver.await_value(preview,'PREVIEW_FIELDS_UNAVAILABLE',seconds=1)

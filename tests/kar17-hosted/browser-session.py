@@ -337,8 +337,17 @@ def public_driver(result):
             output['excerptEvidence']='PARAGRAPH_EXACT_MATCH'
             output['excerptMatchObservation']=project_excerpt_observation(result.get('excerptMatchObservation'))
         attempt=result.get('previewScrollAttempt');phase=result.get('previewScrollPhase')
-        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','POST_OBSERVATION'):
+        if type(attempt) is int and 1<=attempt<=4 and phase in ('TARGET_BINDING','GEOMETRY','HIT_TEST','MOVE_ATTEMPTED','MOVE_RETURNED','POSITION_INITIAL','POSITION_WAIT','POINTER_POSITION','DISPATCH_ATTEMPTED','DISPATCH_RETURNED','MOVEMENT_OBSERVATION','POST_OBSERVATION'):
             output['previewScrollAttempt']=attempt;output['previewScrollPhase']=phase
+            if result.get('previewPointer') in ('ALREADY_AT_TARGET','MOVED_TO_TARGET'):
+                output['previewPointer']=result['previewPointer']
+            if result.get('previewScrollFailure') in ('NATIVE_TIMEOUT','NATIVE_OS_ERROR','NATIVE_COMMAND_UNAVAILABLE','POSITION_UNAVAILABLE','POSITION_NOT_CONFIRMED'):
+                output['previewScrollFailure']=result['previewScrollFailure']
+            movement=result.get('previewScrollMovement')
+            if (type(movement) is list and 0<len(movement)<=4 and len(movement)<=attempt
+                    and all(type(item) is str and item in ('MOVED','UNCHANGED','UNAVAILABLE') for item in movement)
+                    and result.get('previewScroll')=='NATIVE_STEP_RETURNED'):
+                output['previewScrollMovement']=list(movement)
         for key in ('excerptBeforeScroll','excerptAfterScroll'):
             item=project_excerpt_observation(result.get(key))
             if item is not None and type(attempt) is int and 1<=attempt<=4:output[key]=item
