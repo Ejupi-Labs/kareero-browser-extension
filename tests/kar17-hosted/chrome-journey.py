@@ -371,44 +371,86 @@ class Driver:
         deadline=min(time.monotonic()+1.2,self.expires-.25)
         while True:
             sample=self._menu_sample()
-            if sample['menu'] in ('ONE','MULTIPLE'):return sample
+            if sample['menu']=='MULTIPLE' or (sample['menu']=='ONE' and sample['primary'] in ('ONE','MULTIPLE')):return sample
             remaining=deadline-time.monotonic()
             if remaining<=0:return sample
             time.sleep(min(.15,remaining))
 
+    def _menu_path(self, node):
+        path=[]
+        while node is not None and len(path)<20:
+            if any(node==prior for prior in path):return None
+            path.append(node);node=node.get_parent()
+        return path if node is None else None
+
     def _menu_sample(self):
-        window=self.bound_window()
+        window=self.bound_window();self.menu_binding=None
         base={'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'ZERO','primary':'NOT_SAMPLED',
               'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
         try:
-            menus=[]
+            candidates=[];ambiguous=False
             for node in self.nodes(self.roots()):
                 if (node.get_role() not in (self.ax.Role.DIALOG,self.ax.Role.MENU,self.ax.Role.ALERT) or not self.shown(node)
                         or self.document_ancestor(node) is not None):
                     continue
                 manage=self.matching({'Manage extensions','Manage Extensions'},{self.ax.Role.PUSH_BUTTON},root=node)
-                if (len(manage)==1 and self.document_ancestor(manage[0]) is None
-                        and self.matches_window(manage[0],window,allow_alert=True)):
-                    menus.append(node)
+                if not manage:continue
+                if (len(manage)!=1 or self.document_ancestor(manage[0]) is not None
+                        or not self.matches_window(manage[0],window,allow_alert=True)):
+                    ambiguous=True;continue
+                path=self._menu_path(node)
+                if path is None or any(node==prior[0] for prior in candidates):ambiguous=True;continue
+                candidates.append((node,manage[0],path))
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
-            if len(menus)!=1:
-                base['menu']='MULTIPLE' if len(menus)>1 else 'ZERO';return base
+            if not candidates and not ambiguous:return base
+            if (ambiguous or any(candidate[1]!=candidates[0][1] for candidate in candidates)
+                    or any(not (a[0] in b[2] or b[0] in a[2]) for i,a in enumerate(candidates) for b in candidates[i+1:])):
+                base['menu']='MULTIPLE';return base
             base['menu']='ONE'
-            primary=[item for item in self.matching(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON},root=menus[0])
-                     if self.document_ancestor(item) is None]
+            broad=min(candidates,key=lambda candidate:len(candidate[2]))
+            primary=self.matching(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON},root=broad[0])
             base['primary']='ONE' if len(primary)==1 else ('MULTIPLE' if len(primary)>1 else 'ZERO')
             if len(primary)==1:
-                base['sameWindow']='MATCHED' if self.matches_window(primary[0],window,allow_alert=True) else 'NOT_MATCHED'
+                path=self._menu_path(primary[0]); sentinel_path=self._menu_path(candidates[0][1])
+                if path is None or sentinel_path is None or self.document_ancestor(primary[0]) is not None:
+                    base['menu']='MULTIPLE';base['primary']='NOT_SAMPLED';return base
+                eligible=[candidate for candidate in candidates if candidate[0] in path and candidate[0] in sentinel_path]
+                if not eligible:
+                    base['menu']='MULTIPLE';base['primary']='NOT_SAMPLED';return base
+                narrow=max(eligible,key=lambda candidate:len(candidate[2]))
+                matches=self.matches_window(primary[0],window,allow_alert=True)
+                base['sameWindow']='MATCHED' if matches else 'NOT_MATCHED'
                 base['focus']='FOCUSED' if primary[0].get_state_set().contains(self.ax.StateType.FOCUSED) else 'NOT_FOCUSED'
+                if matches:self.menu_binding=(narrow[0],narrow[1],primary[0],window)
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             return base
         except Stop as exc:
             if str(exc) not in ('NATIVE_GEOMETRY_UNAVAILABLE','ACCESSIBILITY_GEOMETRY_UNAVAILABLE'):
                 raise
-            # A failed optional geometry read is not a positive observation.
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             return {'phase':'AFTER_MENU_RETURN_BEFORE_TRAVERSAL','menu':'UNAVAILABLE','primary':'NOT_SAMPLED',
                     'sameWindow':'NOT_SAMPLED','focus':'NOT_SAMPLED'}
+
+    def focus_menu_action(self, binding, *, attempts=6):
+        """Down is permitted only while the same owned menu and primary rebind."""
+        need(binding is not None,'NAMED_ACTION_BINDING_UNAVAILABLE')
+        for index in range(attempts+1):
+            snapshot=self._menu_sample()
+            need(self.menu_binding==binding and snapshot['menu']=='ONE' and snapshot['primary']=='ONE'
+                 and snapshot['sameWindow']=='MATCHED','NAMED_ACTION_BINDING_UNAVAILABLE')
+            menu,sentinel,primary,window=binding
+            if snapshot['focus']=='FOCUSED':
+                need(self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})==primary,
+                     'NAMED_ACTION_BINDING_UNAVAILABLE')
+                again=self._menu_sample()
+                need(self.menu_binding==binding and again['focus']=='FOCUSED'
+                     and self.selected(EXTENSION_MENU_NAMES,{self.ax.Role.PUSH_BUTTON})==primary
+                     and self.bound_window()==window,'NAMED_ACTION_BINDING_UNAVAILABLE')
+                self.key('Return',window=window)
+                return
+            if index<attempts:
+                self.key('Down',window=window);time.sleep(.10)
+        raise Stop('NAMED_KEY_FOCUS_UNAVAILABLE')
 
     def visible_text(self, root):
         return {node.get_name().strip() for node in self.nodes(root) if self.shown(node) and node.get_name()}
@@ -424,9 +466,7 @@ class Driver:
         if was_menu:
             facts['toolbarStep'] = 'EXTENSIONS_MENU_ACTION_FOCUS'
             facts['menuSnapshot'] = self.menu_snapshot()
-            menu_roles = {self.ax.Role.PUSH_BUTTON}
-            extension = self.focus(EXTENSION_MENU_NAMES, menu_roles)
-            self.activate_selected(extension, EXTENSION_MENU_NAMES, menu_roles, extension_menu=True)
+            self.focus_menu_action(self.menu_binding)
         facts['toolbarStep'] = 'POPUP_DOCUMENT_BINDING'
         return self.await_value(lambda: self.showing_bound_document(self.popup_uri),
                                 'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
