@@ -656,21 +656,27 @@ class Driver:
     def menu_focused_identity(self,binding):
         """Classify only focused aliases of the already bound primary."""
         menu,sentinel,primary,window=binding
+        self.keyboard_focus_conflict=None
+        def conflict(issue):self.keyboard_focus_conflict=issue;return 'CONFLICT'
         try:
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             path=self._menu_path(primary)
             if path is None:return 'UNAVAILABLE'
-            if menu not in path:return 'CONFLICT'
+            if menu not in path:return conflict('PRIMARY_ANCESTRY_MISMATCH')
             focused=[node for node in self.nodes(self.roots()) if self.shown(node)
                      and node.get_state_set().contains(self.ax.StateType.FOCUSED)]
             if not focused:return 'ZERO'
             for node in focused:
-                if node!=primary:return 'CONFLICT'
+                if node!=primary:
+                    other_path=self._menu_path(node)
+                    if other_path is None:return conflict('OTHER_FOCUS_PATH_UNAVAILABLE')
+                    if self.document_ancestor(node) is not None:return conflict('OTHER_FOCUS_DOCUMENT')
+                    return conflict('OTHER_FOCUS_SAME_MENU' if menu in other_path else 'OTHER_FOCUS_OUTSIDE_MENU')
                 current=self._menu_path(node)
                 if current is None:return 'UNAVAILABLE'
-                if len(current)!=len(path) or any(a!=b for a,b in zip(current,path)):return 'CONFLICT'
-                if self.document_ancestor(node) is not None:return 'CONFLICT'
-                if not self.matches_window(node,window,allow_alert=True,diagnostic=True):return 'CONFLICT'
+                if len(current)!=len(path) or any(a!=b for a,b in zip(current,path)):return conflict('ALIAS_PATH_CHANGED')
+                if self.document_ancestor(node) is not None:return conflict('PRIMARY_DOCUMENT')
+                if not self.matches_window(node,window,allow_alert=True,diagnostic=True):return conflict('PRIMARY_WINDOW_MISMATCH')
             if self.bound_window()!=window:raise Stop('FOREGROUND_CHROME_CHANGED')
             return 'ALIASES' if len(focused)>1 else 'ONE'
         except Stop as exc:
@@ -716,6 +722,24 @@ class Driver:
                     return snapshot
                 mark('SAMPLE','UNAVAILABLE');time.sleep(.1)
             mark('SAMPLE','TIMEOUT');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+        def stop_conflict():
+            issue=getattr(self,'keyboard_focus_conflict',None)
+            confirm=min(self.expires,time.monotonic()+4)
+            try:
+                if (issue and self.folder_focus((window,),confirm)==window and self.keyboard_listing_sample(window)=='MATCHED'):
+                    snapshot=self._menu_sample()
+                    if (self.menu_binding==binding and snapshot.get('menu')=='ONE' and snapshot.get('primary')=='ONE'
+                            and snapshot.get('sameWindow')=='MATCHED' and snapshot.get('focus')=='FOCUSED'
+                            and self.menu_focused_identity(binding)=='CONFLICT' and self.keyboard_focus_conflict==issue
+                            and self.keyboard_listing_sample(window)=='MATCHED' and self.folder_focus((window,),confirm)==window
+                            and time.monotonic()<confirm):
+                        facts['keyboardFocusConflict']=issue
+            except Stop as exc:
+                if str(exc)=='JOURNEY_DEADLINE':mark('FOCUS','TIMEOUT');raise
+                if str(exc) in ('FOLDER_FOREIGN_WINDOW','FOLDER_FOREIGN_OWNER','FOREGROUND_CHROME_CHANGED','CHROME_IDENTITY_CHANGED'):
+                    mark('FOCUS','CHANGED');raise
+            except Exception:pass
+            mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
         while True:
             snapshot=sample()
             mark('LISTING','CHECKING')
@@ -733,7 +757,7 @@ class Driver:
             if snapshot['focus']=='FOCUSED':
                 while True:
                     mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
-                    if match=='CONFLICT':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                    if match=='CONFLICT':stop_conflict()
                     if match in ('ONE','ALIASES'):
                         mark('LISTING','CHECKING')
                         try:listing=self.keyboard_listing_sample(window)
@@ -745,7 +769,7 @@ class Driver:
                             again=sample()
                             if again['focus']!='FOCUSED':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
                             mark('FOCUS','CHECKING');match=self.menu_focused_identity(binding);facts['keyboardFocusMatch']=match
-                            if match=='CONFLICT':mark('FOCUS','CHANGED');raise Stop('NAMED_ACTION_BINDING_UNAVAILABLE')
+                            if match=='CONFLICT':stop_conflict()
                             if match in ('ONE','ALIASES') and time.monotonic()<deadline:
                                 if self.bound_window()!=window:mark('FOCUS','CHANGED');raise Stop('FOREGROUND_CHROME_CHANGED')
                                 mark('ACTION','ENTERED');self.key('Return',window=window);mark('ACTION','RETURNED')
@@ -829,6 +853,7 @@ class Driver:
     def open_unpinned_popup(self, facts, progress):
         facts.pop('keyboardTraversal',None)
         facts.pop('keyboardFocusMatch',None)
+        facts.pop('keyboardFocusConflict',None)
         facts['toolbarStep'] = 'TOOLBAR_ENTRY_FOCUS'
         self.key('F10')
         roles = {self.ax.Role.PUSH_BUTTON, self.ax.Role.PUSH_BUTTON_MENU, self.ax.Role.MENU_ITEM, self.ax.Role.TOGGLE_BUTTON}

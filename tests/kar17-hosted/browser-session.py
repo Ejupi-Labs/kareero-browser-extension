@@ -391,7 +391,11 @@ def public_driver(result):
         if traversal is not None:
             output['keyboardTraversal']=traversal
             focus=project_keyboard_focus(result.get('keyboardFocusMatch'),traversal)
-            if focus is not None:output['keyboardFocusMatch']=focus
+            if focus is not None:
+                output['keyboardFocusMatch']=focus
+                issue=result.get('keyboardFocusConflict')
+                if focus=='CONFLICT' and type(issue) is str and issue in ('PRIMARY_ANCESTRY_MISMATCH','OTHER_FOCUS_PATH_UNAVAILABLE','OTHER_FOCUS_DOCUMENT','OTHER_FOCUS_SAME_MENU','OTHER_FOCUS_OUTSIDE_MENU','ALIAS_PATH_CHANGED','PRIMARY_DOCUMENT','PRIMARY_WINDOW_MISMATCH'):
+                    output['keyboardFocusConflict']=issue
     pointer_keys=list(POINTER_FACTS)
     pointer_allowed=not any(k in result for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):

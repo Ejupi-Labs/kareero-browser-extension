@@ -36,10 +36,10 @@ PINS = {
     'relay.py': '99e42067d0fc4f53da993f2a93e2d4dcac0e8330debbd8109639b33cb8e27cd1',
     'browser-namespace.sh': 'eed7ac564726297c48d0d6d833afe4cdb3625bcf6ae0d8b2045ac0812c5f2fe8',
     'chrome-dbus-daemon.sh': 'bfcf390ff8c260a17db4fffa9ffedf8211a228fde3f3daceb9a52b3b81c0d57b',
-    'browser-session.py': 'd2596ec250e658c452beb69512e5edb1231b0b7b3c5203a55c0b5d0e8dac5338',
+    'browser-session.py': '392f9b42fd7b0da04ec23d0909cce6c696f0d6a08d5349549d1bb08829944525',
     'fixture-evidence.py': '667831c3444c197f0d8a81b2c71a8ba93e4b96b49394f077e630033276752c79',
     'package-evidence.py': '7a688753ec39ca091b4901b9895ffe1eebb038424b34ea9d40a2b211aba14499',
-    'chrome-journey.py': '9fd7d3251c7dd99e4cdb92e93c718a373b3a1780ce8d6571cc974f2bc033deec',
+    'chrome-journey.py': '5f087f33e661bc8b80610635fd870d82c0fb996f746a33131c4634e49e0d38f0',
     'netns-forward.py': '6aa4863a59f23b08af0d4a69408d72e1c3265878afd4b36fa39fbee2d6d246c3',
     'scope-probe.py': '002b7a3b496a0cb6fa98022b80568e2b18aa64433ac303d118435077c12e6ab6',
     'extension-probe.py': '00df28303e9e4518a8833ebcfa56e4eb9a312839536efff694caaca88de2d23b',
@@ -630,7 +630,11 @@ def public_session(data):
         if traversal is not None:
             output['keyboardTraversal']=traversal
             focus=project_keyboard_focus(journey.get('keyboardFocusMatch'),traversal)
-            if focus is not None:output['keyboardFocusMatch']=focus
+            if focus is not None:
+                output['keyboardFocusMatch']=focus
+                issue=journey.get('keyboardFocusConflict')
+                if focus=='CONFLICT' and type(issue) is str and issue in ('PRIMARY_ANCESTRY_MISMATCH','OTHER_FOCUS_PATH_UNAVAILABLE','OTHER_FOCUS_DOCUMENT','OTHER_FOCUS_SAME_MENU','OTHER_FOCUS_OUTSIDE_MENU','ALIAS_PATH_CHANGED','PRIMARY_DOCUMENT','PRIMARY_WINDOW_MISMATCH'):
+                    output['keyboardFocusConflict']=issue
     pointer_keys=list(POINTER_FACTS)
     pointer_allowed=not any(k in journey for k in ('keyboardMethod','keyboardProgress','toolbarSetup','toolbarPinBefore','toolbarPinAction','toolbarPinAfter'))
     if pointer_allowed and stage in ('FIRST_TOOLBAR_OPEN','POINTER_READ_PREVIEW','COMPLETE'):
