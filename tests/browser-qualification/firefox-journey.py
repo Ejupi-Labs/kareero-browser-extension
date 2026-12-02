@@ -1691,8 +1691,29 @@ class Driver:
         need(pid == str(self.pid), 'CHOOSER_PID_UNAVAILABLE')
         return active
 
+    def chooser_candidates(self, root, roles, states, limit):
+        # GTK can retire file rows and background document nodes between two
+        # client-side GetChildAtIndex calls. Ask the toolkit for this snapshot.
+        collection = root.get_collection_iface()
+        if collection is None:
+            return [n for n in self.nodes(root)
+                    if (not roles or n.get_role() in roles)
+                    and all(n.get_state_set().contains(flag) for flag in states)]
+        kind = self.ax.CollectionMatchType
+        rule = self.ax.MatchRule.new(self.ax.StateSet.new(states), kind.ALL, {}, kind.ALL,
+                                     list(roles), kind.ANY if roles else kind.ALL, [], kind.ALL, False)
+        return self.ax.Collection.get_matches(collection, rule, self.ax.CollectionSortOrder.CANONICAL, limit, True)
+
     def owned_chooser(self, parent_window, parent_title):
         roles = {self.ax.Role.DIALOG, self.ax.Role.FILE_CHOOSER}
+        names = chooser_names(parent_title)
+        def dialogs():
+            try:
+                nodes = self.chooser_candidates(self.roots(), roles, [self.ax.StateType.SHOWING], MAX_NODES + 1)
+                need(len(nodes) <= MAX_NODES, 'CHOOSER_AX_DIALOG_UNAVAILABLE')
+                return [n for n in nodes if n.get_name() in names and self.shown(n) and n.get_role() in roles]
+            except Stop: raise
+            except Exception as exc: raise Stop('CHOOSER_AX_DIALOG_UNAVAILABLE') from exc
         window = self.chooser_foreground(parent_window)
         try: title = native(['getwindowname', window])
         except Stop as exc: raise Stop('CHOOSER_NATIVE_TITLE_UNAVAILABLE') from exc
@@ -1702,7 +1723,7 @@ class Driver:
         states = chooser_atom_property(window, '_NET_WM_STATE')
         need(states is not None and '_NET_WM_STATE_MODAL' in states, 'CHOOSER_NATIVE_MODAL_UNAVAILABLE')
         need(transient_for(window, parent_window), 'CHOOSER_TRANSIENT_UNAVAILABLE')
-        found = self.matching(chooser_names(parent_title), roles)
+        found = dialogs()
         need(len(found) == 1 and found[0].get_name() == title, 'CHOOSER_AX_DIALOG_UNAVAILABLE')
         dialog = found[0]
         need(dialog.get_process_id() == self.pid, 'CHOOSER_PID_UNAVAILABLE')
@@ -1720,7 +1741,7 @@ class Driver:
         need(matches, 'CHOOSER_RECT_MISMATCH')
         need(self.chooser_foreground(parent_window) == window, 'CHOOSER_FOREGROUND_UNAVAILABLE')
         need(transient_for(window, parent_window), 'CHOOSER_TRANSIENT_UNAVAILABLE')
-        again = self.matching(chooser_names(parent_title), roles)
+        again = dialogs()
         need(len(again) == 1 and again[0] == dialog and again[0].get_name() == title,
              'CHOOSER_AX_DIALOG_UNAVAILABLE')
         need(dialog.get_process_id() == self.pid, 'CHOOSER_PID_UNAVAILABLE')
@@ -1754,8 +1775,7 @@ class Driver:
                 raise
         def focused():
             try:
-                return [n for n in self.nodes(self.roots()) if self.shown(n)
-                        and n.get_state_set().contains(self.ax.StateType.FOCUSED)]
+                return self.chooser_candidates(dialog, (), [self.ax.StateType.SHOWING, self.ax.StateType.FOCUSED], 2)
             except Stop: raise
             except Exception as exc: raise Stop('CHOOSER_LOC_' + phase + '_AX') from exc
         def value(node):
@@ -1791,7 +1811,7 @@ class Driver:
             try:
                 if node.get_role() != self.ax.Role.TEXT: fail('ROLE')
                 states = node.get_state_set()
-                if not all(states.contains(getattr(self.ax.StateType, flag)) for flag in ('FOCUSED', 'EDITABLE', 'SENSITIVE')): fail('STATE')
+                if not all(states.contains(getattr(self.ax.StateType, flag)) for flag in ('SHOWING', 'FOCUSED', 'EDITABLE', 'SENSITIVE')): fail('STATE')
                 attrs = node.get_attributes()
                 if type(attrs) is not dict or attrs.get('placeholder-text') != 'Location': fail('WITNESS')
                 if node.get_process_id() != self.pid or not any(a == dialog for a in self.ancestors(node)): fail('OWNER')
