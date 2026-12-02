@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -18,7 +19,7 @@ SPEC=importlib.util.spec_from_file_location('hosted_browser_common',BASE/'hosted
 common=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 
-FIREFOX_DEB_URL='https://ppa.launchpadcontent.net/mozillateam/ppa/ubuntu/pool/main/f/firefox/firefox_161.0%2Bbuild1-0ubuntu0.24.04.1~mt1_arm64.deb'
+FIREFOX_DEB_URL='https://launchpadlibrarian.net/885963225/firefox_161.0+build1-0ubuntu0.24.04.1~mt1_arm64.deb'
 FIREFOX_DEB_SHA='7f3c1519d30a670baa742e3999b5080703accc78e1ac3c8742988eb197e87126'
 FIREFOX_DEB_SIZE=83581930
 FIREFOX_BINARY_SHA='ee95398ca1cf435822b5a8e92a04108320f849dc1a1d9b6275c1f2c0f4d17a70'
@@ -503,7 +504,7 @@ PINS={
     'firefox-browser-namespace.sh': 'b815218ed40bfc3d7171ebc1ced576bfac961a1f7888e6a9d92f9d8903c81251',
     'firefox-dbus-daemon.sh': 'e77924a2ea8e6e177c3472bedec5a9a46560f5cf54d1a4fa0dbb3beed980dd7f',
     'firefox_session.py': '2374f35000a643b357e002584198ed365ec02265c1983ec03a12347f0836ee7d',
-    'firefox-journey.py': 'a162c00854e61a2045561509278bbe49b0e81af7f1911bf35950cc943cd0aede',
+    'firefox-journey.py': '87e4dc7e58413de0fcbe9d92f4c31b41a851fa519fa1fe97bc648502c5034474',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': '60237ebf22ca8b37414e63137582356ae6f4ab7c9e75706cacce3e8127b103e9',
@@ -555,18 +556,92 @@ def archive_identity(path):
     except (OSError,ValueError):raise common.Stop('FIREFOX_ARCHIVE_MISMATCH')
 
 
-def install_pinned_firefox(work):
-    # Reinstall only the exact already-installed version; never silently downgrade.
+def archive_download_attempt(payload):
+    # The build's immutable Launchpad file URL is the final HTTPS response.
+    # Write package bytes to the private file and only curl's three-digit status to stderr.
+    args = ['/usr/bin/curl','--disable','--silent','--fail','--noproxy','*','--proto','=https',
+            '--connect-timeout','15','--max-time','480','--max-filesize',str(FIREFOX_DEB_SIZE),
+            '--write-out','%{stderr}%{http_code}','--output','-',FIREFOX_DEB_URL]
+    try:
+        response = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=payload, stderr=subprocess.PIPE,
+                                  check=False, timeout=485)
+    except subprocess.TimeoutExpired:
+        return {'http':'UNAVAILABLE','transfer':'DEADLINE'}, True
+    except OSError:
+        return {'http':'UNAVAILABLE','transfer':'LOCAL_ERROR'}, False
+    status = response.stderr if re.fullmatch(rb'[1-5][0-9]{2}',response.stderr) else None
+    http = status.decode('ascii') if status else 'UNAVAILABLE'
+    codes = {0:'RETURNED',6:'RESOLVE_FAILED',7:'CONNECT_FAILED',18:'INCOMPLETE',22:'HTTP_ERROR',
+             28:'TIMED_OUT',35:'TLS_FAILED',56:'RECEIVE_FAILED',60:'TLS_FAILED',63:'TOO_LARGE'}
+    transfer = codes.get(response.returncode,'FAILED')
+    retry = (transfer == 'HTTP_ERROR' and http in ('408','500','502','503','504')
+             or (http in ('UNAVAILABLE','200') and transfer in
+                 ('RESOLVE_FAILED','CONNECT_FAILED','INCOMPLETE','TIMED_OUT','RECEIVE_FAILED')))
+    return {'http':http,'transfer':transfer}, retry
+
+
+def download_firefox(path, attempts):
+    # A failed GET may be repeated once before installation. Never retry bad bytes,
+    # an unexpected destination/status, or any install or browser operation.
+    for index in range(2):
+        try:
+            with path.open('xb') as payload:
+                observation, retry = archive_download_attempt(payload)
+        except FileExistsError:
+            raise common.Stop('FIREFOX_ARCHIVE_MISMATCH') from None
+        attempts.append(observation)
+        if observation == {'http':'200','transfer':'RETURNED'}:
+            return archive_identity(path)
+        if not retry or index:
+            break
+        path.unlink()
+        time.sleep(1)
+    raise common.Stop('FIREFOX_DOWNLOAD_UNAVAILABLE')
+
+
+def require_installed_firefox():
     current=common.run(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}','firefox'],
                        'FIREFOX_EXISTING_PACKAGE_UNAVAILABLE',output=True)
     common.need(current==('ii |'+firefox_runtime.EXPECTED_VERSION+'|arm64').encode(),
                 'FIREFOX_EXISTING_PACKAGE_MISMATCH')
+
+
+def reinstall_guard(package, version, architecture, digest, witness, uid, gid):
+    # APT v1 passes one archive path per line while it holds the package-manager lock.
+    # A skipped transaction invokes no unpack hook. Create the witness as the runner.
+    query = shlex.join(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}',package])
+    record = shlex.join(['/usr/bin/setpriv','--reuid',str(uid),'--regid',str(gid),'--clear-groups',
+                         '--no-new-privs','--','/usr/bin/mkdir','-m','0700','--',str(witness)])
+    expected = shlex.quote('ii |' + version + '|' + architecture)
+    expected_hash = shlex.quote(digest + '  -')
+    return ('set -eu; IFS= read -r archive; if IFS= read -r extra; then exit 1; fi; '
+            f'test "$({query})" = {expected}; '
+            f'test "$(/usr/bin/sha256sum < "$archive")" = {expected_hash}; exec {record}')
+
+
+def reinstall_existing_firefox(deb):
+    witness = deb.parent / 'firefox-reinstall-selected'
+    common.need(not os.path.lexists(witness), 'FIREFOX_INSTALL_UNAVAILABLE')
+    hook = reinstall_guard('firefox',firefox_runtime.EXPECTED_VERSION,'arm64',FIREFOX_DEB_SHA,
+                           witness,os.geteuid(), os.getegid())
+    require_installed_firefox()
+    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--reinstall',
+                '--only-upgrade','--no-remove','--no-install-recommends','-o','DPkg::Pre-Install-Pkgs::='+hook,
+                'install',str(deb)], 'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
+    require_installed_firefox()
+    try:
+        info = witness.lstat()
+        common.need(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode)==0o700
+                    and info.st_uid==os.geteuid() and info.st_gid==os.getegid(),'FIREFOX_INSTALL_UNAVAILABLE')
+    except OSError:
+        raise common.Stop('FIREFOX_INSTALL_UNAVAILABLE') from None
+
+
+def install_pinned_firefox(work, attempts=None):
+    require_installed_firefox()
     deb=work/'firefox-arm64.deb'
     common.need(not os.path.lexists(deb),'FIREFOX_ARCHIVE_MISMATCH')
-    common.run(['/usr/bin/curl','--fail','--silent','--noproxy','*','--proto','=https','--max-time','300',
-                '--max-filesize',str(FIREFOX_DEB_SIZE),'--output',str(deb),FIREFOX_DEB_URL],
-               'FIREFOX_DOWNLOAD_UNAVAILABLE',timeout=310)
-    identity=archive_identity(deb)
+    identity=download_firefox(deb, [] if attempts is None else attempts)
     for field,expected in (('Package','firefox'),('Version',firefox_runtime.EXPECTED_VERSION),('Architecture','arm64')):
         got=common.run(['/usr/bin/dpkg-deb','-f',str(deb),field],'FIREFOX_ARCHIVE_MISMATCH',output=True)
         common.need(got==expected.encode()+b'\n','FIREFOX_ARCHIVE_MISMATCH')
@@ -587,11 +662,9 @@ def install_pinned_firefox(work):
     common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
     common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
                'APT_UNAVAILABLE',privileged=True,timeout=420)
-    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--reinstall',
-                '--no-install-recommends','install',str(deb)],
-               'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
+    reinstall_existing_firefox(deb)
     common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
-                'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
+                'install','xvfb','xauth','x11-utils','xdotool','wmctrl','openbox','python3-gi','gir1.2-atspi-2.0',
                 'at-spi2-core','dbus-x11','iproute2','libx11-6','libxres1'],'APT_UNAVAILABLE',privileged=True,timeout=600)
     common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
     try:final=extracted.lstat()
@@ -770,6 +843,14 @@ def settle_trace_custody(facts,session_terminal,scope_joined,scope_rechecked,bro
     if not good:session.pop('pointerSettlementTrace',None)
 
 
+def preview_trigger(args, env):
+    return (args == ['--run-owned'] and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('GITHUB_REPOSITORY') == 'Ejupi-Labs/kareero-browser-extension'
+            and env.get('GITHUB_EVENT_NAME') == 'push' and env.get('GITHUB_RUN_ATTEMPT') == '1'
+            and env.get('GITHUB_REF') == 'refs/heads/verify/firefox-listing-preview'
+            and re.fullmatch(r'[0-9a-f]{40}', env.get('GITHUB_SHA','')) is not None)
+
+
 def main(args):
     import grp
     import pwd
@@ -786,12 +867,8 @@ def main(args):
     host_network_before=None;session_terminal=scope_joined=scope_rechecked=browser_closed=fixture_closed=False
     scope_binding=deferred_failure=None
     try:
-        common.need(args==['--run-owned'] and sys.platform=='linux' and platform.machine() in ('aarch64','arm64')
-            and os.geteuid()>0 and os.environ.get('GITHUB_ACTIONS')=='true'
-            and os.environ.get('GITHUB_REPOSITORY')=='Ejupi-Labs/kareero-browser-extension'
-            and os.environ.get('GITHUB_EVENT_NAME')=='push'
-            and os.environ.get('GITHUB_REF')=='refs/heads/verify/firefox-listing-preview'
-            and re.fullmatch(r'[0-9a-f]{40}',os.environ.get('GITHUB_SHA','')) is not None,'HOST_SCOPE_UNAVAILABLE')
+        common.need(sys.platform=='linux' and platform.machine() in ('aarch64','arm64') and os.geteuid()>0
+                    and preview_trigger(args, os.environ), 'HOST_SCOPE_UNAVAILABLE')
         head=common.run(['/usr/bin/git','-C',str(BASE),'rev-parse','HEAD'],'HOST_SOURCE_UNAVAILABLE',output=True).strip()
         clean=common.run(['/usr/bin/git','-C',str(BASE),'status','--porcelain','--untracked-files=all'],
                          'HOST_SOURCE_UNAVAILABLE',output=True)
@@ -803,7 +880,8 @@ def main(args):
         work_identity=(work.stat().st_dev,work.stat().st_ino)
         facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
         facts['stage']='FIREFOX_PACKAGE'
-        archive_binary_sha=install_pinned_firefox(work);facts['firefoxArchive']='EXACT_DEB_REINSTALLED'
+        facts['archiveRequests']=[]
+        archive_binary_sha=install_pinned_firefox(work,facts['archiveRequests']);facts['firefoxArchive']='EXACT_DEB_REINSTALLED'
         binary=os.path.realpath('/usr/lib/firefox/firefox')
         package=inspect_bound_package(facts,binary)
         common.need(type(package.get('version')) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,80}',package['version'])

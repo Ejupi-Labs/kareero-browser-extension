@@ -573,6 +573,15 @@ def primary_action(name):
     return name == identity.EXTENSION_NAME
 
 
+def panel_action_name(name, *, hovered=False):
+    if type(name) is not str or len(name) > 512:
+        return False
+    label = ' '.join(name.split())
+    title = identity.EXTENSION_NAME
+    return (label == title + ' Permission needed to read and change data'
+            or (hovered and label == title + ' Run for this visit only'))
+
+
 def picker_location_owned(captured, selected, dialog, ancestors, window, foreground, transient):
     return (captured is not None and selected == captured and window == foreground
             and transient is True and any(parent is dialog or parent == dialog for parent in ancestors))
@@ -2263,27 +2272,39 @@ class Driver:
              and self.bound_window()==window,'POINTER_PANEL_SCOPE_UNAVAILABLE')
         return panel
 
-    def find_primary_in_panel(self, panel):
-        roles={self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
+    def find_primary_in_panel(self, panel, hovered_action=None):
+        roles = {self.ax.Role.PUSH_BUTTON,self.ax.Role.PUSH_BUTTON_MENU,self.ax.Role.MENU_ITEM,self.ax.Role.TOGGLE_BUTTON}
         try:
-            found=[node for node in self.panel_walk(panel) if node!=panel and self.shown(node)
-                   and node.get_role() in roles and node.get_name()==identity.EXTENSION_NAME]
+            candidates = []
+            for node in self.panel_walk(panel):
+                if node == panel:
+                    continue
+                attrs = node.get_attributes()
+                need(type(attrs) is dict, 'POINTER_PANEL_TREE_UNAVAILABLE')
+                # Conflicting same-ID or same-named controls cannot disambiguate each other.
+                if (attrs.get('id') == 'listing-preview_kareero_org-BAP'
+                        or (node.get_role() in roles and self.shown(node) and panel_action_name(node.get_name(), hovered=True))):
+                    candidates.append(node)
+            need(candidates, 'POINTER_PRIMARY_NOT_FOUND')
+            need(len(candidates) == 1, 'POINTER_PRIMARY_AMBIGUOUS')
+            action = candidates[0]
+            need(action.get_role() == self.ax.Role.PUSH_BUTTON and self.shown(action)
+                 and panel_action_name(action.get_name(), hovered=action == hovered_action),
+                 'POINTER_PRIMARY_NOT_FOUND')
+            return action
         except Stop:raise
         except Exception:raise Stop('POINTER_PANEL_TREE_UNAVAILABLE') from None
-        need(len(found)>0,'POINTER_PRIMARY_NOT_FOUND')
-        need(len(found)==1,'POINTER_PRIMARY_AMBIGUOUS')
-        return found[0]
 
-    def pointer_target(self, kind, bound=None):
+    def pointer_target(self, kind, bound=None, *, hovered_action=None):
         try:
             self.assert_pointer_listing()
-            result=self._pointer_target(kind,bound)
+            result=self._pointer_target(kind,bound,hovered_action=hovered_action)
             self.assert_pointer_listing()
             return result
         except Stop:raise
         except Exception:raise Stop('POINTER_AX_UNAVAILABLE') from None
 
-    def _pointer_target(self, kind, bound=None):
+    def _pointer_target(self, kind, bound=None, *, hovered_action=None):
         """Find one visible owned target and its native-accessible hit."""
         window=self.bound_window();need(window==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         if kind in ('EXTENSIONS','PRIMARY'):
@@ -2293,9 +2314,9 @@ class Driver:
                 need(len(found)==1,'POINTER_TARGET_UNAVAILABLE');node=found[0];panel=None
             else:
                 panel=self.find_primary_panel(window)
-                node=self.find_primary_in_panel(panel)
+                node=self.find_primary_in_panel(panel,hovered_action)
             need(self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
-            if kind=='PRIMARY':need(primary_action(node.get_name()),'POINTER_TARGET_UNAVAILABLE')
+            if kind=='PRIMARY':need(panel_action_name(node.get_name(),hovered=node==hovered_action),'POINTER_TARGET_UNAVAILABLE')
             self.chrome_source(node,kind=='PRIMARY')
         elif kind=='READ':
             need(bound is not None and bound[1]==window and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -2350,8 +2371,8 @@ class Driver:
             index=path.index(hit);need(index<current_index,'POINTER_AX_UNAVAILABLE')
             current=hit;current_index=index
 
-    def rebind_pointer_snapshot(self, kind, bound, snapshot, expected_panel):
-        current=self.pointer_target(kind,bound)
+    def rebind_pointer_snapshot(self, kind, bound, snapshot, expected_panel, *, hovered_action=None):
+        current=self.pointer_target(kind,bound,hovered_action=hovered_action)
         if kind=='PRIMARY' and expected_panel is not None:
             need(getattr(self,'_last_primary_panel',None)==expected_panel,'POINTER_PANEL_CHANGED')
         need(current==snapshot,'POINTER_TARGET_UNAVAILABLE')
@@ -2399,14 +2420,16 @@ class Driver:
                     need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
                 native_pointer.after_move(x,y,path)
-                self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
+                # Firefox may switch this same button to its visit-only instruction on hover.
+                self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel,
+                                             hovered_action=node if kind=='PRIMARY' else None)
                 need(self.bound_profile_uuid()==self.expected_uuid,'PROFILE_UUID_UNAVAILABLE')
                 need(checked_xpi(self.scope['xpiPath'])==self.xpi_signature,'XPI_UNAVAILABLE')
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
                 self.assert_pointer_listing()
                 native_pointer.after_move(x,y,path)
                 if kind=='PRIMARY':
-                    self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
+                    self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel,hovered_action=node)
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
                 native_pointer.after_move(x,y,path)
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')

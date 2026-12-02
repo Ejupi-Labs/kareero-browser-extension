@@ -48,7 +48,7 @@ class Node:
 
 
 def primary_button():
-    return Node('button', NAME, id='listing-preview_kareero_org-BAP',
+    return Node('button', NAME + ' Permission needed to read and change data', id='listing-preview_kareero_org-BAP',
                 **{'class': 'webextension-browser-action unified-extensions-item-action-button'})
 
 
@@ -68,6 +68,85 @@ class PanelActionTests(unittest.TestCase):
         self.driver.shown = lambda node: True
         self.panel = self.root.add(Node('panel', id='unified-extensions-panel'))
         self.button = self.panel.add(primary_button())
+
+    def test_site_message_uses_the_entire_composite_name(self):
+        self.button.name = NAME + '\nPermission needed to read and change data'
+        self.assertIs(self.driver.find_primary_in_panel(self.panel),self.button)
+        for label in (NAME, 'Open menu for ' + NAME, NAME + ' Run for this visit only',
+                      NAME + ' Can always read and change data on this site',
+                      NAME + ' Permission needed to read and change data elsewhere',
+                      'Another ' + self.button.name):
+            with self.subTest(label=label):
+                self.button.name = label
+                with self.assertRaisesRegex(journey.Stop,'POINTER_PRIMARY_NOT_FOUND'):
+                    self.driver.find_primary_in_panel(self.panel)
+
+    def test_same_id_requires_the_measured_button_role_and_source_classes(self):
+        self.button.role='menuitem'
+        with self.assertRaisesRegex(journey.Stop,'POINTER_PRIMARY_NOT_FOUND'):
+            self.driver.find_primary_in_panel(self.panel)
+        self.button.role='button'
+        for classes in ('webextension-browser-action', 'unified-extensions-item-action-button',
+                        'webextension-browser-action unified-extensions-item-action-button unified-extensions-item-menu-button'):
+            with self.subTest(classes=classes):
+                self.button.attrs['class']=classes
+                with self.assertRaisesRegex(journey.Stop,'TOOLBAR_SOURCE_MARKER_UNAVAILABLE'):
+                    self.driver.wait_for_panel_action('window')
+        self.button.attrs['id']='other-BAP'
+        self.button.attrs['class']='webextension-browser-action unified-extensions-item-action-button'
+        with self.assertRaisesRegex(journey.Stop,'TOOLBAR_SOURCE_MARKER_UNAVAILABLE'):
+            self.driver.wait_for_panel_action('window')
+
+    def test_wrong_id_same_name_or_same_id_wrong_site_is_ambiguous(self):
+        original=self.button.name
+        for other in (Node('button', original, id='other-BAP'),
+                      Node('button', 'Other site state', id=self.button.attrs['id'])):
+            with self.subTest(other=other.name):
+                self.panel.add(other)
+                with self.assertRaisesRegex(journey.Stop,'POINTER_PRIMARY_AMBIGUOUS'):
+                    self.driver.find_primary_in_panel(self.panel)
+                self.panel.children.remove(other)
+
+    def test_hover_message_is_limited_to_the_button_already_under_the_verified_pointer(self):
+        button=self.driver.find_primary_in_panel(self.panel)
+        button.name=NAME + ' Run for this visit only'
+        with self.assertRaisesRegex(journey.Stop,'POINTER_PRIMARY_NOT_FOUND'):
+            self.driver.find_primary_in_panel(self.panel, object())
+        self.assertIs(self.driver.find_primary_in_panel(self.panel,button),button)
+        button.name=NAME + ' Can read and change data for this visit'
+        with self.assertRaisesRegex(journey.Stop,'POINTER_PRIMARY_NOT_FOUND'):
+            self.driver.find_primary_in_panel(self.panel,button)
+
+    def test_final_click_survives_only_the_owned_buttons_documented_hover_name(self):
+        d=self.driver
+        d.expected_window,d.expected_uuid,d.xpi_signature='window','uuid','xpi'
+        d.scope={'xpiPath':'xpi','profileDir':'profile','display':':83','binaryPath':'firefox'}
+        d.pid,d.start=123,'bound-start'
+        d.bound_profile_uuid=lambda: 'uuid'
+        d.assert_pointer_listing=Mock()
+        def target(kind, bound, *, hovered_action=None):
+            self.assertEqual(kind,'PRIMARY')
+            action = d.find_primary_in_panel(self.panel,hovered_action)
+            d.chrome_source(action,True)
+            d._last_primary_panel=self.panel
+            return action,'window',(1,2,4,4),(0,0,20,20),(self.panel,),(3,4)
+        d.pointer_target=target
+        for state in ('Run for this visit only','Permission needed to read and change data','Can always read and change data on this site'):
+            with self.subTest(state=state):
+                self.button.name=NAME+' Permission needed to read and change data'
+                panel_action=d.wait_for_panel_action('window')
+                gate=Mock()
+                gate.before_move.return_value=((9,42),(3,4))
+                gate.after_move.side_effect=lambda *args: setattr(self.button,'name',NAME+' '+state)
+                allowed=state != 'Can always read and change data on this site'
+                with patch.object(journey,'checked_xpi',return_value='xpi'), \
+                     patch.object(journey,'NativePointer',return_value=nullcontext(gate)), patch.object(journey,'native') as native:
+                    with (nullcontext() if allowed else self.assertRaises(journey.Stop)):
+                        d.pointer_click('PRIMARY',panel_action=panel_action,deadline=d.expires)
+                    if allowed:
+                        native.assert_called_once_with(['click','1'])
+                    else:
+                        native.assert_not_called()
 
     def test_selected_button_belongs_to_the_actual_panel_and_not_the_page_or_gear(self):
         self.root.add(primary_button())
@@ -152,7 +231,7 @@ class PanelActionTests(unittest.TestCase):
                 d.bound_profile_uuid = lambda: 'uuid'
                 d.assert_pointer_listing = Mock()
                 hits = []
-                def target(kind, bound):
+                def target(kind, bound, *, hovered_action=None):
                     at_last = len(hits) == 2
                     d._last_primary_panel = object() if drift == 'initial-panel' or (at_last and drift == 'last-panel') else self.panel
                     action = object() if drift == 'initial-button' or (at_last and drift == 'last-button') else self.button
@@ -260,7 +339,7 @@ class PanelActionTests(unittest.TestCase):
                 d.bound_window = bound_window
                 snapshot = (self.button, '42', (1, 2, 4, 4), (0, 0, 20, 20), (self.button,), (3, 4))
 
-                def target(kind, bound):
+                def target(kind, bound, *, hovered_action=None):
                     d._last_primary_panel = self.panel
                     if change == 'expired-before-move':
                         clock[0] = 8.0

@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   firefox:
+    if: github.run_attempt == 1
     name: ARM64 scoped Firefox
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
