@@ -372,6 +372,12 @@ class NativePointer:
         px,py,child=self.pointer()
         need((px,py)==(x,y) and child==path[0],'POINTER_HIT_UNAVAILABLE')
 
+    def confirm_receiver(self, x, y, path):
+        """Sample the already verified native receiver without reopening the AX tree."""
+        need(self.raw_path(x, y) == path, 'POINTER_XRES_PATH_CHANGED')
+        px, py, child = self.pointer()
+        need(bool(path) and (px, py, child) == (x, y, path[0]), 'POINTER_HIT_UNAVAILABLE')
+
 
 def checked_xpi(path):
     try:
@@ -2403,6 +2409,8 @@ class Driver:
                     self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
                 native_pointer.after_move(x,y,path)
+                need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+                native_pointer.confirm_receiver(x,y,path)
                 if deadline is not None:
                     need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 native(['click','1'])

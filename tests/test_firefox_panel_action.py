@@ -218,14 +218,14 @@ class PanelActionTests(unittest.TestCase):
                 d.await_value.assert_not_called()
 
     def test_native_coordinate_and_receiver_remain_bound_after_the_final_accessible_rejoin(self):
-        for change in ('coordinate', 'receiver', 'expired', 'expired-on-last-native', 'expired-before-move', 'stable'):
+        for change in ('coordinate', 'receiver', 'expired', 'expired-on-last-native', 'expired-before-move',
+                       'foreground-on-last-native', 'receiver-on-final-foreground', 'coordinate-on-final-foreground', 'stable'):
             with self.subTest(change=change):
                 d = self.driver
                 d.expected_window, d.expected_uuid, d.popup_uri = '42', 'uuid', 'extension'
                 d.pid, d.start, d.xpi_signature = 99, 'start', 'xpi'
                 d.scope = dict(display='display', profileDir='profile', binaryPath='firefox', xpiPath='xpi')
                 d.documents = lambda _uri: []
-                d.bound_window = lambda: '42'
                 d.bound_profile_uuid = lambda: 'uuid'
                 d.assert_pointer_listing = Mock()
                 d.find_primary_panel = lambda _: self.panel
@@ -234,6 +234,7 @@ class PanelActionTests(unittest.TestCase):
                 d.popup = lambda: 'exact popup'
                 path = (9, 42, 63)
                 point, clock, current_path, moves = [(3, 4)], [0.0], [path], []
+                foreground = ['42']
                 gate = journey.NativePointer.__new__(journey.NativePointer)
                 gate.window, gate.diagnostic = 42, None
                 gate.pointer = lambda: (*point[0], current_path[0][0])
@@ -242,10 +243,21 @@ class PanelActionTests(unittest.TestCase):
                 real_after_move = gate.after_move
                 def after_move(*args):
                     real_after_move(*args)
-                    if change == 'expired-on-last-native' and second_native_check.call_count == 3:
-                        clock[0] = 8.0
+                    if second_native_check.call_count == 3:
+                        if change == 'expired-on-last-native':
+                            clock[0] = 8.0
+                        elif change == 'foreground-on-last-native':
+                            foreground[0] = '84'
                 second_native_check = Mock(side_effect=after_move)
                 gate.after_move = second_native_check
+                def bound_window():
+                    if second_native_check.call_count == 3:
+                        if change == 'receiver-on-final-foreground':
+                            current_path[0] = (9, 42, 64)
+                        elif change == 'coordinate-on-final-foreground':
+                            point[0] = (2, 4)
+                    return foreground[0]
+                d.bound_window = bound_window
                 snapshot = (self.button, '42', (1, 2, 4, 4), (0, 0, 20, 20), (self.button,), (3, 4))
 
                 def target(kind, bound):
