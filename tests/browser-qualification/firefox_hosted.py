@@ -234,7 +234,7 @@ def project_pointer_menu(value,stage,reason,progress):
 PANEL_ACTION_FAILURES = {
     'POINTER_PANEL_TREE_UNAVAILABLE', 'POINTER_PANEL_NOT_FOUND', 'POINTER_PANEL_AMBIGUOUS',
     'POINTER_PANEL_SCOPE_UNAVAILABLE', 'POINTER_PANEL_CHANGED',
-    'POINTER_PRIMARY_NOT_FOUND', 'POINTER_PRIMARY_AMBIGUOUS',
+    'POINTER_PRIMARY_NOT_FOUND', 'POINTER_PRIMARY_AMBIGUOUS', 'POINTER_PANEL_ACTION_TIMEOUT',
 }
 
 DRIVER_REASONS.update(PANEL_ACTION_FAILURES)
@@ -502,8 +502,8 @@ PINS={
     'firefox-cgroup-launch.sh': '2bbe99c9be3a657e2fa45be666409d269349556f71fe3ffdf64699d2af41f4ff',
     'firefox-browser-namespace.sh': 'b815218ed40bfc3d7171ebc1ced576bfac961a1f7888e6a9d92f9d8903c81251',
     'firefox-dbus-daemon.sh': 'e77924a2ea8e6e177c3472bedec5a9a46560f5cf54d1a4fa0dbb3beed980dd7f',
-    'firefox_session.py': 'c12919ecd5af215401980eb5f09b92c3deb1ee8fa43a0b4576a1326d7821c291',
-    'firefox-journey.py': 'b8b59257ac0953691d78c553cb1aa4a156d8c330a4343bb163e40b05e32fa0db',
+    'firefox_session.py': '2374f35000a643b357e002584198ed365ec02265c1983ec03a12347f0836ee7d',
+    'firefox-journey.py': '8c40991e05a5cffba2e53ef59b8c0ee510144a6c211a5089274ac960f6f77fa5',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': '60237ebf22ca8b37414e63137582356ae6f4ab7c9e75706cacce3e8127b103e9',

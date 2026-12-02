@@ -140,6 +140,8 @@ class NativePointer:
             lib.XConnectionNumber.argtypes=[P];lib.XConnectionNumber.restype=I
             lib.XTranslateCoordinates.argtypes=[P,W,W,I,I,ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(W)];lib.XTranslateCoordinates.restype=I
             lib.XQueryPointer.argtypes=[P,W,ctypes.POINTER(W),ctypes.POINTER(W),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(I),ctypes.POINTER(ctypes.c_uint)];lib.XQueryPointer.restype=I
+            lib.XQueryTree.argtypes=[P,W,ctypes.POINTER(W),ctypes.POINTER(W),ctypes.POINTER(ctypes.POINTER(W)),ctypes.POINTER(ctypes.c_uint)];lib.XQueryTree.restype=I
+            lib.XGetTransientForHint.argtypes=[P,W,ctypes.POINTER(W)];lib.XGetTransientForHint.restype=I
             lib.XSync.argtypes=[P,I];lib.XSync.restype=I
             lib.XCloseDisplay.argtypes=[P];lib.XCloseDisplay.restype=I
             lib.XFree.argtypes=[P];lib.XFree.restype=I
@@ -194,7 +196,7 @@ class NativePointer:
         except Stop:raise
         except Exception:raise Stop('POINTER_XRES_NAMESPACE_UNAVAILABLE') from None
 
-    def verify_owners(self, path):
+    def verify_owners(self, path, *, transient=False):
         diag=getattr(self,'diagnostic',None)
         try:
             need(process_start(self.pid,self.binary,self.profile)==self.start,'FIREFOX_IDENTITY_CHANGED')
@@ -234,7 +236,8 @@ class NativePointer:
                     return matches[0]
                 finally:
                     if bool(clients):self.lib.XFree(ctypes.cast(clients,P))
-            owned=path[path.index(self.window):]
+            # An override-redirect popup and the main Firefox client are siblings.
+            owned=(self.window, *path) if transient else path[path.index(self.window):]
             for xid in owned:
                 need(process_start(self.pid,self.binary,self.profile)==self.start,'FIREFOX_IDENTITY_CHANGED')
                 need(self.server_identity()==peer,'POINTER_XRES_NAMESPACE_UNAVAILABLE')
@@ -287,12 +290,61 @@ class NativePointer:
         if diag is not None:
             diag['topology']=('NO_LEAF' if not path else 'CLIENT_LEAF' if path[-1]==self.window
                               else 'CLIENT_WITH_DEEPER_LEAF' if self.window in path else 'OUTSIDE_OR_FOREIGN')
-        need(bool(path) and self.window in path,'POINTER_HIT_UNAVAILABLE')
-        self.verify_owners(path)
+        need(bool(path),'POINTER_HIT_UNAVAILABLE')
+        transient = self.window not in path
+        if transient:
+            self.check_transient(path[0])
+            self.verify_owners(path, transient=True)
+            self.check_transient(path[0])
+        else:
+            frame_hit = getattr(self, 'frame_hit', None)
+            if frame_hit is not None:
+                frame_hit()
+            self.verify_owners(path)
         if self.raw_path(x,y)!=path:
             if diag is not None:diag['xres']='PATH_CHANGED'
             raise Stop('POINTER_XRES_PATH_CHANGED')
         return path
+
+    def check_transient(self, xid):
+        bounds = getattr(self, 'popup_bounds', None)
+        need(bounds is not None, 'POINTER_HIT_UNAVAILABLE')
+        window = str(xid)
+        candidates = self.root_transients()
+        need(xid in candidates, 'POINTER_HIT_UNAVAILABLE')
+        popup_types = (frozenset({'_NET_WM_WINDOW_TYPE_UTILITY'}),
+                       frozenset({'_NET_WM_WINDOW_TYPE_POPUP_MENU'}))
+        need(chooser_atom_property(window, '_NET_WM_WINDOW_TYPE') in popup_types,
+             'POINTER_HIT_UNAVAILABLE')
+        rect = bounds()
+        need(address_client_geometry(window) == rect, 'POINTER_HIT_UNAVAILABLE')
+        for sibling in candidates - {xid}:
+            need(address_client_geometry(str(sibling), allow_unmapped=True) != rect,
+                 'POINTER_HIT_UNAVAILABLE')
+
+    def root_transients(self):
+        """Root children declaring the exact main window as their transient parent."""
+        xid = ctypes.c_ulong
+        root, parent, children, count = xid(), xid(), ctypes.POINTER(xid)(), ctypes.c_uint()
+        self.error = False
+        ok = self.lib.XQueryTree(self.display, self.root, ctypes.byref(root), ctypes.byref(parent),
+                                 ctypes.byref(children), ctypes.byref(count))
+        try:
+            self.lib.XSync(self.display, 0)
+            need(ok and not self.error and root.value == self.root and parent.value == 0
+                 and 0 < count.value <= 256 and bool(children), 'POINTER_NATIVE_UNAVAILABLE')
+            candidates = set()
+            for index in range(count.value):
+                owner = xid()
+                found = self.lib.XGetTransientForHint(self.display, children[index], ctypes.byref(owner))
+                if found and owner.value == self.window:
+                    candidates.add(children[index])
+            self.lib.XSync(self.display, 0)
+            need(not self.error, 'POINTER_NATIVE_UNAVAILABLE')
+            return candidates
+        finally:
+            if bool(children):
+                self.lib.XFree(ctypes.cast(children, ctypes.c_void_p))
 
     def pointer(self):
         I,W=ctypes.c_int,ctypes.c_ulong;root,child=W(),W();rx,ry,wx,wy=I(),I(),I(),I();mask=ctypes.c_uint();self.error=False
@@ -422,7 +474,7 @@ def address_geometry(client, frame, target, toolbar, extents=None):
     return inside(target, toolbar) and inside(toolbar, client)
 
 
-def address_client_geometry(window):
+def address_client_geometry(window, *, allow_unmapped=False):
     """Parse bounded C-locale client geometry without retaining the window title."""
     need(type(window) is str and window.isascii() and window.isdecimal() and int(window) > 0,
          'ADDRESS_GEOMETRY_UNAVAILABLE')
@@ -443,6 +495,8 @@ def address_client_geometry(window):
         values.append(int(hits[0]))
     x, y, width, height, border = values
     visibility = re.findall(r'^\s*Map State:\s*(\S+)\s*$', output, re.MULTILINE)
+    if allow_unmapped and visibility in (['IsUnMapped'], ['IsUnviewable']):
+        return None
     # xwininfo's absolute corner includes the client border; dimensions do not.
     need(len(visibility) == 1 and visibility[0] == 'IsViewable' and 0 <= border <= 256
          and 0 <= x + border <= 8192 and 0 <= y + border <= 8192
@@ -2235,7 +2289,7 @@ class Driver:
                 panel=self.find_primary_panel(window)
                 node=self.find_primary_in_panel(panel)
             need(self.document_ancestor(node) is None and self.matches_window(node,window),'POINTER_TARGET_UNAVAILABLE')
-            if kind=='PRIMARY':need(primary_action(node.get_name()) and self.chrome_panel(node),'POINTER_TARGET_UNAVAILABLE')
+            if kind=='PRIMARY':need(primary_action(node.get_name()),'POINTER_TARGET_UNAVAILABLE')
             self.chrome_source(node,kind=='PRIMARY')
         elif kind=='READ':
             need(bound is not None and bound[1]==window and self.popup()==bound,'POPUP_DOCUMENT_FOCUS_UNAVAILABLE')
@@ -2257,6 +2311,10 @@ class Driver:
             elif client[0]<=box[0] and client[1]<=box[1] and box[0]+box[2]<=client[0]+client[2] and box[1]+box[3]<=client[1]+client[3]:diag['box']='CONTAINED'
             else:diag['box']='OUTSIDE'
         x,y,w,h=box;cx,cy,cw,ch=client
+        popup_owner = panel if kind == 'PRIMARY' else bound[0] if kind == 'READ' else None
+        if popup_owner is not None:
+            region = self.rect(popup_owner)
+            cx,cy,cw,ch = region.x,region.y,region.width,region.height
         need(w>=4 and h>=4 and cx<=x and cy<=y and x+w<=cx+cw and y+h<=cy+ch,'POINTER_HIT_UNAVAILABLE')
         if diag is not None:diag['phase']='AX_HIT'
         point=(x+w//2,y+h//2)
@@ -2269,7 +2327,15 @@ class Driver:
             count=parent.get_child_count();need(type(count) is int and 0<=count<=512 and sum(1 for i in range(count) if parent.get_child_at_index(i)==entry)==1,'POINTER_AX_UNAVAILABLE')
         need(frame is not None and self.matches_window(frame,window) and hasattr(self.ax,'Component'),'POINTER_AX_UNAVAILABLE')
         if kind=='PRIMARY':need(panel in path and path.count(panel)==1,'POINTER_PANEL_SCOPE_UNAVAILABLE')
-        current=frame;current_index=len(path)-1
+        self.require_accessible_hit(node,path,popup_owner if popup_owner is not None else frame,point)
+        need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+        if kind=='PRIMARY':
+            self._last_primary_panel=panel
+        return (node,window,box,client,tuple(path),point)
+
+    def require_accessible_hit(self,node,path,current,point):
+        need(current in path,'POINTER_AX_UNAVAILABLE')
+        current_index=path.index(current)
         while current != node:
             interface=current.get_component_iface();need(interface is not None,'POINTER_AX_UNAVAILABLE')
             try:hit=self.ax.Component.get_accessible_at_point(interface,point[0],point[1],self.ax.CoordType.SCREEN)
@@ -2277,10 +2343,6 @@ class Driver:
             need(hit is not None and hit in path,'POINTER_AX_UNAVAILABLE')
             index=path.index(hit);need(index<current_index,'POINTER_AX_UNAVAILABLE')
             current=hit;current_index=index
-        need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
-        if kind=='PRIMARY':
-            self._last_primary_panel=panel
-        return (node,window,box,client,tuple(path),point)
 
     def rebind_pointer_snapshot(self, kind, bound, snapshot, expected_panel):
         current=self.pointer_target(kind,bound)
@@ -2288,13 +2350,14 @@ class Driver:
             need(getattr(self,'_last_primary_panel',None)==expected_panel,'POINTER_PANEL_CHANGED')
         need(current==snapshot,'POINTER_TARGET_UNAVAILABLE')
 
-    def pointer_click(self, kind, bound=None, *, panel_action=None):
+    def pointer_click(self, kind, bound=None, *, panel_action=None, deadline=None):
         diagnostic={'phase':'TARGET_BOX','box':'UNAVAILABLE','point':'UNAVAILABLE','mask':'UNAVAILABLE','topology':'UNAVAILABLE','xres':'UNAVAILABLE'} if kind=='EXTENSIONS' else None
         self._pointer_gate_diagnostic=diagnostic;self._pointer_gate_target=None;self._pointer_gate_geometry=None;published=False
         try:
             expected_panel = None
             if kind == 'PRIMARY':
                 need(panel_action is not None, 'POINTER_PANEL_SCOPE_UNAVAILABLE')
+                need(deadline is not None and time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 expected_panel, expected_action = panel_action
             snapshot=self.pointer_target(kind,bound)
             if kind == 'PRIMARY':
@@ -2306,6 +2369,13 @@ class Driver:
             if diagnostic is not None:diagnostic['phase']='NATIVE_OPEN'
             with NativePointer(self.scope['display'],window,self.pid,self.scope['binaryPath'],self.scope['profileDir'],self.start) as native_pointer:
                 native_pointer.diagnostic=diagnostic
+                owner = expected_panel if kind == 'PRIMARY' else bound[0] if kind == 'READ' else None
+                if owner is not None:
+                    def popup_bounds():
+                        rect = self.rect(owner)
+                        return rect.x, rect.y, rect.width, rect.height
+                    native_pointer.popup_bounds = popup_bounds
+                    native_pointer.frame_hit = lambda: self.require_accessible_hit(node,ancestors,ancestors[-1],(x,y))
                 path,position=native_pointer.before_move(x,y)
                 self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
                 if diagnostic is not None:
@@ -2319,6 +2389,8 @@ class Driver:
                     path,position=native_pointer.before_move(x,y,path)
                     self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
                 self.mark_pointer_progress(kind+'_BOUND')
+                if deadline is not None:
+                    need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 if position != (x,y):native(['mousemove','--sync',str(x),str(y)])
                 native_pointer.after_move(x,y,path)
                 self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
@@ -2330,6 +2402,9 @@ class Driver:
                 if kind=='PRIMARY':
                     self.rebind_pointer_snapshot(kind,bound,snapshot,expected_panel)
                 need(self.bound_window()==window,'FOREGROUND_FIREFOX_CHANGED')
+                native_pointer.after_move(x,y,path)
+                if deadline is not None:
+                    need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 native(['click','1'])
             self.mark_pointer_progress(kind+'_CLICK_RETURNED')
         except Stop as exc:
@@ -2345,12 +2420,16 @@ class Driver:
         callback=getattr(self,'pointer_progress',None)
         if callback is not None:callback(value)
 
-    def wait_for_panel_action(self, window):
+    def wait_for_panel_action(self, window, deadline=None):
         """Wait for Firefox to expose the named action after one Extensions click."""
-        deadline = min(self.expires, time.monotonic() + 8)
+        if deadline is None:
+            deadline = min(self.expires, time.monotonic() + 8)
         first_panel = None
         while True:
+            need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
             need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+            self.assert_pointer_listing()
+            need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
             try:
                 panel = self.find_primary_panel(window)
                 if first_panel is None:
@@ -2359,6 +2438,7 @@ class Driver:
                 action = self.find_primary_in_panel(panel)
                 self.chrome_source(action, True)
                 need(self.bound_window() == window, 'FOREGROUND_FIREFOX_CHANGED')
+                need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
                 return panel, action
             except Stop as exc:
                 if str(exc) not in ('POINTER_PANEL_NOT_FOUND', 'POINTER_PRIMARY_NOT_FOUND'):
@@ -2366,7 +2446,7 @@ class Driver:
                 if first_panel is not None and str(exc) == 'POINTER_PANEL_NOT_FOUND':
                     raise Stop('POINTER_PANEL_CHANGED') from None
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= .15:
                     raise
                 time.sleep(min(.15, remaining))
 
@@ -2377,8 +2457,10 @@ class Driver:
         need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
         need(not self.documents(self.popup_uri), 'POPUP_PREEXISTING_UNAVAILABLE')
         self.pointer_click('EXTENSIONS')
-        panel_action = self.wait_for_panel_action(window)
-        self.pointer_click('PRIMARY', panel_action=panel_action)
+        deadline = min(self.expires, time.monotonic() + 8)
+        panel_action = self.wait_for_panel_action(window, deadline)
+        need(time.monotonic() < deadline, 'POINTER_PANEL_ACTION_TIMEOUT')
+        self.pointer_click('PRIMARY', panel_action=panel_action, deadline=deadline)
         observed=self.await_value(self.popup,'TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE')
         need(self.bound_window()==self.expected_window,'FOREGROUND_FIREFOX_CHANGED')
         need(self.bound_profile_uuid()==self.expected_uuid and self.popup()==observed,'PROFILE_UUID_UNAVAILABLE')
@@ -2542,7 +2624,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'TEMPORARY_CARD_UNAVAILABLE','TEMPORARY_CARD_RECHECK_UNAVAILABLE','POPUP_PREEXISTING_UNAVAILABLE',
     'SUPPORT_INITIAL_UNAVAILABLE','SUPPORT_INITIAL_CONFLICT','SUPPORT_FINAL_UNAVAILABLE','SUPPORT_FINAL_CONFLICT','SUPPORT_FINAL_NO_MATCH',
     'PROFILE_UUID_UNAVAILABLE','PROFILE_UUID_NOT_NEW',
-    'POINTER_PANEL_TREE_UNAVAILABLE','POINTER_PANEL_NOT_FOUND','POINTER_PANEL_AMBIGUOUS','POINTER_PANEL_SCOPE_UNAVAILABLE','POINTER_PANEL_CHANGED','POINTER_PRIMARY_NOT_FOUND','POINTER_PRIMARY_AMBIGUOUS',
+    'POINTER_PANEL_TREE_UNAVAILABLE','POINTER_PANEL_NOT_FOUND','POINTER_PANEL_AMBIGUOUS','POINTER_PANEL_SCOPE_UNAVAILABLE','POINTER_PANEL_CHANGED','POINTER_PRIMARY_NOT_FOUND','POINTER_PRIMARY_AMBIGUOUS','POINTER_PANEL_ACTION_TIMEOUT',
     'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE','POINTER_SETTLEMENT_TIMEOUT','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
     'DEPENDENCY_UNAVAILABLE'})

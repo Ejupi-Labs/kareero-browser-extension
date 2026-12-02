@@ -64,6 +64,7 @@ class PanelActionTests(unittest.TestCase):
         self.driver.owned_panel_root = lambda: self.root
         self.driver.matches_window = lambda node, window: window == 'window'
         self.driver.bound_window = lambda: 'window'
+        self.driver.assert_pointer_listing = Mock()
         self.driver.shown = lambda node: True
         self.panel = self.root.add(Node('panel', id='unified-extensions-panel'))
         self.button = self.panel.add(primary_button())
@@ -115,15 +116,32 @@ class PanelActionTests(unittest.TestCase):
                 with self.assertRaisesRegex(journey.Stop, 'POINTER_PANEL_CHANGED'):
                     self.driver.wait_for_panel_action('window')
 
-    def test_missing_action_times_out_with_specific_observation(self):
+    def test_retry_after_the_deadline_cannot_reach_another_lookup(self):
         self.panel.children.clear()
         now = [0.0]
         def advance(_delay):
             now[0] += 2
         with patch.object(journey.time, 'sleep', side_effect=advance), \
                 patch.object(journey.time, 'monotonic', side_effect=lambda: now[0]):
-            with self.assertRaisesRegex(journey.Stop, 'POINTER_PRIMARY_NOT_FOUND'):
+            with self.assertRaisesRegex(journey.Stop, 'POINTER_PANEL_ACTION_TIMEOUT'):
                 self.driver.wait_for_panel_action('window')
+
+    def test_lost_listing_during_panel_wait_stops_before_another_lookup_or_input(self):
+        d = self.driver
+        d.expected_window, d.expected_uuid, d.popup_uri = 'window', 'uuid', 'extension'
+        d.scope, d.xpi_signature = {'xpiPath': 'xpi'}, 'xpi'
+        d.documents = lambda _uri: []
+        d.bound_profile_uuid = lambda: 'uuid'
+        d.pointer_click = Mock()
+        d.find_primary_panel = Mock(return_value=self.panel)
+        d.find_primary_in_panel = Mock(side_effect=journey.Stop('POINTER_PRIMARY_NOT_FOUND'))
+        d.assert_pointer_listing.side_effect = [None, journey.Stop('OWNED_LISTING_UNAVAILABLE')]
+        with patch.object(journey, 'checked_xpi', return_value='xpi'), patch.object(journey.time, 'sleep'), \
+                self.assertRaisesRegex(journey.Stop, 'OWNED_LISTING_UNAVAILABLE'):
+            d.pointer_open_popup()
+        d.find_primary_panel.assert_called_once_with('window')
+        d.find_primary_in_panel.assert_called_once_with(self.panel)
+        d.pointer_click.assert_called_once_with('EXTENSIONS')
 
     def test_native_dispatch_requires_same_panel_and_button_even_after_last_hit(self):
         for drift in ('initial-panel', 'initial-button', 'last-panel', 'last-button', 'last-native', 'none'):
@@ -151,11 +169,119 @@ class PanelActionTests(unittest.TestCase):
                         patch.object(journey, 'NativePointer', return_value=nullcontext(gate)), \
                         patch.object(journey, 'native') as native:
                     with (nullcontext() if drift == 'none' else self.assertRaises(journey.Stop)):
-                        d.pointer_click('PRIMARY', panel_action=(self.panel, self.button))
+                        d.pointer_click('PRIMARY', panel_action=(self.panel, self.button), deadline=d.expires)
                     if drift == 'none':
                         native.assert_called_once_with(['click', '1'])
                     else:
                         native.assert_not_called()
+
+    def test_slow_panel_observation_never_reaches_primary_input(self):
+        for slow_step in ('listing', 'panel', 'action', 'source', 'final-window', 'exception', 'after-retry'):
+            with self.subTest(slow_step=slow_step):
+                d = self.driver
+                now = [0.0]
+                d.expected_window, d.expected_uuid = 'window', 'uuid'
+                d.scope, d.xpi_signature, d.popup_uri = {'xpiPath': 'xpi'}, 'xpi', 'extension'
+                d.bound_profile_uuid = lambda: 'uuid'
+                d.documents = lambda _uri: []
+                d.pointer_click = Mock()
+                d.await_value = Mock()
+                d.assert_pointer_listing = lambda: now.__setitem__(0, 8.0) if slow_step == 'listing' else None
+                def panel(_window):
+                    if slow_step == 'panel':
+                        now[0] = 8.0
+                    return self.panel
+                def action(_panel):
+                    if slow_step in ('action', 'exception'):
+                        now[0] = 8.0
+                    if slow_step == 'exception' or (slow_step == 'after-retry' and now[0] == 0):
+                        raise journey.Stop('POINTER_PRIMARY_NOT_FOUND')
+                    return self.button
+                def source(*_args):
+                    if slow_step == 'source':
+                        now[0] = 8.0
+                def foreground():
+                    if slow_step == 'final-window' and d.chrome_source.called:
+                        now[0] = 8.0
+                    return 'window'
+                d.find_primary_panel = panel
+                d.find_primary_in_panel = action
+                d.chrome_source = Mock(side_effect=source)
+                d.bound_window = foreground
+                with patch.object(journey, 'checked_xpi', return_value='xpi'), \
+                        patch.object(journey.time, 'monotonic', side_effect=lambda: now[0]), \
+                        patch.object(journey.time, 'sleep', side_effect=lambda _: now.__setitem__(0, 8.05)):
+                    reason = 'POINTER_PRIMARY_NOT_FOUND' if slow_step == 'exception' else 'POINTER_PANEL_ACTION_TIMEOUT'
+                    with self.assertRaisesRegex(journey.Stop, reason):
+                        d.pointer_open_popup()
+                d.pointer_click.assert_called_once_with('EXTENSIONS')
+                d.await_value.assert_not_called()
+
+    def test_native_coordinate_and_receiver_remain_bound_after_the_final_accessible_rejoin(self):
+        for change in ('coordinate', 'receiver', 'expired', 'expired-on-last-native', 'expired-before-move', 'stable'):
+            with self.subTest(change=change):
+                d = self.driver
+                d.expected_window, d.expected_uuid, d.popup_uri = '42', 'uuid', 'extension'
+                d.pid, d.start, d.xpi_signature = 99, 'start', 'xpi'
+                d.scope = dict(display='display', profileDir='profile', binaryPath='firefox', xpiPath='xpi')
+                d.documents = lambda _uri: []
+                d.bound_window = lambda: '42'
+                d.bound_profile_uuid = lambda: 'uuid'
+                d.assert_pointer_listing = Mock()
+                d.find_primary_panel = lambda _: self.panel
+                d.find_primary_in_panel = lambda _: self.button
+                d.await_value = Mock(return_value='exact popup')
+                d.popup = lambda: 'exact popup'
+                path = (9, 42, 63)
+                point, clock, current_path, moves = [(3, 4)], [0.0], [path], []
+                gate = journey.NativePointer.__new__(journey.NativePointer)
+                gate.window, gate.diagnostic = 42, None
+                gate.pointer = lambda: (*point[0], current_path[0][0])
+                gate.raw_path = lambda x, y: current_path[0]
+                gate.verify_owners = Mock()
+                real_after_move = gate.after_move
+                def after_move(*args):
+                    real_after_move(*args)
+                    if change == 'expired-on-last-native' and second_native_check.call_count == 3:
+                        clock[0] = 8.0
+                second_native_check = Mock(side_effect=after_move)
+                gate.after_move = second_native_check
+                snapshot = (self.button, '42', (1, 2, 4, 4), (0, 0, 20, 20), (self.button,), (3, 4))
+
+                def target(kind, bound):
+                    d._last_primary_panel = self.panel
+                    if change == 'expired-before-move':
+                        clock[0] = 8.0
+                    if second_native_check.call_count == 2:
+                        if change == 'coordinate':
+                            point[0] = (2, 4)
+                        elif change == 'receiver':
+                            current_path[0] = (9, 42, 64)
+                        elif change == 'expired':
+                            clock[0] = 8.0
+                    return snapshot
+
+                d.pointer_target = target
+                real_click = journey.Driver.pointer_click.__get__(d)
+                def click(kind, **kwargs):
+                    if kind == 'EXTENSIONS':
+                        moves.append(kind)
+                    else:
+                        real_click(kind, **kwargs)
+                d.pointer_click = click
+                with patch.object(journey, 'checked_xpi', return_value='xpi'), \
+                        patch.object(journey.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(journey, 'NativePointer', return_value=nullcontext(gate)), \
+                        patch.object(journey, 'native') as native:
+                    with (nullcontext() if change == 'stable' else self.assertRaises(journey.Stop)):
+                        d.pointer_open_popup()
+                    self.assertEqual(moves, ['EXTENSIONS'])
+                    if change == 'stable':
+                        native.assert_called_once_with(['click', '1'])
+                    else:
+                        native.assert_not_called()
+                        d.await_value.assert_not_called()
+
 
     def test_returned_click_alone_cannot_claim_named_popup(self):
         d = self.driver
@@ -172,6 +298,50 @@ class PanelActionTests(unittest.TestCase):
         self.assertEqual([call.args for call in d.pointer_click.call_args_list], [('EXTENSIONS',), ('PRIMARY',)])
         self.assertEqual(d.pointer_click.call_args.kwargs['panel_action'], (self.panel, self.button))
         d.mark_pointer_progress.assert_not_called()
+
+
+class TransientPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.pointer = journey.NativePointer.__new__(journey.NativePointer)
+        self.pointer.window = 42
+        self.pointer.raw_path = Mock(return_value=(75, 76))
+        self.pointer.root_transients = Mock(return_value={75, 81})
+        self.pointer.popup_bounds = lambda: (120, 110, 150, 100)
+        self.pointer.verify_owners = Mock()
+
+    def test_only_exact_visible_owned_panel_geometry_can_join_the_named_control(self):
+        for drift in ('none', 'missing-parent', 'gear-overlay', 'tooltip', 'wrong-bounds', 'foreign-owner'):
+            with self.subTest(drift=drift):
+                self.pointer.root_transients.return_value = {81} if drift == 'missing-parent' else {75, 81}
+                def geometry(window, *, allow_unmapped=False):
+                    if window == '81' and allow_unmapped and drift != 'gear-overlay':
+                        return None
+                    return (121, 110, 150, 100) if drift == 'wrong-bounds' else (120, 110, 150, 100)
+                self.pointer.verify_owners.reset_mock()
+                self.pointer.verify_owners.side_effect = journey.Stop('POINTER_XRES_FOREIGN') if drift == 'foreign-owner' else None
+                atom = '_NET_WM_WINDOW_TYPE_TOOLTIP' if drift == 'tooltip' else '_NET_WM_WINDOW_TYPE_UTILITY'
+                with patch.object(journey, 'chooser_atom_property', return_value=frozenset({atom})), \
+                        patch.object(journey, 'address_client_geometry', side_effect=geometry):
+                    if drift == 'none':
+                        self.assertEqual(self.pointer.path(140, 130), (75, 76))
+                        self.pointer.verify_owners.assert_called_once_with((75, 76), transient=True)
+                    else:
+                        with self.assertRaises(journey.Stop):
+                            self.pointer.path(140, 130)
+
+    def test_main_client_still_requires_the_accessible_hit_from_its_own_frame(self):
+        self.pointer.raw_path.return_value = (2, 42, 93)
+        self.pointer.frame_hit = Mock(side_effect=journey.Stop('POINTER_AX_UNAVAILABLE'))
+        with self.assertRaisesRegex(journey.Stop, 'POINTER_AX_UNAVAILABLE'):
+            self.pointer.path(140, 130)
+        self.pointer.frame_hit.assert_called_once()
+        self.pointer.root_transients.assert_not_called()
+
+    def test_toolbar_click_has_no_transient_authority(self):
+        self.pointer.popup_bounds = None
+        with self.assertRaisesRegex(journey.Stop, 'POINTER_HIT_UNAVAILABLE'):
+            self.pointer.path(140, 130)
+        self.pointer.verify_owners.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'host projections use Linux account APIs')
