@@ -34,6 +34,7 @@ def startup_marker(name, content):
 if __name__=='__main__':startup_marker('firefox-python-entered',b'PYTHON_ENTERED\n')
 import browser_common as common
 import firefox_identity as identity
+import firefox_panel_inspection as inspection
 
 LISTING = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1'
 DISPLAY = ':83'
@@ -521,7 +522,7 @@ SESSION_REASONS = {'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILA
     'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
     'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
     'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
-    'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE','POINTER_XRES_LIBRARY_UNAVAILABLE',
+    'NORMAL_CLOSE_UNCONFIRMED','FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE','POINTER_XRES_LIBRARY_UNAVAILABLE',
     'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
 
 
@@ -559,8 +560,45 @@ def pointer_driver_receipt(code,raw,projected):
     return variant=='POINTER' or (variant is None and raw.get('stage')=='PREFLIGHT' and not any(k in raw for k in ('pointerProgress','pointerInitialPreview','pointerPreview')))
 
 
+def inspection_result(code, raw):
+    invalid = {'stage':'PREFLIGHT','outcome':'INCOMPLETE','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
+    if type(raw) is not dict:
+        return invalid, None
+    if (code == 0 and set(raw) == {'schema','journey','closeWindow'}
+            and raw['schema'] == 'firefox-panel-inspection-v1'
+            and type(raw['closeWindow']) is str and re.fullmatch(r'[1-9][0-9]{0,9}', raw['closeWindow'])
+            and int(raw['closeWindow']) <= 0xffffffff):
+        projected = inspection.driver_readback(raw['journey'])
+        if projected is not None:
+            return projected, raw['closeWindow']
+    if (code == 1 and raw.get('schema') == 'firefox-popup-journey-v1' and raw.get('outcome') == 'INCOMPLETE'
+            and raw.get('stage') in ('PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','PANEL_INSPECTION')
+            and raw.get('reason') in (*REASONS, 'PANEL_INSPECTION_UNAVAILABLE')):
+        return {'stage':raw['stage'],'outcome':'INCOMPLETE','reason':raw['reason']}, None
+    return invalid, None
+
+
+def normal_close(root, window, env):
+    # Ask the window manager to close only the window returned by the bound driver.
+    xid = int(window)
+    try:
+        def command(*args):
+            return common.direct(list(args), env=env, timeout=3).decode('ascii').strip()
+        need(root.poll() is None and command('/usr/bin/xdotool','getwindowpid',window) == str(root.pid)
+             and command('/usr/bin/xdotool','getactivewindow') == window
+             and command('/usr/bin/xdotool','getwindowfocus') == window, 'NORMAL_CLOSE_UNCONFIRMED')
+        command('/usr/bin/wmctrl','-ic',hex(xid))
+        need(root.wait(timeout=12) == 0, 'NORMAL_CLOSE_UNCONFIRMED')
+        clients = command('/usr/bin/xprop','-root','_NET_CLIENT_LIST')
+        matched = re.fullmatch(r'_NET_CLIENT_LIST\(WINDOW\): window id #(?: (0x[0-9a-fA-F]+(?:, 0x[0-9a-fA-F]+)*))?', clients)
+        need(matched is not None and all(int(s, 16) != xid for s in (matched[1] or '').split(', ') if s),
+             'NORMAL_CLOSE_UNCONFIRMED')
+    except (OSError,ValueError,subprocess.SubprocessError,common.Stop):
+        raise common.Stop('NORMAL_CLOSE_UNCONFIRMED') from None
+
+
 def driver_argv(path,scope):
-    return ['/usr/bin/python3','-B',str(scope/'firefox-code'/'firefox-journey.py'),str(path),'--variant','pointer']
+    return ['/usr/bin/python3','-B',str(scope/'firefox-code'/'firefox-journey.py'),str(path),'--variant','inspection']
 
 
 def run_driver(path, scope, home, env):
@@ -667,10 +705,9 @@ def main():
             need(time.monotonic()<deadline,'OUTER_SCOPE_ATTESTATION_UNAVAILABLE');time.sleep(.1)
         facts.update(outerBinding='OWNER_SCOPE_VERIFIED',content='HOST_CONTENT_SECCOMP_2');facts['stage']='JOURNEY'
         driver_code,driver_output=run_driver(path,scope,home,env)
-        raw=json.loads(driver_output,object_pairs_hook=unique_pairs);projected=project_driver(raw)
-        if not pointer_driver_receipt(driver_code,raw,projected):
-            projected={'outcome':'INCOMPLETE','stage':'PREFLIGHT','reason':'DRIVER_RECEIPT_UNAVAILABLE'}
-        facts['journey']=projected
+        raw=json.loads(driver_output,object_pairs_hook=unique_pairs)
+        projected, close_window = inspection_result(driver_code, raw)
+        facts['journey'] = projected
         request=home/'post-attestation-request';fd=os.open(request,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,'wb') as stream:stream.write(b'POST_DRIVER\n')
         deadline=time.monotonic()+25
@@ -679,8 +716,9 @@ def main():
             need(time.monotonic()<deadline,'FIREFOX_RECHECK_UNAVAILABLE');time.sleep(.1)
         facts['contentAfter']='HOST_CONTENT_SECCOMP_2'
         need(xpi_binding(xpi,uid)==xpi_before,'XPI_RECHECK_UNAVAILABLE')
-        need(pointer_preview_qualified(projected),'JOURNEY_INCOMPLETE')
-        facts.update(stage='HANDOFF',outcome='POINTER_PREVIEW_CLEANUP_PENDING')
+        need(close_window is not None, 'JOURNEY_INCOMPLETE')
+        normal_close(root, close_window, env)
+        facts.update(stage='HANDOFF',outcome='INSPECTION_CLEANUP_PENDING',normalClose='WM_REQUEST_EXIT_ZERO_WINDOW_ABSENT')
     except common.Stop as exc:
         reason=str(exc)
         facts['reason']=reason if reason in SESSION_REASONS else 'SESSION_UNAVAILABLE'
@@ -698,7 +736,7 @@ def main():
         write_receipt(scope,uid,facts)
     except (OSError,ValueError,TypeError,common.Stop):
         return 1
-    return 0 if facts['outcome']=='POINTER_PREVIEW_CLEANUP_PENDING' and facts['cleanup']=='DIRECT_CHILDREN_JOINED' else 1
+    return 0 if facts['outcome']=='INSPECTION_CLEANUP_PENDING' and facts['cleanup']=='DIRECT_CHILDREN_JOINED' else 1
 
 
 if __name__=='__main__':sys.exit(main())

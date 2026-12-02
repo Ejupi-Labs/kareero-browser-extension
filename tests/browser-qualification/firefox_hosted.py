@@ -11,6 +11,7 @@ import sys
 import time
 
 import firefox_identity
+import firefox_panel_inspection as inspection
 import firefox_runtime
 
 BASE=Path(__file__).parent
@@ -35,7 +36,7 @@ SESSION_REASONS={'ACCOUNT_UNAVAILABLE','SCOPE_UNAVAILABLE','DBUS_PATH_UNAVAILABL
  'XAUTH_UNAVAILABLE','DISPLAY_UNAVAILABLE','RELAY_LISTENER_UNAVAILABLE','FIXTURE_READER_CLEANUP_UNCONFIRMED',
  'FIXTURE_READER_DEADLINE','FIXTURE_RECEIPT_UNAVAILABLE','FIXTURE_LISTING_UNAVAILABLE','FIREFOX_PROCESS_EXITED',
  'OUTER_SCOPE_ATTESTATION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE','DRIVER_DEADLINE',
- 'FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE','POINTER_XRES_LIBRARY_UNAVAILABLE',
+ 'NORMAL_CLOSE_UNCONFIRMED','FIREFOX_RECHECK_UNAVAILABLE','XPI_RECHECK_UNAVAILABLE','JOURNEY_INCOMPLETE','POINTER_LIBRARY_UNAVAILABLE','POINTER_XRES_LIBRARY_UNAVAILABLE',
  'OWNED_PROCESS_CUSTODY_UNKNOWN','OWNED_PROCESS_UNAVAILABLE','SESSION_UNAVAILABLE'}
 DRIVER_REASONS={'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOPE_UNAVAILABLE','DISPLAY_SCOPE_UNAVAILABLE',
  'XPI_UNAVAILABLE','FIREFOX_IDENTITY_UNAVAILABLE','FIREFOX_IDENTITY_CHANGED','NATIVE_INPUT_UNAVAILABLE',
@@ -384,6 +385,39 @@ def qualified_install_progress(value,stage):
     if stage!='TEMPORARY_INSTALL' or any(key in value for key in (*FACTS,'popupNativeWidth','popupNativeHeight')):return None
     return progress
 
+SESSION_BINDINGS = {
+    'dbus':'OWNED_PATH_SOCKET', 'accessibility':'GNOME_ACCESSIBILITY_REQUESTED','network':'LOOPBACK_ONLY',
+    'dockerSocket':'HIDDEN','fixture':'STOCK_HTML_MATCHED_IN_BROWSER_NAMESPACE','hostAbsent':'SCOPED_DISCOVERY_EMPTY',
+    'nativeMessaging':'NOT_REQUESTED','outerBinding':'OWNER_SCOPE_VERIFIED','content':'HOST_CONTENT_SECCOMP_2',
+    'contentAfter':'HOST_CONTENT_SECCOMP_2','cleanup':'DIRECT_CHILDREN_JOINED','pointerLibrary':'LIBX11_LOADED',
+    'pointerXresLibrary':'LIBXRES_LOADED','normalClose':'WM_REQUEST_EXIT_ZERO_WINDOW_ABSENT',
+}
+
+
+def project_inspection_session(value):
+    out = {'outcome':'INCOMPLETE'}
+    if type(value) is not dict or value.get('schema') != 'firefox-browser-session-v1':
+        return out
+    for key, expected in SESSION_BINDINGS.items():
+        if value.get(key) == expected:
+            out[key] = expected
+    if value.get('stage') in ('PREFLIGHT','JOURNEY','HANDOFF'):
+        out['sessionStage'] = value['stage']
+    if type(value.get('reason')) is str and value['reason'] in SESSION_REASONS:
+        out['sessionReason'] = value['reason']
+    journey = value.get('journey')
+    readback = inspection.driver_readback(journey)
+    if (set(value) == {*SESSION_BINDINGS,'schema','stage','outcome','journey'}
+            and value['outcome'] == 'INSPECTION_CLEANUP_PENDING' and value['stage'] == 'HANDOFF'
+            and all(out.get(k) == v for k,v in SESSION_BINDINGS.items()) and readback is not None):
+        out.update(outcome='PANEL_INSPECTED_PENDING_OUTER_CUSTODY',journey=readback)
+    elif (type(journey) is dict and journey.get('outcome') == 'INCOMPLETE'
+          and type(journey.get('reason')) is str and journey['reason'] in (*DRIVER_REASONS,'PANEL_INSPECTION_UNAVAILABLE','DRIVER_RECEIPT_UNAVAILABLE')
+          and journey.get('stage') in ('PREFLIGHT','TEMPORARY_INSTALL','OWNED_LISTING','PANEL_INSPECTION')):
+        out.update(driverStage=journey['stage'],driverReason=journey['reason'])
+    return out
+
+
 def project_session(value):
     out={'outcome':'INCOMPLETE','stage':'PREFLIGHT'}
     if type(value) is not dict or value.get('schema')!='firefox-browser-session-v1':
@@ -502,9 +536,10 @@ PINS={
     'firefox-cgroup-launch.sh': '2bbe99c9be3a657e2fa45be666409d269349556f71fe3ffdf64699d2af41f4ff',
     'firefox-browser-namespace.sh': 'b815218ed40bfc3d7171ebc1ced576bfac961a1f7888e6a9d92f9d8903c81251',
     'firefox-dbus-daemon.sh': 'e77924a2ea8e6e177c3472bedec5a9a46560f5cf54d1a4fa0dbb3beed980dd7f',
-    'firefox_session.py': '2374f35000a643b357e002584198ed365ec02265c1983ec03a12347f0836ee7d',
-    'firefox-journey.py': 'a162c00854e61a2045561509278bbe49b0e81af7f1911bf35950cc943cd0aede',
+    'firefox_session.py': 'e66d7b5c8b760406145cf949fd4375d2888ff48bd109b929139a4ab7035681f7',
+    'firefox-journey.py': 'c9881529fcad687521f7056576879c8e6e0fe370b469326ba1088287b2d048cd',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
+    'firefox_panel_inspection.py': 'd8c6d1b3f7d02729bc8ecc8470429940c66ec1fd7085050c18cee6e9aa775495',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': '60237ebf22ca8b37414e63137582356ae6f4ab7c9e75706cacce3e8127b103e9',
 }
@@ -591,7 +626,7 @@ def install_pinned_firefox(work):
                 '--no-install-recommends','install',str(deb)],
                'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
     common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
-                'install','xvfb','xauth','x11-utils','xdotool','openbox','python3-gi','gir1.2-atspi-2.0',
+                'install','xvfb','xauth','x11-utils','xdotool','wmctrl','openbox','python3-gi','gir1.2-atspi-2.0',
                 'at-spi2-core','dbus-x11','iproute2','libx11-6','libxres1'],'APT_UNAVAILABLE',privileged=True,timeout=600)
     common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
     try:final=extracted.lstat()
@@ -616,7 +651,7 @@ def inspect_bound_package(facts,binary):
         raise common.Stop('FIREFOX_PACKAGE_UNAVAILABLE')
 
 
-CODE_LEAVES=('browser_common.py','firefox_identity.py','firefox_session.py','firefox-journey.py')
+CODE_LEAVES=('browser_common.py','firefox_identity.py','firefox_panel_inspection.py','firefox_session.py','firefox-journey.py')
 
 
 def code_inventory(scope,gid):
@@ -728,10 +763,14 @@ def pointer_custody_ok(session):
             and not any(k in session for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')))
 
 
-def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed):
+def complete_custody(facts, session_terminal, scope_joined, scope_rechecked, browser_closed, fixture_closed, *, inspect_panel=False):
     session = facts.get('session')
     return (facts.get('stage')=='POSTFLIGHT' and type(session) is dict
-            and session.get('outcome')=='POINTER_OBSERVED_PENDING_OUTER_CUSTODY' and pointer_custody_ok(session)
+            and ((inspect_panel and facts.get('fixtureCleanup') == 'CLOSED' and session.get('outcome') == 'PANEL_INSPECTED_PENDING_OUTER_CUSTODY'
+                  and all(session.get(k) == v for k,v in SESSION_BINDINGS.items())
+                  and inspection.driver_readback(session.get('journey')) is not None)
+                 or (not inspect_panel and session.get('outcome') == 'POINTER_OBSERVED_PENDING_OUTER_CUSTODY'
+                     and pointer_custody_ok(session)))
             and facts.get('firefoxScope')=='PRE_AND_POST_MATCHED' and facts.get('package')=='APPROVED_XPI'
             and facts.get('codeCustody')=='EXACT_BEFORE_AFTER'
             and facts.get('sessionDiagnostic')=={'markers':{k:'PRESENT' for k in ('daemonEntered','daemonExec','pythonEntered','receiptWritten')},'receipt':'VALID'}
@@ -770,6 +809,14 @@ def settle_trace_custody(facts,session_terminal,scope_joined,scope_rechecked,bro
     if not good:session.pop('pointerSettlementTrace',None)
 
 
+def inspection_trigger(args, env):
+    return (args == ['--inspect-panel'] and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('GITHUB_REPOSITORY') == 'Ejupi-Labs/kareero-browser-extension'
+            and env.get('GITHUB_EVENT_NAME') == 'push' and env.get('GITHUB_RUN_ATTEMPT') == '1'
+            and env.get('GITHUB_REF') == 'refs/heads/verify/firefox-panel-inspection'
+            and re.fullmatch(r'[0-9a-f]{40}', env.get('GITHUB_SHA','')) is not None)
+
+
 def main(args):
     import grp
     import pwd
@@ -786,12 +833,8 @@ def main(args):
     host_network_before=None;session_terminal=scope_joined=scope_rechecked=browser_closed=fixture_closed=False
     scope_binding=deferred_failure=None
     try:
-        common.need(args==['--run-owned'] and sys.platform=='linux' and platform.machine() in ('aarch64','arm64')
-            and os.geteuid()>0 and os.environ.get('GITHUB_ACTIONS')=='true'
-            and os.environ.get('GITHUB_REPOSITORY')=='Ejupi-Labs/kareero-browser-extension'
-            and os.environ.get('GITHUB_EVENT_NAME')=='push'
-            and os.environ.get('GITHUB_REF')=='refs/heads/verify/firefox-listing-preview'
-            and re.fullmatch(r'[0-9a-f]{40}',os.environ.get('GITHUB_SHA','')) is not None,'HOST_SCOPE_UNAVAILABLE')
+        common.need(sys.platform=='linux' and platform.machine() in ('aarch64','arm64') and os.geteuid()>0
+                    and inspection_trigger(args, os.environ), 'HOST_SCOPE_UNAVAILABLE')
         head=common.run(['/usr/bin/git','-C',str(BASE),'rev-parse','HEAD'],'HOST_SOURCE_UNAVAILABLE',output=True).strip()
         clean=common.run(['/usr/bin/git','-C',str(BASE),'status','--porcelain','--untracked-files=all'],
                          'HOST_SOURCE_UNAVAILABLE',output=True)
@@ -943,14 +986,14 @@ def main(args):
         except (common.Stop,ValueError,UnicodeError):raise common.Stop('DBUS_OR_SESSION_RECEIPT_UNAVAILABLE')
         common.need(type(response) is dict and set(response)=={'outcome','receipt'} and response['outcome']=='RECEIPT_READ',
                     'SESSION_RECEIPT_UNAVAILABLE')
-        projected=project_session(response['receipt']);facts['session']=projected
-        common.need((proc.returncode==0)==(projected['outcome']=='POINTER_OBSERVED_PENDING_OUTER_CUSTODY'),'SESSION_RECEIPT_UNAVAILABLE')
+        projected=project_inspection_session(response['receipt']);facts['session']=projected
+        common.need((proc.returncode==0)==(projected['outcome']=='PANEL_INSPECTED_PENDING_OUTER_CUSTODY'),'SESSION_RECEIPT_UNAVAILABLE')
         common.need(xpi_result(root_call(token,uid,'--xpi'))==xpi_before,'XPI_CUSTODY_UNAVAILABLE')
         facts['xpiCustody']='EXACT_PACKAGE_BEFORE_AFTER'
         package_after=inspect_bound_package(facts,binary)
         common.need(package_after==package,'FIREFOX_PACKAGE_CHANGED')
         if deferred_failure is not None:raise common.Stop(deferred_failure)
-        common.need(projected['outcome']=='POINTER_OBSERVED_PENDING_OUTER_CUSTODY','FIREFOX_JOURNEY_INCOMPLETE')
+        common.need(projected['outcome']=='PANEL_INSPECTED_PENDING_OUTER_CUSTODY','FIREFOX_JOURNEY_INCOMPLETE')
         common.need(scope_joined and scope_rechecked,'FIREFOX_SCOPE_UNAVAILABLE')
         common.need(relay.poll() is None and (scope/'ingress.sock').lstat().st_ino==relay_identity[1],'HOST_RELAY_UNAVAILABLE')
         common.need(fixture.snapshot()==fixture.inventory,'FIXTURE_REBIND_UNAVAILABLE');facts['stage']='POSTFLIGHT'
@@ -1022,10 +1065,12 @@ def main(args):
             except Exception:facts['workCleanup']='UNKNOWN'
             else:facts['workCleanup']='CLOSED'
     settle_trace_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed)
-    if complete_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed):
-        facts['outcome']='FIREFOX_POINTER_READ_PREVIEW_OBSERVED'
+    if complete_custody(facts,session_terminal,scope_joined,scope_rechecked,browser_closed,fixture_closed,inspect_panel=True):
+        facts['outcome']='FIREFOX_EXTENSIONS_PANEL_INSPECTED'
+    elif 'session' in facts:
+        facts['session'].pop('journey',None)
     print(json.dumps(facts,sort_keys=True,separators=(',',':')))
-    return 0 if facts['outcome']=='FIREFOX_POINTER_READ_PREVIEW_OBSERVED' else 1
+    return 0 if facts['outcome']=='FIREFOX_EXTENSIONS_PANEL_INSPECTED' else 1
 
 
 if __name__=='__main__':sys.exit(main(sys.argv[1:]))

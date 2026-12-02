@@ -1,20 +1,21 @@
-name: Isolated Firefox verification
+name: Inspect the Firefox Extensions panel
 
 on:
   push:
-    branches: [verify/firefox-listing-preview]
+    branches: [verify/firefox-panel-inspection]
 
 permissions:
   contents: read
 
 jobs:
   firefox:
-    name: ARM64 scoped Firefox
+    if: github.run_attempt == 1
+    name: Firefox panel inspection on ARM64
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Run one scoped Firefox attempt
-        run: python3 -B tests/browser-qualification/firefox_hosted.py --run-owned
+      - name: Inspect the panel and close Firefox
+        run: python3 -B tests/browser-qualification/firefox_hosted.py --inspect-panel

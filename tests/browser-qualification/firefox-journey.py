@@ -13,6 +13,8 @@ import sys
 import time
 import uuid as uuidlib
 
+import firefox_panel_inspection as inspection
+
 try:
     import firefox_identity as identity
 except Exception:
@@ -2202,7 +2204,7 @@ class Driver:
             # Diagnostic retention never overrides the original action result.
             return
 
-    def panel_walk(self, root):
+    def panel_walk(self, root, excluded=None):
         """Traverse browser chrome, validating each edge outside document subtrees."""
         pending,seen=[root],set()
         while pending:
@@ -2212,7 +2214,7 @@ class Driver:
                 need(node is not None and node not in seen,'POINTER_PANEL_TREE_UNAVAILABLE')
                 seen.add(node);need(len(seen)<=MAX_NODES,'POINTER_PANEL_TREE_UNAVAILABLE')
                 # A web document cannot own Firefox's toolbar panel or its action.
-                if node.get_role() == self.ax.Role.DOCUMENT_WEB:
+                if node == excluded or node.get_role() == self.ax.Role.DOCUMENT_WEB:
                     continue
                 count=node.get_child_count()
                 need(type(count) is int and 0<=count<=512,'POINTER_PANEL_TREE_UNAVAILABLE')
@@ -2458,6 +2460,48 @@ class Driver:
                     raise
                 time.sleep(min(.15, remaining))
 
+    def inspect_panel(self):
+        window = self.expected_window
+        self.bind_pointer_listing()
+        need(self.bound_profile_uuid() == self.expected_uuid, 'PROFILE_UUID_UNAVAILABLE')
+        need(checked_xpi(self.scope['xpiPath']) == self.xpi_signature, 'XPI_UNAVAILABLE')
+        need(not self.documents(self.popup_uri), 'POPUP_PREEXISTING_UNAVAILABLE')
+
+        def shown_panel():
+            try:
+                return self.find_primary_panel(window)
+            except Stop as exc:
+                if str(exc) != 'POINTER_PANEL_NOT_FOUND':
+                    raise
+                return None
+
+        # A pre-existing panel cannot establish that this click opened it.
+        need(shown_panel() is None, 'PANEL_INSPECTION_UNAVAILABLE')
+        self.pointer_click('EXTENSIONS')
+        panel = self.await_value(shown_panel, 'POINTER_PANEL_NOT_FOUND', seconds=8)
+        def bound_toolbars():
+            return [node for node in self.panel_walk(self.owned_panel_root(), excluded=panel)
+                    if node.get_attributes().get('id') == 'nav-bar'
+                    and node.get_role() == self.ax.Role.TOOL_BAR and self.shown(node)
+                    and self.matches_window(node, window)]
+        navbars = bound_toolbars()
+        try:
+            panel_sample = inspection.surface(self, panel)
+            toolbar = (inspection.surface(self, navbars[0], excluded=panel) if len(navbars) == 1
+                       else 'AMBIGUOUS' if navbars else 'NOT_FOUND')
+            sample = {'panel':panel_sample, 'toolbar':toolbar}
+            need(inspection.valid_sample(sample), 'PANEL_INSPECTION_UNAVAILABLE')
+        except (ValueError, TypeError, AttributeError):
+            raise Stop('PANEL_INSPECTION_UNAVAILABLE') from None
+        self.assert_pointer_listing()
+        need(bound_toolbars() == navbars and shown_panel() == panel and not self.documents(self.popup_uri), 'POINTER_PANEL_CHANGED')
+        self.key('Escape', window=window)
+        self.await_value(lambda: shown_panel() is None and self.listing_returned(), 'BROWSER_RETURN_UNAVAILABLE')
+        self.assert_pointer_listing()
+        need(self.bound_profile_uuid() == self.expected_uuid and checked_xpi(self.scope['xpiPath']) == self.xpi_signature,
+             'PROFILE_UUID_UNAVAILABLE')
+        return sample, window
+
     def pointer_open_popup(self):
         window = self.bound_window()
         need(window == self.expected_window, 'FOREGROUND_FIREFOX_CHANGED')
@@ -2518,7 +2562,7 @@ class Driver:
 
 
 def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
-    need(variant in ('keyboard','pointer'),'EXPLICIT_LINUX_SCOPE_REQUIRED')
+    need(variant in ('keyboard','pointer','inspection'),'EXPLICIT_LINUX_SCOPE_REQUIRED')
     facts['inputVariant']=variant.upper()
     driver = driver_type(scope, ax)
     driver.pointer_progress=lambda value: facts.__setitem__('pointerProgress',value)
@@ -2546,6 +2590,18 @@ def run(scope, ax, facts, driver_type=Driver, variant='keyboard'):
     driver.goto(LISTING)
     driver.await_value(lambda: driver.listing_returned(), 'OWNED_LISTING_UNAVAILABLE')
     facts['stage'] = 'FIRST_TOOLBAR_OPEN'
+    if variant == 'inspection':
+        facts['stage'] = 'PANEL_INSPECTION'
+        sample, window = driver.inspect_panel()
+        journey = {key:facts[key] for key in ('stage','inputVariant','packageChannel','installEvidence',
+                                              'pointerProgress','pointerGateDiagnostic')}
+        journey.update(outcome='PANEL_INSPECTED', sample=sample)
+        journey['return'] = 'ESCAPE_TO_SAME_LISTING'
+        need(inspection.driver_readback(journey) is not None, 'PANEL_INSPECTION_UNAVAILABLE')
+        # Window identity stays within the private driver-to-owner channel.
+        facts.clear()
+        facts.update(schema='firefox-panel-inspection-v1', journey=journey, closeWindow=window)
+        return
     if variant=='pointer':
         driver.bind_pointer_listing()
         active=driver.pointer_open_popup()
@@ -2635,7 +2691,7 @@ REASONS = frozenset({'NONROOT_SCOPE_UNAVAILABLE','SCOPED_FILE_UNAVAILABLE','SCOP
     'POINTER_PANEL_TREE_UNAVAILABLE','POINTER_PANEL_NOT_FOUND','POINTER_PANEL_AMBIGUOUS','POINTER_PANEL_SCOPE_UNAVAILABLE','POINTER_PANEL_CHANGED','POINTER_PRIMARY_NOT_FOUND','POINTER_PRIMARY_AMBIGUOUS','POINTER_PANEL_ACTION_TIMEOUT',
     'POINTER_HIT_UNAVAILABLE','POINTER_NATIVE_UNAVAILABLE','POINTER_XRES_UNAVAILABLE','POINTER_XRES_NAMESPACE_UNAVAILABLE','POINTER_XRES_AMBIGUOUS','POINTER_XRES_FOREIGN','POINTER_XRES_PATH_CHANGED','POINTER_AX_UNAVAILABLE','POINTER_SETTLEMENT_TIMEOUT','POINTER_TARGET_UNAVAILABLE','POINTER_PREVIEW_ONLY','PRIMARY_ACTION_UNAVAILABLE','TOOLBAR_POPUP_DOCUMENT_UNAVAILABLE','OWNED_LISTING_UNAVAILABLE',
     'INITIAL_POPUP_UNAVAILABLE','BROWSER_RETURN_UNAVAILABLE','PREVIEW_FIELDS_UNAVAILABLE','EXPLICIT_LINUX_SCOPE_REQUIRED',
-    'DEPENDENCY_UNAVAILABLE'})
+    'PANEL_INSPECTION_UNAVAILABLE','DEPENDENCY_UNAVAILABLE'})
 
 
 def main(argv):
@@ -2644,7 +2700,7 @@ def main(argv):
              'unsupported':'NOT_RUN','denial':'NOT_RUN'}
     try:
         need(sys.platform == 'linux' and (len(argv)==1 or
-             (len(argv)==3 and argv[1]=='--variant' and argv[2] in ('keyboard','pointer'))),
+             (len(argv)==3 and argv[1]=='--variant' and argv[2] in ('keyboard','pointer','inspection'))),
              'EXPLICIT_LINUX_SCOPE_REQUIRED')
         variant='keyboard' if len(argv)==1 else argv[2]
         need(identity is not None, 'DEPENDENCY_UNAVAILABLE')
@@ -2660,7 +2716,7 @@ def main(argv):
     except (Exception, KeyboardInterrupt):
         facts['reason'] = 'HOSTED_INTERACTION_UNAVAILABLE'
     print(json.dumps(facts, sort_keys=True, separators=(',', ':')))
-    return 0 if facts['outcome'] == 'READ_PREVIEW_OBSERVED' else 1
+    return 0 if facts.get('outcome') == 'READ_PREVIEW_OBSERVED' or facts.get('schema') == 'firefox-panel-inspection-v1' else 1
 
 
 if __name__ == '__main__':
