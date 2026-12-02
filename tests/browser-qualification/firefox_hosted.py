@@ -19,7 +19,7 @@ SPEC=importlib.util.spec_from_file_location('hosted_browser_common',BASE/'hosted
 common=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(common)
 
-FIREFOX_DEB_URL='https://ppa.launchpadcontent.net/mozillateam/ppa/ubuntu/pool/main/f/firefox/firefox_161.0%2Bbuild1-0ubuntu0.24.04.1~mt1_arm64.deb'
+FIREFOX_DEB_URL='https://launchpadlibrarian.net/885963225/firefox_161.0+build1-0ubuntu0.24.04.1~mt1_arm64.deb'
 FIREFOX_DEB_SHA='7f3c1519d30a670baa742e3999b5080703accc78e1ac3c8742988eb197e87126'
 FIREFOX_DEB_SIZE=83581930
 FIREFOX_BINARY_SHA='ee95398ca1cf435822b5a8e92a04108320f849dc1a1d9b6275c1f2c0f4d17a70'
@@ -590,7 +590,50 @@ def archive_identity(path):
     except (OSError,ValueError):raise common.Stop('FIREFOX_ARCHIVE_MISMATCH')
 
 
-def install_pinned_firefox(work):
+def archive_download_attempt(payload):
+    # The build's immutable Launchpad file URL is the final HTTPS response.
+    # Write package bytes to the private file and only curl's three-digit status to stderr.
+    args = ['/usr/bin/curl','--disable','--silent','--fail','--noproxy','*','--proto','=https',
+            '--connect-timeout','15','--max-time','480','--max-filesize',str(FIREFOX_DEB_SIZE),
+            '--write-out','%{stderr}%{http_code}','--output','-',FIREFOX_DEB_URL]
+    try:
+        response = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=payload, stderr=subprocess.PIPE,
+                                  check=False, timeout=485)
+    except subprocess.TimeoutExpired:
+        return {'http':'UNAVAILABLE','transfer':'DEADLINE'}, True
+    except OSError:
+        return {'http':'UNAVAILABLE','transfer':'LOCAL_ERROR'}, False
+    status = response.stderr if re.fullmatch(rb'[1-5][0-9]{2}',response.stderr) else None
+    http = status.decode('ascii') if status else 'UNAVAILABLE'
+    codes = {0:'RETURNED',6:'RESOLVE_FAILED',7:'CONNECT_FAILED',18:'INCOMPLETE',22:'HTTP_ERROR',
+             28:'TIMED_OUT',35:'TLS_FAILED',56:'RECEIVE_FAILED',60:'TLS_FAILED',63:'TOO_LARGE'}
+    transfer = codes.get(response.returncode,'FAILED')
+    retry = (transfer == 'HTTP_ERROR' and http in ('408','500','502','503','504')
+             or (http in ('UNAVAILABLE','200') and transfer in
+                 ('RESOLVE_FAILED','CONNECT_FAILED','INCOMPLETE','TIMED_OUT','RECEIVE_FAILED')))
+    return {'http':http,'transfer':transfer}, retry
+
+
+def download_firefox(path, attempts):
+    # A failed GET may be repeated once before installation. Never retry bad bytes,
+    # an unexpected destination/status, or any install or browser operation.
+    for index in range(2):
+        try:
+            with path.open('xb') as payload:
+                observation, retry = archive_download_attempt(payload)
+        except FileExistsError:
+            raise common.Stop('FIREFOX_ARCHIVE_MISMATCH') from None
+        attempts.append(observation)
+        if observation == {'http':'200','transfer':'RETURNED'}:
+            return archive_identity(path)
+        if not retry or index:
+            break
+        path.unlink()
+        time.sleep(1)
+    raise common.Stop('FIREFOX_DOWNLOAD_UNAVAILABLE')
+
+
+def install_pinned_firefox(work, attempts=None):
     # Reinstall only the exact already-installed version; never silently downgrade.
     current=common.run(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}','firefox'],
                        'FIREFOX_EXISTING_PACKAGE_UNAVAILABLE',output=True)
@@ -598,10 +641,7 @@ def install_pinned_firefox(work):
                 'FIREFOX_EXISTING_PACKAGE_MISMATCH')
     deb=work/'firefox-arm64.deb'
     common.need(not os.path.lexists(deb),'FIREFOX_ARCHIVE_MISMATCH')
-    common.run(['/usr/bin/curl','--fail','--silent','--noproxy','*','--proto','=https','--max-time','300',
-                '--max-filesize',str(FIREFOX_DEB_SIZE),'--output',str(deb),FIREFOX_DEB_URL],
-               'FIREFOX_DOWNLOAD_UNAVAILABLE',timeout=310)
-    identity=archive_identity(deb)
+    identity=download_firefox(deb, [] if attempts is None else attempts)
     for field,expected in (('Package','firefox'),('Version',firefox_runtime.EXPECTED_VERSION),('Architecture','arm64')):
         got=common.run(['/usr/bin/dpkg-deb','-f',str(deb),field],'FIREFOX_ARCHIVE_MISMATCH',output=True)
         common.need(got==expected.encode()+b'\n','FIREFOX_ARCHIVE_MISMATCH')
@@ -846,7 +886,8 @@ def main(args):
         work_identity=(work.stat().st_dev,work.stat().st_ino)
         facts['stage']='PUBLIC_PACKAGE';archive=prepare_public_source(work);facts['package']='APPROVED_XPI'
         facts['stage']='FIREFOX_PACKAGE'
-        archive_binary_sha=install_pinned_firefox(work);facts['firefoxArchive']='EXACT_DEB_REINSTALLED'
+        facts['archiveRequests']=[]
+        archive_binary_sha=install_pinned_firefox(work,facts['archiveRequests']);facts['firefoxArchive']='EXACT_DEB_REINSTALLED'
         binary=os.path.realpath('/usr/lib/firefox/firefox')
         package=inspect_bound_package(facts,binary)
         common.need(type(package.get('version')) is str and re.fullmatch(r'[0-9][A-Za-z0-9.+:~_-]{0,80}',package['version'])
