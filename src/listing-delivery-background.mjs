@@ -40,7 +40,7 @@ function comparableCapture(capture) {
   return listing ? { ...listing, binding } : null;
 }
 
-export async function captureIsCurrent(api, { binding, payload, bytes }, signal) {
+export async function captureIsCurrent(api, { binding, payload, bytes }, signal, firefoxPermission = null) {
   let invalidated = !!signal?.aborted;
   const bindings = [
     [api.tabs?.onActivated, ({ tabId, windowId }) => {
@@ -50,6 +50,13 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal)
       if (windowId !== binding.windowId) invalidated = true;
     }],
   ];
+  if (firefoxPermission) bindings.push(
+    [api.permissions?.onRemoved, () => { invalidated = true; }],
+    [api.tabs?.onRemoved, tabId => { if (tabId === binding.tabId) invalidated = true; }],
+    [api.tabs?.onUpdated, (tabId, change) => {
+      if (tabId === binding.tabId && (change?.status === 'loading' || 'url' in (change ?? {}))) invalidated = true;
+    }],
+  );
   if (invalidated || typeof api.windows?.get !== 'function' ||
       bindings.some(([event]) => typeof event?.addListener !== 'function' ||
       typeof event.removeListener !== 'function')) return false;
@@ -87,6 +94,7 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal)
       listening.push([event, listener]);
     }
     signal?.addEventListener('abort', abort, { once: true });
+    if (firefoxPermission && !await firefoxPermission(api)) return false;
     if (!await activeMatches() || !await stillReviewed({ documentIds: [binding.documentId] }) || !await activeMatches()) return false;
     return await stillReviewed({ frameIds: [0] }) && !invalidated;
   } finally {
@@ -111,7 +119,7 @@ async function bounded(operation, timeoutMs, fallback) {
 }
 
 export function createDeliveryBroker({
-  readRecord, writeRecord, sendNative, checkCapture,
+  readRecord, writeRecord, sendNative, checkCapture, checkStatusPermission = null,
   mintId = () => crypto.randomUUID(), now = Date.now, timeoutMs = 8000,
 }) {
   let queue = Promise.resolve();
@@ -196,6 +204,8 @@ export function createDeliveryBroker({
   }
 
   async function exchange(request) {
+    if (request.kind === 'STATUS' && checkStatusPermission &&
+        !await bounded(checkStatusPermission, timeoutMs, false)) return null;
     const startedAt = now();
     const reply = await bounded(() => sendNative(request), timeoutMs, null);
     return decodeReply(reply, request, startedAt, now());
@@ -348,13 +358,14 @@ export function createDeliveryBroker({
   };
 }
 
-export function installDelivery(api) {
+export function installDelivery(api, firefoxPermission = null) {
   const { runtime, storage } = api;
   const broker = createDeliveryBroker({
     readRecord: async () => (await storage.local.get(STORAGE_KEY))[STORAGE_KEY] ?? null,
     writeRecord: record => record ? storage.local.set({ [STORAGE_KEY]: record }) : storage.local.remove(STORAGE_KEY),
-    checkCapture: (capture, signal) => captureIsCurrent(api, capture, signal),
-    sendNative: request => new Promise((resolve, reject) => {
+    checkCapture: (capture, signal) => captureIsCurrent(api, capture, signal, firefoxPermission),
+    checkStatusPermission: firefoxPermission && (() => firefoxPermission(api)),
+    sendNative: firefoxPermission ? request => runtime.sendNativeMessage(HOST_NAME, request) : request => new Promise((resolve, reject) => {
       runtime.sendNativeMessage(HOST_NAME, request, reply => {
         if (runtime.lastError) reject(new Error('Native delivery unavailable'));
         else resolve(reply);
@@ -364,9 +375,13 @@ export function installDelivery(api) {
   runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.channel !== 'listing-delivery' || sender?.id !== runtime.id ||
       sender.url !== runtime.getURL('popup.html') || sender.tab) return false;
+    if (firefoxPermission) return broker(message);
     void broker(message).then(sendResponse);
     return true;
   });
 }
 
-if (globalThis.chrome?.runtime?.onMessage) installDelivery(globalThis.chrome);
+if (globalThis.chrome?.runtime?.onMessage &&
+    globalThis.chrome.runtime.getManifest()?.background?.service_worker === 'listing-delivery-background.mjs') {
+  installDelivery(globalThis.chrome);
+}

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory = $true)][string]$OutputDirectory)
+param([Parameter(Mandatory = $true)][string]$OutputDirectory, [switch]$FirefoxDelivery)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -12,6 +12,12 @@ if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directo
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
 if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw 'OutputDirectory is not a directory.' }
 $packages = @(@('chromium', 'kareero-chromium.zip'), @('firefox', 'kareero-firefox.xpi'))
+if ($FirefoxDelivery) {
+  $packages = ,@('firefox-paired', 'kareero-firefox-paired.xpi')
+  foreach ($leaf in @('manifest.firefox-paired.json', 'firefox-listing-background.mjs', 'firefox-transfer-permission.mjs')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
+  }
+}
 foreach ($package in $packages) { if (Test-Path -LiteralPath (Join-Path $output $package[1])) { throw 'Output package already exists.' } }
 Add-Type -AssemblyName System.IO.Compression
 foreach ($package in $packages) {
@@ -22,8 +28,13 @@ foreach ($package in $packages) {
     try {
       $mapping = @([pscustomobject]@{ Source = "manifest.$($package[0]).json"; Name = 'manifest.json' })
       foreach ($leaf in $leaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
-      if ($package[0] -eq 'chromium') {
+      if ($package[0] -in @('chromium','firefox-paired')) {
         foreach ($leaf in $chromiumDelivery) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
+      }
+      if ($package[0] -eq 'firefox-paired') {
+        foreach ($leaf in @('firefox-listing-background.mjs','firefox-transfer-permission.mjs')) {
+          $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf }
+        }
       }
       foreach ($entry in $mapping) {
         $input = [System.IO.File]::OpenRead((Join-Path $source $entry.Source))

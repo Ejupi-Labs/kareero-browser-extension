@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync } from 'node
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 
 const source = new URL('../src/', import.meta.url), builder = new URL('../tools/package.ps1', import.meta.url);
@@ -53,5 +54,40 @@ test('allowlisted test packages carry exact runtime bytes and minimum manifests'
     for (const file of ['kareero-chromium.zip', 'kareero-firefox.xpi']) assert.deepEqual(readFileSync(join(checked, file)), readFileSync(join(second, file)), file);
     const retry = spawnSync('pwsh', ['-NoProfile', '-File', decodeURIComponent(builder.pathname.replace(/^\/(?=[A-Za-z]:)/, '')), '-OutputDirectory', checked], {encoding: 'utf8', timeout: 30000});
     assert.notEqual(retry.status, 0);
+  } finally { rmSync(checked, {recursive: true, force: true}); }
+});
+
+test('paired Firefox package is selected separately and requires explicit transfer grants', () => {
+  const checked = realpathSync(mkdtempSync(join(tmpdir(), 'firefox-listing-package-')));
+  assert.ok(resolve(checked).startsWith(resolve(realpathSync(tmpdir())) + sep));
+  const build = (...args) => spawnSync('pwsh', ['-NoProfile', '-File', fileURLToPath(builder),
+    '-OutputDirectory', checked, ...args], {encoding: 'utf8', timeout: 30000});
+  try {
+    const defaults = build();
+    assert.equal(defaults.status, 0, defaults.stderr);
+    const previewPath = join(checked, 'kareero-firefox.xpi');
+    const chromePath = join(checked, 'kareero-chromium.zip');
+    const pairedPath = join(checked, 'kareero-firefox-paired.xpi');
+    const preview = readFileSync(previewPath), chromium = readFileSync(chromePath);
+    assert.throws(() => readFileSync(pairedPath), {code: 'ENOENT'});
+    const paired = build('-FirefoxDelivery');
+    assert.equal(paired.status, 0, paired.stderr);
+    assert.deepEqual(readFileSync(previewPath), preview);
+    assert.deepEqual(readFileSync(chromePath), chromium);
+    const entries = unzip(readFileSync(pairedPath));
+    const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+    assert.equal(manifest.browser_specific_settings.gecko.id, 'listing-inbox@kareero.org');
+    assert.deepEqual([...manifest.permissions].sort(), ['activeTab','scripting','storage']);
+    assert.deepEqual(manifest.optional_permissions, ['nativeMessaging']);
+    const data = manifest.browser_specific_settings.gecko.data_collection_permissions;
+    assert.deepEqual(data.required, ['none']);
+    assert.deepEqual([...data.optional].sort(), ['browsingActivity','websiteContent']);
+    assert.ok(manifest.background.scripts.every(script => entries.has(script)));
+    assert.equal(manifest.background.scripts.length, 1);
+    assert.equal(manifest.background.type, 'module');
+    assert.equal(manifest.background.service_worker, undefined);
+    for (const key of ['host_permissions','optional_host_permissions','content_scripts','externally_connectable'])
+      assert.equal(Object.hasOwn(manifest, key), false);
+    assert.notEqual(build('-FirefoxDelivery').status, 0);
   } finally { rmSync(checked, {recursive: true, force: true}); }
 });

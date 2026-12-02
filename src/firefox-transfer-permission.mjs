@@ -1,0 +1,87 @@
+const dataTypes = ['browsingActivity', 'websiteContent'];
+
+async function readGrant(api) {
+  try {
+    const grants = await api.permissions.getAll();
+    if (!Array.isArray(grants.permissions) || !Array.isArray(grants.data_collection)) return null;
+    return grants.permissions.includes('nativeMessaging') && dataTypes.every(type => grants.data_collection.includes(type));
+  } catch {
+    return null;
+  }
+}
+
+export async function hasFirefoxTransfer(api) { return await readGrant(api) === true; }
+
+export async function allowFirefoxTransfer(api, event) {
+  if (event?.isTrusted !== true) return false;
+  try {
+    // Firefox needs the permission request inside the original user activation.
+    const granted = await api.permissions.request({permissions: ['nativeMessaging'], data_collection: [...dataTypes]});
+    return granted === true && await hasFirefoxTransfer(api);
+  } catch {
+    return false;
+  }
+}
+
+export function mountFirefoxConsent(doc, api, changed) {
+  const region = doc.createElement('section');
+  region.setAttribute('aria-label', 'Local delivery permission');
+  const explainer = doc.createElement('p');
+  explainer.textContent = 'Send the reviewed title, employer if listed, excerpt, original URL, source, listing ID and read time to Kareero on this device. Firefox remembers your permission in this profile. The desktop host is registered for this OS user.';
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.hidden = true;
+  button.textContent = 'Allow local delivery';
+  button.className = 'secondary';
+  const details = doc.createElement('details');
+  const summary = doc.createElement('summary');
+  summary.textContent = 'Pair with the desktop';
+  const setup = doc.createElement('p');
+  setup.textContent = 'Use the Firefox pairing command from the matching Kareero desktop build under this OS account. The host can receive only from the Kareero Listing Inbox add-on. Pairing alone sends nothing.';
+  details.append(summary, setup);
+  const status = doc.createElement('p');
+  status.setAttribute('role', 'status');
+  region.append(explainer, details, button, status);
+  doc.getElementById('delivery').before(region);
+  let allowed = false, revision = 0, disposed = false;
+  const supported = typeof api.permissions?.getAll === 'function' && typeof api.permissions?.request === 'function';
+  const settle = (result, ticket, message = '') => {
+    if (disposed || ticket !== revision) return;
+    const hadFocus = doc.activeElement === button;
+    allowed = result === true;
+    button.hidden = allowed || result === null || !supported;
+    button.disabled = false;
+    status.textContent = allowed ? 'Local delivery is allowed. Choose Send when your preview is ready.'
+      : result === null || !supported ? 'Firefox delivery permission is unavailable. You can still read this listing.'
+      : message || 'You can read and preview without local delivery.';
+    changed();
+    if (hadFocus && button.hidden) {
+      const send = doc.getElementById('send');
+      (send && !send.hidden && !send.closest('[hidden]') ? send : doc.getElementById('read')).focus();
+    }
+  };
+  const refresh = () => {
+    const ticket = ++revision;
+    allowed = false;
+    changed();
+    void readGrant(api).then(value => settle(value, ticket));
+  };
+  button.addEventListener('click', event => {
+    if (!event.isTrusted || !supported || button.disabled) return;
+    const ticket = ++revision;
+    const result = allowFirefoxTransfer(api, event);
+    button.disabled = true;
+    void result.then(value => settle(value, ticket, 'Local delivery was not enabled. Your preview stays available.'));
+  });
+  api.permissions?.onAdded?.addListener(refresh);
+  api.permissions?.onRemoved?.addListener(refresh);
+  refresh();
+  return {
+    allowed: () => allowed,
+    dispose() {
+      disposed = true;
+      api.permissions?.onAdded?.removeListener(refresh);
+      api.permissions?.onRemoved?.removeListener(refresh);
+    },
+  };
+}
