@@ -128,12 +128,16 @@ def executable(info, root):
 def bundle_identity(app):
     require(app.is_dir() and app.suffix == ".app" and not app.is_symlink(), "Select the containing .app.")
     root = app / "Contents"
+    require(root.is_dir() and not root.is_symlink() and (root / "PlugIns").is_dir()
+            and not (root / "PlugIns").is_symlink(), "Missing or linked app bundle directory.")
     info = plistlib.loads((root / "Info.plist").read_bytes())
     require(info.get("CFBundleIdentifier") == APP_ID and info.get("CFBundlePackageType") == "APPL",
             "Wrong Safari containing app.")
     extensions = list((root / "PlugIns").glob("*.appex"))
     require(len(extensions) == 1 and not extensions[0].is_symlink(), "Expected one embedded Apple extension.")
     nested = extensions[0] / "Contents"
+    require(nested.is_dir() and not nested.is_symlink() and (nested / "Resources").is_dir()
+            and not (nested / "Resources").is_symlink(), "Missing or linked embedded bundle directory.")
     info_ext = plistlib.loads((nested / "Info.plist").read_bytes())
     require(info_ext.get("CFBundleIdentifier") == EXT_ID and info_ext.get("CFBundlePackageType") == "XPC!"
             and info_ext.get("NSExtension", {}).get("NSExtensionPointIdentifier") == "com.apple.Safari.web-extension"
@@ -166,6 +170,57 @@ def inspect(app, signed):
     return receipt
 
 
+def settings_for_target(xcode, target):
+    rows = json.loads(output(xcode + ["-target", target, "-showBuildSettings", "-json"]))
+    require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows),
+            "Xcode did not report target settings as a list.")
+    matches = [row["buildSettings"] for row in rows
+               if row.get("target") == target and row.get("buildSettings", {}).get("TARGET_NAME") == target]
+    if len(matches) != 1:
+        print(json.dumps({"requestedTarget": public_name(target),
+                          "reportedTargets": [public_name(row.get("target")) for row in rows]}),
+              file=sys.stderr, flush=True)
+        raise ValueError("Xcode did not report unique settings for the requested target.")
+    return matches[0]
+
+
+def public_name(value):
+    # Only public, generated names and identifiers belong in the hosted receipt.
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._ ()+-]{1,128}", value) else "<unavailable>"
+
+
+def macos_products(project, xcode):
+    inventory = json.loads(output(["xcodebuild", "-project", str(project), "-list", "-json"]))["project"]
+    names = inventory["targets"]
+    require(isinstance(names, list) and names and len(names) == len(set(names)),
+            "Xcode did not list distinct project targets.")
+    print(json.dumps({"targets": [public_name(name) for name in names],
+                      "schemes": [public_name(name) for name in inventory.get("schemes", [])]}),
+          file=sys.stderr, flush=True)
+    by_type = {}
+    for name in names:
+        settings = settings_for_target(xcode, name)
+        selected = {key: public_name(settings.get(key)) for key in
+                    ("TARGET_NAME", "PRODUCT_TYPE", "PLATFORM_NAME", "WRAPPER_EXTENSION", "PRODUCT_BUNDLE_IDENTIFIER")}
+        print(json.dumps({"generatedTarget": selected}), file=sys.stderr, flush=True)
+        if settings.get("PLATFORM_NAME") == "macosx":
+            by_type.setdefault(settings.get("PRODUCT_TYPE"), []).append(name)
+    apps = by_type.get("com.apple.product-type.application", [])
+    extensions = by_type.get("com.apple.product-type.app-extension", [])
+    require(len(apps) == len(extensions) == 1, "Expected a unique macOS application and app-extension target.")
+    return apps[0], extensions[0]
+
+
+def effective_product(xcode, target, suffix, product_type, identifier):
+    settings = settings_for_target(xcode, target)
+    name = settings.get("FULL_PRODUCT_NAME")
+    require(settings.get("PLATFORM_NAME") == "macosx" and settings.get("PRODUCT_TYPE") == product_type
+            and settings.get("WRAPPER_EXTENSION") == suffix and settings.get("PRODUCT_BUNDLE_IDENTIFIER") == identifier
+            and isinstance(name, str) and Path(name).name == name and Path(name).suffix == "." + suffix,
+            "The effective native product, platform or bundle identifier differs from the reviewed target.")
+    return name
+
+
 def build(dest):
     apple_worker()
     fresh(dest)
@@ -181,21 +236,23 @@ def build(dest):
     handlers = list(project_root.rglob("SafariWebExtensionHandler.swift"))
     require(len(projects) == 1 and len(handlers) == 1, "Generated project or Apple extension handler is ambiguous.")
     shutil.copyfile(ROOT / "safari/PreviewRequestHandler.swift", handlers[0])
-    xcode = ["xcodebuild", "-project", str(projects[0]), "-configuration", "Release", "-sdk", "macosx"]
-    settings = json.loads(output(xcode + ["-alltargets", "-showBuildSettings", "-json"]))
-    app_targets = [row["target"] for row in settings
-                   if row.get("buildSettings", {}).get("PRODUCT_BUNDLE_IDENTIFIER") == APP_ID]
-    ext_targets = [row["target"] for row in settings
-                   if row.get("buildSettings", {}).get("PRODUCT_BUNDLE_IDENTIFIER") == EXT_ID]
-    require(len(app_targets) == len(ext_targets) == 1 and app_targets[0] != ext_targets[0],
-            "Generated Xcode bundle identifiers do not match the reviewed pair.")
+    project = projects[0]
+    xcode = ["xcodebuild", "-project", str(project), "-configuration", "Release", "-sdk", "macosx"]
+    app_target, extension_target = macos_products(project, xcode)
     products = dest / "Products"
-    subprocess.run(xcode + ["-target", app_targets[0], "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
-                            "ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO", "CONFIGURATION_BUILD_DIR=" + str(products),
-                            "build"], check=True, timeout=900)
-    apps = list(products.glob("*.app"))
-    require(len(apps) == 1, "Native build did not produce the unique containing app.")
-    return {"build": inspect(apps[0], False), "project": str(projects[0]), "bundle": str(apps[0]),
+    # Xcode evaluates the wrapper suffix in each target's scope, including the embedded dependency.
+    build_command = xcode + ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "ARCHS=arm64",
+                             "ONLY_ACTIVE_ARCH=NO", "CONFIGURATION_BUILD_DIR=" + str(products),
+                             "KAREERO_BUNDLE_IDENTIFIER_app=" + APP_ID, "KAREERO_BUNDLE_IDENTIFIER_appex=" + EXT_ID,
+                             "PRODUCT_BUNDLE_IDENTIFIER=$(KAREERO_BUNDLE_IDENTIFIER_$(WRAPPER_EXTENSION))"]
+    app_name = effective_product(build_command, app_target, "app", "com.apple.product-type.application", APP_ID)
+    extension_name = effective_product(build_command, extension_target, "appex", "com.apple.product-type.app-extension", EXT_ID)
+    subprocess.run(build_command + ["-target", app_target, "build"], check=True, timeout=900)
+    app = products / app_name
+    require(list(products.glob("*.app")) == [app], "Native build did not produce the selected unique containing app.")
+    require((app / "Contents" / "PlugIns" / extension_name).is_dir(),
+            "The embedded product does not match the selected extension target.")
+    return {"build": inspect(app, False), "project": str(project), "bundle": str(app),
             "xcode": output(["xcodebuild", "-version"]), "channel": "unsigned build verification"}
 
 
