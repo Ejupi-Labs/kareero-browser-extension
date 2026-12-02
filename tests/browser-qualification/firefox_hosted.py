@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -633,12 +634,46 @@ def download_firefox(path, attempts):
     raise common.Stop('FIREFOX_DOWNLOAD_UNAVAILABLE')
 
 
-def install_pinned_firefox(work, attempts=None):
-    # Reinstall only the exact already-installed version; never silently downgrade.
+def require_installed_firefox():
     current=common.run(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}','firefox'],
                        'FIREFOX_EXISTING_PACKAGE_UNAVAILABLE',output=True)
     common.need(current==('ii |'+firefox_runtime.EXPECTED_VERSION+'|arm64').encode(),
                 'FIREFOX_EXISTING_PACKAGE_MISMATCH')
+
+
+def reinstall_guard(package, version, architecture, digest, witness, uid, gid):
+    # APT v1 passes one archive path per line while it holds the package-manager lock.
+    # A skipped transaction invokes no unpack hook. Create the witness as the runner.
+    query = shlex.join(['/usr/bin/dpkg-query','-W','-f=${db:Status-Abbrev}|${Version}|${Architecture}',package])
+    record = shlex.join(['/usr/bin/setpriv','--reuid',str(uid),'--regid',str(gid),'--clear-groups',
+                         '--no-new-privs','--','/usr/bin/mkdir','-m','0700','--',str(witness)])
+    expected = shlex.quote('ii |' + version + '|' + architecture)
+    expected_hash = shlex.quote(digest + '  -')
+    return ('set -eu; IFS= read -r archive; if IFS= read -r extra; then exit 1; fi; '
+            f'test "$({query})" = {expected}; '
+            f'test "$(/usr/bin/sha256sum < "$archive")" = {expected_hash}; exec {record}')
+
+
+def reinstall_existing_firefox(deb):
+    witness = deb.parent / 'firefox-reinstall-selected'
+    common.need(not os.path.lexists(witness), 'FIREFOX_INSTALL_UNAVAILABLE')
+    hook = reinstall_guard('firefox',firefox_runtime.EXPECTED_VERSION,'arm64',FIREFOX_DEB_SHA,
+                           witness,os.geteuid(), os.getegid())
+    require_installed_firefox()
+    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--reinstall',
+                '--only-upgrade','--no-remove','--no-install-recommends','-o','DPkg::Pre-Install-Pkgs::='+hook,
+                'install',str(deb)], 'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
+    require_installed_firefox()
+    try:
+        info = witness.lstat()
+        common.need(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode)==0o700
+                    and info.st_uid==os.geteuid() and info.st_gid==os.getegid(),'FIREFOX_INSTALL_UNAVAILABLE')
+    except OSError:
+        raise common.Stop('FIREFOX_INSTALL_UNAVAILABLE') from None
+
+
+def install_pinned_firefox(work, attempts=None):
+    require_installed_firefox()
     deb=work/'firefox-arm64.deb'
     common.need(not os.path.lexists(deb),'FIREFOX_ARCHIVE_MISMATCH')
     identity=download_firefox(deb, [] if attempts is None else attempts)
@@ -662,9 +697,7 @@ def install_pinned_firefox(work, attempts=None):
     common.need(archive_identity(deb)==identity,'FIREFOX_ARCHIVE_MISMATCH')
     common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-qq','update'],
                'APT_UNAVAILABLE',privileged=True,timeout=420)
-    common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--reinstall',
-                '--no-install-recommends','install',str(deb)],
-               'FIREFOX_INSTALL_UNAVAILABLE',privileged=True,timeout=600)
+    reinstall_existing_firefox(deb)
     common.run(['/usr/bin/env','DEBIAN_FRONTEND=noninteractive','/usr/bin/apt-get','-y','--no-install-recommends',
                 'install','xvfb','xauth','x11-utils','xdotool','wmctrl','openbox','python3-gi','gir1.2-atspi-2.0',
                 'at-spi2-core','dbus-x11','iproute2','libx11-6','libxres1'],'APT_UNAVAILABLE',privileged=True,timeout=600)

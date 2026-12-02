@@ -48,6 +48,67 @@ class PackageDownloadTests(unittest.TestCase):
         self.assertEqual(cmd.call_count,1)
         self.assertEqual(cmd.call_args.args[0][0],'/usr/bin/dpkg-query')
 
+    def test_disappearing_or_changed_package_after_update_never_reaches_privileged_install(self):
+        for state in ('absent','older','different-architecture'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as work:
+                steps = []
+                archive = Path(work)/'firefox-arm64.deb'
+                def download(path, attempts):
+                    self.assertEqual(path,archive)
+                    path.write_bytes(self.payload)
+                    return hosted.archive_identity(path)
+                def command(args, stage, **options):
+                    if args[0] == '/usr/bin/dpkg-query':
+                        if steps and steps[-1] == 'update':
+                            steps.append('recheck')
+                            if state == 'absent':
+                                raise hosted.common.Stop('FIREFOX_EXISTING_PACKAGE_UNAVAILABLE')
+                            return (b'ii |0.9|arm64' if state == 'older' else
+                                    ('ii |'+hosted.firefox_runtime.EXPECTED_VERSION+'|amd64').encode())
+                        return ('ii |'+hosted.firefox_runtime.EXPECTED_VERSION+'|arm64').encode()
+                    if args[1] == '-f':
+                        return {'Package':b'firefox','Version':hosted.firefox_runtime.EXPECTED_VERSION.encode(),
+                                'Architecture':b'arm64'}[args[-1]]+b'\n'
+                    if args[1] == '-x':
+                        binary = Path(args[-1])/'usr/lib/firefox/firefox'
+                        binary.parent.mkdir(parents=True)
+                        binary.write_bytes(self.payload)
+                        return
+                    self.assertEqual(args[-1],'update')
+                    self.assertTrue(options['privileged'])
+                    steps.append('update')
+                with patch.object(hosted,'download_firefox',side_effect=download), patch.object(hosted.common,'run',side_effect=command), \
+                     patch.object(hosted,'FIREFOX_BINARY_SHA',hosted.FIREFOX_DEB_SHA), patch.object(hosted,'FIREFOX_BINARY_SIZE',len(self.payload)):
+                    with self.assertRaisesRegex(hosted.common.Stop,'FIREFOX_EXISTING_PACKAGE_'):
+                        hosted.install_pinned_firefox(Path(work))
+                self.assertEqual(steps,['update','recheck'])
+
+    def test_skip_success_or_failed_post_readback_cannot_claim_reinstall(self):
+        for write_witness, post_matches in ((False,True),(True,False),(True,True)):
+            with self.subTest(witness=write_witness,post=post_matches), tempfile.TemporaryDirectory() as work:
+                deb=Path(work)/'firefox.deb'
+                steps=[]
+                def command(args, stage, **options):
+                    if args[0] == '/usr/bin/dpkg-query':
+                        steps.append('read')
+                        return (b'ii |wrong|arm64' if len(steps)>1 and not post_matches else
+                                ('ii |'+hosted.firefox_runtime.EXPECTED_VERSION+'|arm64').encode())
+                    self.assertTrue(options['privileged'])
+                    self.assertIn('--only-upgrade',args)
+                    self.assertIn('--no-remove',args)
+                    self.assertTrue(args[args.index('-o')+1].startswith('DPkg::Pre-Install-Pkgs::='))
+                    self.assertEqual(args[-2:],['install',str(deb)])
+                    steps.append('install')
+                    if write_witness:
+                        (deb.parent/'firefox-reinstall-selected').mkdir(mode=0o700)
+                with patch.object(hosted.common,'run',side_effect=command):
+                    if write_witness and post_matches:
+                        hosted.reinstall_existing_firefox(deb)
+                    else:
+                        with self.assertRaises(hosted.common.Stop):
+                            hosted.reinstall_existing_firefox(deb)
+                self.assertEqual(steps,['read','install','read'])
+
     def test_exact_librarian_https_without_redirect_config_or_proxy(self):
         identity = self.fetch([(0,b'200',self.payload)])
         self.assertEqual(identity[2],len(self.payload))
