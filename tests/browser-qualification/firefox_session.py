@@ -287,6 +287,15 @@ def project_pointer_menu(value,stage,reason,progress):
     return dict(value)
 
 
+PANEL_ACTION_FAILURES = {
+    'POINTER_PANEL_TREE_UNAVAILABLE', 'POINTER_PANEL_NOT_FOUND', 'POINTER_PANEL_AMBIGUOUS',
+    'POINTER_PANEL_SCOPE_UNAVAILABLE', 'POINTER_PANEL_CHANGED',
+    'POINTER_PRIMARY_NOT_FOUND', 'POINTER_PRIMARY_AMBIGUOUS',
+}
+
+REASONS.update(PANEL_ACTION_FAILURES)
+
+
 def pointer_progress_valid(value,stage,origin):
     if value.get('inputVariant')!='POINTER' or value.get('outcome')!='INCOMPLETE':return False
     if any(k in value for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
@@ -363,6 +372,17 @@ READBACK_REASONS=('CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE','CHOOSER_LOC_AFTER
 
 
 def readback_reason_valid(value,stage):
+    reason = value.get('reason')
+    if type(reason) is str and reason in PANEL_ACTION_FAILURES:
+        progress = value.get('pointerProgress')
+        gate = project_pointer_gate(value.get('pointerGateDiagnostic'), stage, reason, progress)
+        return (value.get('inputVariant') == 'POINTER' and stage == 'FIRST_TOOLBAR_OPEN'
+                and progress in ('EXTENSIONS_CLICK_RETURNED', 'PRIMARY_BOUND')
+                and value.get('outcome') == 'INCOMPLETE'
+                and value.get('installEvidence') == {
+                    'view': 'ABOUT_SUPPORT', 'before': 'ABSENT', 'after': 'ACTIVE_MATCH',
+                    'popupOrigin': 'PROFILE_MAPPING_ONLY'}
+                and gate is not None and gate['phase'] == 'READY')
     if value.get('reason') not in READBACK_REASONS:return True
     return (value.get('outcome')=='INCOMPLETE' and stage=='TEMPORARY_INSTALL'
             and value.get('inputVariant') in (None,'POINTER')

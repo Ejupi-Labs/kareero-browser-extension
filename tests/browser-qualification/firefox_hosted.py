@@ -231,6 +231,15 @@ def project_pointer_menu(value,stage,reason,progress):
     return dict(value)
 
 
+PANEL_ACTION_FAILURES = {
+    'POINTER_PANEL_TREE_UNAVAILABLE', 'POINTER_PANEL_NOT_FOUND', 'POINTER_PANEL_AMBIGUOUS',
+    'POINTER_PANEL_SCOPE_UNAVAILABLE', 'POINTER_PANEL_CHANGED',
+    'POINTER_PRIMARY_NOT_FOUND', 'POINTER_PRIMARY_AMBIGUOUS',
+}
+
+DRIVER_REASONS.update(PANEL_ACTION_FAILURES)
+
+
 def pointer_progress_valid(value,stage,origin):
     if value.get('inputVariant')!='POINTER' or value.get('outcome')!='INCOMPLETE':return False
     if any(k in value for k in ('firstPopupProgress','reopenPopupProgress','keyboardMethod','keyboardProgress','keyboardRoute',*tuple(FACTS)[1:],'popupNativeWidth','popupNativeHeight')):return False
@@ -307,6 +316,17 @@ READBACK_REASONS=('CHOOSER_LOC_AFTER_NATIVE_READ_UNAVAILABLE','CHOOSER_LOC_AFTER
 
 
 def readback_reason_valid(value,stage):
+    reason = value.get('reason')
+    if type(reason) is str and reason in PANEL_ACTION_FAILURES:
+        progress = value.get('pointerProgress')
+        gate = project_pointer_gate(value.get('pointerGateDiagnostic'), stage, reason, progress)
+        return (value.get('inputVariant') == 'POINTER' and stage == 'FIRST_TOOLBAR_OPEN'
+                and progress in ('EXTENSIONS_CLICK_RETURNED', 'PRIMARY_BOUND')
+                and value.get('outcome') == 'INCOMPLETE'
+                and value.get('installEvidence') == {
+                    'view': 'ABOUT_SUPPORT', 'before': 'ABSENT', 'after': 'ACTIVE_MATCH',
+                    'popupOrigin': 'PROFILE_MAPPING_ONLY'}
+                and gate is not None and gate['phase'] == 'READY')
     if value.get('reason') not in READBACK_REASONS:return True
     return (value.get('outcome')=='INCOMPLETE' and stage=='TEMPORARY_INSTALL'
             and value.get('inputVariant') in (None,'POINTER')
@@ -482,8 +502,8 @@ PINS={
     'firefox-cgroup-launch.sh': '2bbe99c9be3a657e2fa45be666409d269349556f71fe3ffdf64699d2af41f4ff',
     'firefox-browser-namespace.sh': 'b815218ed40bfc3d7171ebc1ced576bfac961a1f7888e6a9d92f9d8903c81251',
     'firefox-dbus-daemon.sh': 'e77924a2ea8e6e177c3472bedec5a9a46560f5cf54d1a4fa0dbb3beed980dd7f',
-    'firefox_session.py': '96b6b7f5644e2fa5659e07e27c385e160e16a61c2fa9d96d45ed479ae79f23fe',
-    'firefox-journey.py': '8695ba901424f85df3734189e92011bb73a39b33c8396268c5a7904b76a0610c',
+    'firefox_session.py': 'c12919ecd5af215401980eb5f09b92c3deb1ee8fa43a0b4576a1326d7821c291',
+    'firefox-journey.py': 'b8b59257ac0953691d78c553cb1aa4a156d8c330a4343bb163e40b05e32fa0db',
     'firefox_identity.py': 'fedad0b7f555c40cf95f013bc4a1b0e8a29a24e7b2092a24553293f937a3576b',
     'firefox_runtime.py': '7dddff8b23fb7819bb544ebc57de6dcce1b3e1445e33db70db8578a8a7248d61',
     'firefox_scope_probe.py': '60237ebf22ca8b37414e63137582356ae6f4ab7c9e75706cacce3e8127b103e9',
