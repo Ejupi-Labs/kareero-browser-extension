@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Kareero Listing Inbox",
+  "version": "0.1.0",
+  "description": "Review a listing and choose whether to send it to Kareero on this device.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "optional_permissions": ["nativeMessaging"],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "listing-inbox@kareero.org",
+      "strict_min_version": "153.0",
+      "data_collection_permissions": {"required":["none"],"optional":["browsingActivity","websiteContent"]}
+    }
+  },
+  "background": {"scripts":["firefox-listing-background.mjs"],"type":"module"},
+  "action": {
+    "default_title":"Kareero Listing Inbox",
+    "default_popup":"popup.html",
+    "default_icon":{"16":"icons/kareero-16.png","32":"icons/kareero-32.png","48":"icons/kareero-48.png"}
+  },
+  "icons":{"16":"icons/kareero-16.png","32":"icons/kareero-32.png","48":"icons/kareero-48.png"}
+}
