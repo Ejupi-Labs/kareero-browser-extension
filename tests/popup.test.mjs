@@ -513,7 +513,22 @@ test('inconsistent undispatched receipts do not permit a new send', async () => 
   }
 });
 
-test('previous-check recovery preserves the reviewed preview and focused Send control', async () => {
+// These DOM tests exercise reply rendering. The delivery integration tests
+// drive both ends of a port, including the browser's focus challenges.
+function mockPopupTransport(t, runtime) {
+  globalThis.window = Object.assign(new EventTarget(), {
+    document: new EventTarget(), navigator: {serviceWorker: new EventTarget()},
+  });
+  t.after(() => { delete globalThis.window; });
+  runtime.connect = () => {
+    const onMessage = event();
+    return {onMessage, onDisconnect: event(), disconnect() {},
+      postMessage(message) { runtime.sendMessage(message, reply => onMessage.emit(reply)); },
+    };
+  };
+}
+
+test('previous-check recovery preserves the reviewed preview and focused Send control', async t => {
   const f = setup(), elements = new Map(), messages = [];
   let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
   f.api.runtime = {
@@ -528,6 +543,7 @@ test('previous-check recovery preserves the reviewed preview and focused Send co
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
   const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
+  mockPopupTransport(t, f.api.runtime);
   const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.check(); await controller.read();
   elements.get('send').focus(); await controller.send();
   assert.equal(doc.activeElement, elements.get('send')); assert.equal(elements.get('send').hidden, false); assert.equal(elements.get('send').attributes['aria-disabled'], 'true');
@@ -535,7 +551,7 @@ test('previous-check recovery preserves the reviewed preview and focused Send co
   assert.deepEqual(messages, ['load','check','send']); controller.dispose();
 });
 
-test('a late predecessor refusal preserves the focused Check control and preview', async () => {
+test('a late predecessor refusal preserves the focused Check control and preview', async t => {
   const f = setup(), elements = new Map(), messages = [];
   let loaded, sendReply, checkReply, checks = 0;
   const loadedPromise = new Promise(resolve => { loaded = resolve; });
@@ -552,6 +568,7 @@ test('a late predecessor refusal preserves the focused Check control and preview
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
   const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
+  mockPopupTransport(t, f.api.runtime);
   const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.read(); await controller.send();
   elements.get('check').focus(); const pendingCheck = controller.check(); await flush();
   sendReply(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, canCheck: true})); await flush();
@@ -560,7 +577,7 @@ test('a late predecessor refusal preserves the focused Check control and preview
   await controller.check(); assert.deepEqual(messages, ['load', 'send', 'check', 'check']); controller.dispose();
 });
 
-test('Chromium popup loads metadata only and accepts delivery only from a trusted activation', async () => {
+test('Chromium popup loads metadata only and accepts delivery only from a trusted activation', async t => {
   const f = setup(), elements = new Map(), messages = [];
   let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
   f.api.runtime = {
@@ -570,6 +587,7 @@ test('Chromium popup loads metadata only and accepts delivery only from a truste
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
   const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
+  mockPopupTransport(t, f.api.runtime);
   const controller = mountPopup(doc, f.api);
   await Promise.race([loadedPromise, new Promise((_,reject) => setTimeout(() => reject(new Error('Delivery client did not load')), 1000))]); await flush();
   assert.deepEqual(messages.map(message => message.action), ['load']); assert.equal(f.calls.length, 0); assert.equal(elements.get('send').hidden, true);

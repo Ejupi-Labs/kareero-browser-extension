@@ -370,7 +370,7 @@ function browserEvent() {
   return {
     addListener(listener) { listeners.add(listener); },
     removeListener(listener) { listeners.delete(listener); },
-    emit(value) { for (const listener of listeners) listener(value); },
+    emit(...args) { for (const listener of [...listeners]) listener(...args); },
     get size() { return listeners.size; },
   };
 }
@@ -397,7 +397,7 @@ test('rejoins the visible tab and the approved source values immediately before 
   assert.equal(await captureIsCurrent(makeApi({ final: { ...observation, title: 'Changed at the final read' } }), approved), false);
 });
 
-test('accepts only the popup sender and uses the fixed host through the browser API', async () => {
+test('one-shot Chromium messages can load metadata but cannot submit or retry', async () => {
   let listener, stored = {}, sends = 0;
   const extension = 'abcdefghijklmnopabcdefghijklmnop';
   const popup = 'chrome-extension://' + extension + '/popup.html';
@@ -422,8 +422,11 @@ test('accepts only the popup sender and uses the fixed host through the browser 
   const client = createDeliveryClient({ runtime });
   assert.equal((await client.load()).outcome, 'EMPTY');
   assert.equal(sends, 0);
-  assert.equal((await client.send(capture, operationId)).received, true);
-  assert.equal(sends, 1);
+  assert.equal((await client.send(capture, operationId)).received, false);
+  for (const action of ['send', 'retry']) {
+    assert.equal(listener(message(action, capture), {id: extension, url: popup}, () => assert.fail('one-shot approval')), false);
+  }
+  assert.equal(sends, 0);
 });
 
 test('paired Firefox uses its own popup UUID, Promise transport and a live permission check', async () => {
@@ -487,17 +490,17 @@ test('paired Firefox uses its own popup UUID, Promise transport and a live permi
   assert.equal(sent.length,1);
 });
 
-async function popupSurface(nativeReply, operations = [operationId], timeoutMs = 8000, actionPopup = false) {
+async function popupSurface(nativeReply, operations = [operationId], timeoutMs = 8000) {
   const calls = [], faults = {};
   let receive, storage = {}, view, observedAt = observation.observedAt, operationIndex = 0, controller;
   const extension = 'abcdefghijklmnopabcdefghijklmnop';
   const popup = 'chrome-extension://' + extension + '/popup.html';
   const onActivated = browserEvent(), onFocusChanged = browserEvent();
-  const windows = { onFocusChanged, async get(id) {
+  const windows = { onFocusChanged, getCurrent: async () => ({id: faults.popupWindowId ?? 3}), async get(id) {
     faults.onWindowQuery?.(id);
     return { id, focused: faults.windowFocused !== false };
   } };
-  const tabs = { onActivated, query: async () => {
+  const tabs = { onActivated, onRemoved: browserEvent(), onUpdated: browserEvent(), onReplaced: browserEvent(), query: async () => {
     faults.onTabQuery?.();
     return [{ id: 7, windowId: 3, active: true, url: FIXTURE_URL }];
   } };
@@ -511,7 +514,8 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
     return [{ frameId: 0, documentId: capture.binding.documentId, result }];
   } };
   const runtime = {
-    id: extension, getURL: () => popup, onMessage: { addListener: listener => { receive = listener; } },
+    id: extension, getURL: path => 'chrome-extension://' + extension + '/' + path,
+    onMessage: { addListener: listener => { receive = listener; } },
     sendMessage: (message, reply) => receive(message, { id: extension, url: popup }, reply),
     sendNativeMessage: (host, sent, reply) => {
       assert.equal(host, HOST_NAME);
@@ -523,37 +527,39 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
   popupWindow.document = Object.assign(new EventTarget(), {
     visibilityState: 'visible', hasFocus: () => faults.popupFocused !== false,
   });
-  const extensionViews = { getViews: ({type, windowId}) =>
-    type === 'popup' && windowId === (faults.popupWindowId ?? 3) ? [popupWindow] : [] };
-  if (actionPopup) {
-    runtime.onConnect = browserEvent();
-    runtime.connect = ({name}) => {
-      const makePort = () => ({name, onMessage: browserEvent(), onDisconnect: browserEvent()});
-      const client = makePort(), worker = makePort();
-      worker.sender = {id: extension, url: popup};
-      let connected = true;
-      function disconnect() {
-        if (!connected) return;
-        connected = false;
-        client.onDisconnect.emit();
-        worker.onDisconnect.emit();
-      }
-      for (const [from, to] of [[client, worker], [worker, client]]) {
-        from.disconnect = disconnect;
-        from.postMessage = value => {
-          if (!connected) throw new Error('Port closed');
-          queueMicrotask(() => { if (connected) to.onMessage.emit(structuredClone(value)); });
-        };
-      }
-      faults.disconnect = disconnect;
-      runtime.onConnect.emit(worker);
-      return client;
-    };
-  }
-  const windowClients = {matchAll: async () => faults.popupClients ?? [
-    {url: popup, id: 'popup-client', focused: true, visibilityState: 'visible'},
-  ]};
-  const restartWorker = () => installDelivery({ runtime, tabs, windows, scripting, storage: { local: {
+  popupWindow.navigator = {serviceWorker: new EventTarget()};
+  const extensionViews = { getViews: ({type}) => type === 'popup' && !faults.foreignView ? [popupWindow] : [] };
+  runtime.connect = ({name}) => {
+    const makePort = () => ({name, onMessage: browserEvent(), onDisconnect: browserEvent()});
+    const client = makePort(), worker = makePort();
+    worker.sender = faults.sender ?? {id: extension, url: popup};
+    let connected = true;
+    function disconnect() {
+      if (!connected) return;
+      connected = false;
+      client.onDisconnect.emit();
+      worker.onDisconnect.emit();
+    }
+    for (const [from, to] of [[client, worker], [worker, client]]) {
+      from.disconnect = disconnect;
+      from.postMessage = value => {
+        if (!connected) throw new Error('Port closed');
+      if (faults.writeFailed && from === client) throw new Error('Port write failed');
+      queueMicrotask(() => { if (connected) to.onMessage.emit(structuredClone(value)); });
+      };
+    }
+    faults.disconnect = disconnect;
+    runtime.onConnect.emit(worker);
+    return client;
+  };
+  const windowClient = {url: popup, id: 'popup-client', focused: true, visibilityState: 'visible',
+    postMessage(data) {
+      const event = Object.assign(new Event('message'), {data, source: {scriptURL: runtime.getURL('listing-delivery-background.mjs')}});
+      queueMicrotask(() => popupWindow.navigator.serviceWorker.dispatchEvent(event));
+    },
+  };
+  const windowClients = {matchAll: async () => faults.popupClients ?? [windowClient]};
+  const local = {
     get: async () => {
       if (faults.readbackFailed) {
         faults.readbackFailed = false;
@@ -592,7 +598,11 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
       if (faults.restore) throw new Error('Temporary rollback failure');
       storage = {};
     },
-  } } }, null, windowClients);
+  };
+  const restartWorker = () => {
+    runtime.onConnect = browserEvent();
+    installDelivery({ runtime, tabs, windows, scripting, storage: {local} }, null, windowClients);
+  };
   async function reopenPopup() {
     controller?.dispose();
     controller = createController({
@@ -604,14 +614,14 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
   }
   restartWorker();
   await reopenPopup();
-  return { calls, controller, faults, popupWindow, view: () => view, restartWorker, reopenPopup, onActivated, onFocusChanged,
+  return { calls, controller, faults, popupWindow, tabs, view: () => view, restartWorker, reopenPopup, onActivated, onFocusChanged,
     setObservedAt: value => { observedAt = value; } };
 }
 
 const freshEmpty = () => ({ state: 'EMPTY', checkedAt: new Date().toISOString() });
 
 test('Chrome delivers once from its focused action popup when its owning window reports blurred', async () => {
-  const {controller, calls, faults, view} = await popupSurface(firstReceipt, [operationId], 8000, true);
+  const {controller, calls, faults, view} = await popupSurface(firstReceipt);
   faults.windowFocused = false;
   await controller.read();
   await controller.send();
@@ -629,18 +639,34 @@ test('Chrome requires the live original popup throughout delivery', async () => 
     ({popupWindow}) => { popupWindow.dispatchEvent(new Event('blur')); },
     ({faults}) => { faults.disconnect(); },
     ({onFocusChanged}) => { onFocusChanged.emit(4); },
+    ({tabs}) => { tabs.onUpdated.emit(7, {status: 'loading'}); },
+    ({tabs}) => { tabs.onReplaced.emit(8, 7); },
+    ({tabs}) => { tabs.onRemoved.emit(7); },
+    ({faults}) => { faults.foreignView = true; },
     ({faults}) => { faults.popupClients = []; },
     ({faults}) => { faults.popupClients = [
       {url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
        id: 'replacement', focused: true, visibilityState: 'visible'},
     ]; },
   ]) {
-    const surface = await popupSurface(firstReceipt, [operationId], 8000, true);
+    const surface = await popupSurface(firstReceipt);
     surface.faults.windowFocused = false;
     await surface.controller.read();
     surface.faults.pausePromotion = () => change(surface);
     await surface.controller.send();
     assert.equal(surface.calls.length, 0);
+    surface.controller.dispose();
+  }
+});
+
+test('a foreign Chrome port or a failed initial write cannot start delivery', async () => {
+  for (const fault of [{sender: {id: 'foreign'}}, {writeFailed: true}]) {
+    const surface = await popupSurface(firstReceipt);
+    await surface.controller.read();
+    Object.assign(surface.faults, fault);
+    await surface.controller.send();
+    assert.deepEqual(surface.calls, []);
+    assert.equal(surface.onFocusChanged.size, 1);
     surface.controller.dispose();
   }
 });
@@ -1085,7 +1111,7 @@ test('a stale post-promotion attempt stays cold-unknown until live local withhol
 });
 
 test('the final listing sample withholds a submit after foreground loss even when fields match', async () => {
-  for (const changed of ['tab', 'window', 'visibility', 'other-window-tab']) {
+  for (const changed of ['tab', 'window', 'visibility', 'popup-blur', 'disconnect', 'navigation', 'other-window-tab']) {
     const surface = await popupSurface(firstReceipt);
     const { controller, calls, faults, onActivated, onFocusChanged } = surface;
     const reading = latch(), finish = latch();
@@ -1099,15 +1125,20 @@ test('the final listing sample withholds a submit after foreground loss even whe
     await controller.read();
     const sending = controller.send();
     await reading.wait;
-    assert.equal(onActivated.size, 2);
-    assert.equal(onFocusChanged.size, 2);
+    // The popup controller, port approval, and current source read all listen.
+    assert.equal(onActivated.size, 3);
+    assert.equal(onFocusChanged.size, 3);
     if (changed === 'tab') onActivated.emit({ tabId: 8, windowId: 3 });
     if (changed === 'window') onFocusChanged.emit(-1);
     if (changed === 'visibility') faults.documentVisible = false;
+    if (changed === 'popup-blur') surface.popupWindow.dispatchEvent(new Event('blur'));
+    if (changed === 'disconnect') faults.disconnect();
+    if (changed === 'navigation') surface.tabs.onUpdated.emit(7, {status: 'loading'});
     if (changed === 'other-window-tab') onActivated.emit({ tabId: 8, windowId: 4 });
     finish.open();
     await sending;
     assert.equal(calls.length, changed === 'other-window-tab' ? 1 : 0);
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(onActivated.size, 1);
     assert.equal(onFocusChanged.size, 1);
     controller.dispose();
@@ -1150,7 +1181,7 @@ test('a positive bound-window focus sample blocks blur during promotion even if 
     faults.documentVisible = true;
     faults.pausePromotion = () => {
       promoted = true;
-      assert.equal(onFocusChanged.size, 1);
+      assert.equal(onFocusChanged.size, 2);
       if (blurred) {
         faults.windowFocused = false;
         onFocusChanged.emit(-1);
@@ -1159,7 +1190,7 @@ test('a positive bound-window focus sample blocks blur during promotion even if 
     faults.onWindowQuery = id => { if (promoted) trace.push(id); };
     await controller.read();
     await controller.send();
-    assert.deepEqual(trace, blurred ? [3] : [3, 3]);
+    assert.deepEqual(trace, blurred ? [] : [3, 3]);
     assert.equal(calls.length, blurred ? 0 : 1);
     controller.dispose();
   }
