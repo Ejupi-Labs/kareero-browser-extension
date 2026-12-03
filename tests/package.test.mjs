@@ -23,6 +23,15 @@ function unzip(bytes) {
   }
   return result;
 }
+
+test('popup keeps its preferred width and caps it to its containing block', () => {
+  const css = readFileSync(new URL('popup.css', source), 'utf8');
+  const body = /^body\s*\{([^}]+)\}/m.exec(css);
+  assert.ok(body);
+  assert.match(body[1], /(?:^|;)\s*width:\s*352px\s*(?:;|$)/);
+  assert.match(body[1], /(?:^|;)\s*max-width:\s*100%\s*(?:;|$)/);
+});
+
 test('allowlisted test packages carry exact runtime bytes and minimum manifests', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'listing-preview-package-test-'));
   const checked = realpathSync(temporary), parent = realpathSync(tmpdir());
