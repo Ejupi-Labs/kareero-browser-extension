@@ -3,7 +3,8 @@
   "name": "Kareero Listing Preview",
   "version": "0.1.0",
   "description": "Read and review a supported listing in your browser.",
-  "permissions": ["activeTab", "scripting"],
+  "permissions": ["activeTab", "scripting", "storage", "nativeMessaging"],
+  "background": {"service_worker": "listing-delivery-background.mjs", "type": "module"},
   "action": {
     "default_title": "Kareero Listing Preview",
     "default_popup": "popup.html",

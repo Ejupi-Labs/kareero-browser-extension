@@ -20,10 +20,10 @@ function fixture({title = 'Kareero Fixture — Synthetic Research Associate', me
   const doc = {querySelectorAll: selector => ({'meta[name="generator"]': [meta(generator)], 'meta[property="og:url"]': [meta(og)], '#wrap.js_hr_recruitment > [itemscope][itemtype="https://schema.org/JobPosting"]': [root]}[selector] ?? [])};
   return {doc, element, text, root, heading, descriptionNode};
 }
-function run(options = {}, url = FIXTURE_URL) {
+function run(options = {}, url = FIXTURE_URL, {requireVisible = false, visibilityState = 'visible'} = {}) {
   const f = fixture(options), old = {document: globalThis.document, location: globalThis.location, getComputedStyle: globalThis.getComputedStyle};
-  globalThis.document = f.doc; globalThis.location = {href: url}; globalThis.getComputedStyle = node => ({display: node.attrs?.display ?? 'block', visibility: 'visible', opacity: '1'});
-  try { return extractListing(url, timestamp); } finally { Object.assign(globalThis, old); }
+  globalThis.document = {...f.doc, visibilityState}; globalThis.location = {href: url}; globalThis.getComputedStyle = node => ({display: node.attrs?.display ?? 'block', visibility: 'visible', opacity: '1'});
+  try { return extractListing(url, timestamp, requireVisible); } finally { Object.assign(globalThis, old); }
 }
 
 test('projects stock evidence into the closed v1 object with unknown generic employer', () => {
@@ -45,4 +45,11 @@ test('indicates clipping inside the 1,000-character excerpt without splitting as
   assert.equal(result.kind, 'preview'); assert.equal(result.observation.excerpt, 'a'.repeat(998) + '…');
   assert.ok(result.observation.excerpt.length <= 1000);
   assert.equal(run({description: 'a'.repeat(16383) + '😀tail'}).observation.excerpt, 'a'.repeat(999) + '…');
+});
+
+test('the opt-in delivery sample attests a visible document with the exact returned fields', () => {
+  const original = run();
+  assert.deepEqual(run({}, FIXTURE_URL, { requireVisible: true }), original);
+  assert.deepEqual(run({}, FIXTURE_URL, { requireVisible: true, visibilityState: 'hidden' }), {kind: 'unverifiable'});
+  assert.deepEqual(run({}, FIXTURE_URL, { visibilityState: 'hidden' }), original);
 });

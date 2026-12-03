@@ -4,8 +4,9 @@ Set-StrictMode -Version Latest
 
 if (-not [System.IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
-$leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
-foreach ($leaf in $leaves) { if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" } }
+$leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-delivery-client.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
+$chromiumDelivery = @('listing-delivery-protocol.mjs', 'listing-delivery-background.mjs')
+foreach ($leaf in ($leaves + $chromiumDelivery)) { if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" } }
 foreach ($engine in @('chromium', 'firefox')) { if (-not (Test-Path -LiteralPath (Join-Path $source "manifest.$engine.json") -PathType Leaf)) { throw 'Missing manifest.' } }
 if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
@@ -21,6 +22,9 @@ foreach ($package in $packages) {
     try {
       $mapping = @([pscustomobject]@{ Source = "manifest.$($package[0]).json"; Name = 'manifest.json' })
       foreach ($leaf in $leaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
+      if ($package[0] -eq 'chromium') {
+        foreach ($leaf in $chromiumDelivery) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
+      }
       foreach ($entry in $mapping) {
         $input = [System.IO.File]::OpenRead((Join-Path $source $entry.Source))
         try { $zipEntry = $zip.CreateEntry($entry.Name, [System.IO.Compression.CompressionLevel]::Optimal); $zipEntry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero); $outputStream = $zipEntry.Open(); try { $input.CopyTo($outputStream) } finally { $outputStream.Dispose() } } finally { $input.Dispose() }

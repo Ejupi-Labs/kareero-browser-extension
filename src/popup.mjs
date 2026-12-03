@@ -8,6 +8,7 @@ const messages = {
   unsupported: 'Open a supported Odoo job listing, then try again.',
   unverifiable: 'This listing couldn’t be verified. Open it from the Odoo jobs list and try again.',
   changed: 'The page changed. Open the listing you want and read it again.',
+  stale: 'This preview is no longer available for sending. Read the listing again before trying.',
   unavailable: 'Couldn’t read this listing right now. Try again.',
   timeout: 'Reading took too long. Try again.'
 };
@@ -26,21 +27,117 @@ function frame(results) {
   return entry?.frameId === 0 && typeof entry.documentId === 'string' && entry.documentId.length > 0 && entry.documentId.length <= 256 ? entry : null;
 }
 function sameTab(a, b) { return !!a && !!b && a.id === b.id && a.windowId === b.windowId && a.url === b.url && b.active === true; }
+function boundedDelivery(promise, timeoutMs) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve({timedOut: true}), timeoutMs);
+    Promise.resolve(promise).then(value => { clearTimeout(timer); resolve({timedOut: false, value}); }, () => { clearTimeout(timer); resolve({timedOut: false, value: null}); });
+  });
+}
 
-export function createController({api, view, timeoutMs = 8000, now = () => new Date()}) {
-  let generation = 0, disposed = false, busy = false, context = null, observation = null;
+const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED']);
+const safeDelivery = (received = false, canCheck = false, operationToken = null) => ({outcome: 'UNCONFIRMED', currentSlot: null, received, priorReceived: false, canCheck, canRetry: false, canSend: false, retryToken: null, operationToken});
+const retryId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+function normalizedDelivery(value, fresh = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !deliveryOutcomes.has(value.outcome)
+      || typeof value.received !== 'boolean' || typeof value.priorReceived !== 'boolean' || typeof value.canCheck !== 'boolean' || typeof value.canRetry !== 'boolean' || typeof value.canSend !== 'boolean') return null;
+  if (!['outcome','currentSlot','received','priorReceived','canCheck','canRetry','canSend','retryToken','operationToken'].every(key => Object.hasOwn(value, key)) || Object.keys(value).some(key => !['outcome','currentSlot','received','priorReceived','canCheck','canRetry','canSend','retryToken','operationToken','observation'].includes(key))) return null;
+  if (value.operationToken !== null && !retryId(value.operationToken)) return null;
+  if ((value.received || value.canCheck || value.canRetry) && value.operationToken === null) return null;
+  if (value.canRetry ? !retryId(value.retryToken) : value.retryToken !== null) return null;
+  if (value.outcome === 'PREVIOUS_CHECK_REQUIRED' && (value.operationToken === null || !value.canCheck || value.canSend || value.canRetry || value.currentSlot !== null)) return null;
+  if (value.outcome === 'NOT_DISPATCHED' && (value.operationToken === null || value.received || !value.canCheck || !value.canSend || value.canRetry || value.currentSlot !== null)) return null;
+  let slot = value.currentSlot;
+  if (slot !== null) {
+    if (!exactKeys(slot, ['state', 'checkedAt']) || !['MATCHING_CURRENT', 'EMPTY', 'OTHER', 'UNKNOWN'].includes(slot.state)) return null;
+    if (slot.state === 'UNKNOWN' ? slot.checkedAt !== null : typeof slot.checkedAt !== 'string' || !slot.checkedAt.endsWith('Z') || !Number.isFinite(Date.parse(slot.checkedAt))) return null;
+    if (slot.state === 'MATCHING_CURRENT' && !value.received) return null;
+  }
+  if (['COMMITTED', 'RECORDED_FOR_THIS_SEND'].includes(value.outcome) && !value.received) return null;
+  if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
+  if (!fresh) slot = null;
+  const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received || canRetry);
+  return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
+}
+function deliveryCopy(state, checked, previous) {
+  if (!state || state.outcome === 'EMPTY') return '';
+  if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return `${state.received ? 'An earlier send reached Kareero on this device. ' : ''}Check the previous send in Kareero before sending this listing.`;
+  let text;
+  if (state.received) {
+    text = 'This send reached Kareero on this device.';
+    if (state.currentSlot?.state === 'MATCHING_CURRENT') text += ' The listing was waiting at the last check.';
+    else if (state.currentSlot?.state === 'EMPTY') text += ' No listing was waiting at the last check.';
+    else if (state.currentSlot?.state === 'OTHER') text += ' A listing was waiting at the last check.';
+    else if (checked || state.currentSlot?.state === 'UNKNOWN') text += ' We can’t confirm whether a listing is waiting for review right now.';
+  } else {
+    const copy = {
+      UNCONFIRMED: 'Couldn’t confirm this send. Check Kareero before trying again.',
+      IDENTICAL_ALREADY_WAITING: 'A matching listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      VERIFIED_EMPTY_NOT_COMMITTED: 'This send was not recorded and no listing was waiting at the last check.',
+      UNAVAILABLE: 'Kareero is unavailable or the send could not be checked. Keep this listing open and try again later.',
+      INVALID_INPUT: 'This listing couldn’t be sent. Read it again before trying.',
+      BUSY_REFUSED: state.canSend
+        ? 'Kareero was busy and did not accept this send. Read the listing again before starting a new send, or check this attempt.'
+        : 'Kareero was busy and did not accept this send. Check review status before trying again.',
+      NOT_DISPATCHED: 'This send didn’t reach Kareero. Read the listing again to start a new send.',
+      STALE_PREVIEW: 'This preview couldn’t be sent. Read the listing again before trying.'
+    };
+    text = copy[state.outcome] ?? 'Couldn’t confirm this send. Check Kareero before trying again.';
+    if (state.outcome === 'UNCONFIRMED' && state.currentSlot?.state === 'EMPTY') text += ' No listing was waiting at the last check.';
+    else if (state.outcome === 'UNCONFIRMED' && state.currentSlot?.state === 'OTHER') text += ' A listing was waiting at the last check.';
+  }
+  return previous ? `Previous send: ${text}` : text;
+}
+
+export function createController({api, view, delivery = null, timeoutMs = 8000, now = () => new Date(), makeOperationId = () => globalThis.crypto.randomUUID()}) {
+  let generation = 0, disposed = false, busy = false, context = null, observation = null, capture = null, readState = 'initial';
+  let client = null, deliveryReady = false, deliveryBusy = null, deliveryState = null, deliveryChecked = false, attemptCapture = null, attemptToken = null, deliverySequence = 0, priorReceipt = false;
+  let predecessor = null;
+  const issuedOperations = new Set();
   const listeners = [];
   const listen = (event, handler) => { if (event?.addListener) { event.addListener(handler); listeners.push([event, handler]); } };
-  const paint = (state, data = null) => { if (!disposed) view.render({state, message: messages[state], observation: data}); };
+  const render = () => {
+    if (disposed) return;
+    const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
+    const previous = history && (!attemptCapture || capture !== attemptCapture);
+    const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
+    let deliveryMessage = deliveryState?.outcome === 'UNAVAILABLE' && !history
+      ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
+      : deliveryCopy(deliveryState, deliveryChecked, previous);
+    if (priorReceipt && !deliveryState?.received) deliveryMessage = `An earlier send reached Kareero on this device. ${deliveryMessage}`.trim();
+    const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
+    const send = !!capture && !!deliveryState?.canSend && deliveryReady && (!attemptCapture || capture !== attemptCapture) || deliveryBusy === 'send' || previousCheck;
+    const check = (!!deliveryState?.canCheck || !!attemptToken && deliveryState?.outcome === 'UNCONFIRMED') && deliveryReady || deliveryBusy === 'check';
+    const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
+    view.render({state: readState, message: messages[readState], observation,
+      delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
+        send, check, retry, sendDisabled: previousCheck, busy: deliveryBusy}});
+  };
+  const paint = (state, data = null) => { if (!disposed) { readState = state; observation = data; render(); } };
   const invalidate = () => {
     if (disposed || (!busy && !observation)) return;
-    generation++; busy = false; context = null; observation = null; paint('changed');
+    generation++; busy = false; context = null; capture = null; observation = null; paint('changed');
   };
   listen(api.tabs?.onActivated, info => { if ((busy || observation) && (!context || info.windowId === context.windowId && info.tabId !== context.id)) invalidate(); });
   listen(api.tabs?.onRemoved, tabId => { if (context?.id === tabId) invalidate(); });
   listen(api.tabs?.onUpdated, (tabId, change) => { if (context?.id === tabId && (change?.status === 'loading' || 'url' in (change ?? {}))) invalidate(); });
   listen(api.windows?.onFocusChanged, windowId => { if ((busy || observation) && (!context || windowId !== context.windowId)) invalidate(); });
   paint('initial');
+  if (delivery) {
+    const loading = Promise.resolve(delivery).then(async value => {
+      if (!value || !['load','send','check','retry'].every(name => typeof value[name] === 'function')) return null;
+      const state = normalizedDelivery(await value.load());
+      return state ? {client: value, state} : null;
+    });
+    void boundedDelivery(loading, timeoutMs).then(result => {
+      if (disposed) return;
+      client = result.value?.client ?? null;
+      deliveryState = result.value?.state ?? {...safeDelivery(), outcome: 'UNAVAILABLE'};
+      priorReceipt ||= deliveryState.priorReceived;
+      attemptToken = deliveryState.operationToken; deliveryReady = true; render();
+    });
+  }
 
   async function activeTab() {
     const tabs = await api.tabs.query({active: true, lastFocusedWindow: true});
@@ -83,11 +180,11 @@ export function createController({api, view, timeoutMs = 8000, now = () => new D
     if (!sameTab(tab, afterWitness)) return {state: 'changed'};
     if (data?.kind === 'changed') return {state: 'changed'};
     if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp)) return {state: 'unverifiable'};
-    return {state: 'preview', observation: data.observation};
+    return {state: 'preview', observation: data.observation, binding: {tabId: tab.id, windowId: tab.windowId, documentId}};
   }
   async function read() {
     if (disposed || busy) return;
-    const token = ++generation; busy = true; observation = null; context = null; paint('reading');
+    const token = ++generation; busy = true; observation = null; capture = null; context = null; paint('reading');
     let timer;
     try {
       const deadline = new Promise(resolve => { timer = setTimeout(() => resolve({state: 'timeout'}), timeoutMs); });
@@ -95,30 +192,141 @@ export function createController({api, view, timeoutMs = 8000, now = () => new D
       if (disposed || token !== generation || !result) return;
       busy = false;
       if (result.state === 'timeout') { generation++; context = null; }
-      observation = result.observation ?? null; paint(result.state, observation);
+      observation = result.observation ?? null;
+      if (observation && result.binding) {
+        const approved = Object.freeze({...observation, source: Object.freeze({...observation.source})});
+        capture = Object.freeze({observation: approved, binding: Object.freeze({...result.binding})});
+        observation = approved;
+      }
+      paint(result.state, observation);
     } finally { clearTimeout(timer); }
   }
-  function dispose() { disposed = true; generation++; busy = false; context = null; observation = null; for (const [event, handler] of listeners) event.removeListener(handler); }
-  return {read, dispose};
+  async function act(kind) {
+    if (disposed || !client || !deliveryReady || deliveryBusy) return;
+    const current = capture, state = deliveryState, previousAttempt = attemptCapture, previousToken = attemptToken;
+    if (kind === 'send' && (!current || !state?.canSend || current === attemptCapture)) return;
+    if (kind === 'check' && (!attemptToken || (!state?.canCheck && state?.outcome !== 'UNCONFIRMED'))) return;
+    if (kind === 'retry' && (!current || current !== attemptCapture || !state?.canRetry || !deliveryChecked)) return;
+    if (kind === 'send') {
+      let candidate;
+      try { candidate = makeOperationId(); } catch { candidate = null; }
+      if (!retryId(candidate) || candidate === state?.operationToken || issuedOperations.has(candidate)) {
+        deliveryState = {...safeDelivery(!!state?.received, !!state?.canCheck, state?.operationToken ?? null), outcome: 'UNAVAILABLE'}; render(); return;
+      }
+      issuedOperations.add(candidate); attemptToken = candidate;
+      predecessor = previousToken === null ? null : {attempt: candidate, token: previousToken, capture: current, previousAttempt, generation};
+    }
+    const expectedOperation = attemptToken;
+    const token = ++deliverySequence, readToken = generation;
+    deliveryBusy = kind;
+    if (kind === 'send') { if (state.received) priorReceipt = true; attemptCapture = current; deliveryState = safeDelivery(); deliveryChecked = false; }
+    if (kind === 'retry') { deliveryState = {...safeDelivery(), canCheck: state.canCheck}; deliveryChecked = false; }
+    // Starting a new check supersedes the earlier current-slot observation and
+    // any retry grant, even if this check later times out or is superseded.
+    if (kind === 'check') { deliveryState = {...state, outcome: state.received ? 'RECORDED_FOR_THIS_SEND' : 'UNCONFIRMED', currentSlot: null, canRetry: false, canSend: false, retryToken: null}; deliveryChecked = false; }
+    render();
+    const pending = Promise.resolve().then(() => kind === 'check' ? client.check(expectedOperation) : kind === 'retry' ? client.retry(current, state.retryToken) : client.send(current, expectedOperation)).catch(() => null);
+    const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
+      && next?.operationToken === predecessor.token
+      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW'].includes(next.outcome);
+    const restorePredecessor = next => {
+      const saved = predecessor; predecessor = null;
+      attemptCapture = saved.previousAttempt; attemptToken = saved.token;
+      priorReceipt ||= next.priorReceived;
+      deliveryState = {...next, currentSlot: null, canSend: false, canRetry: false, retryToken: null}; deliveryChecked = false;
+      if (next.outcome === 'STALE_PREVIEW' && capture === saved.capture && generation === saved.generation) {
+        generation++; busy = false; context = null; capture = null; observation = null; paint('stale');
+      }
+    };
+    const settle = result => {
+      if (disposed || token !== deliverySequence) return;
+      deliveryBusy = null;
+      const next = normalizedDelivery(result, kind === 'check');
+      if (kind === 'check' && predecessorResult(next)) { restorePredecessor(next); render(); return; }
+      if (kind === 'check' && readToken !== generation) { render(); return; }
+      const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
+      const previousCheck = kind === 'send' && next?.outcome === 'PREVIOUS_CHECK_REQUIRED' && previousToken !== null && next.operationToken === previousToken;
+      if (!next || (next.outcome === 'PREVIOUS_CHECK_REQUIRED' && !previousCheck) || (!stalePrevious && !previousCheck && next.operationToken !== expectedOperation)) {
+        deliveryState = safeDelivery(!!deliveryState?.received, !!deliveryState?.canCheck, deliveryState?.operationToken ?? null);
+        if (kind === 'check') deliveryChecked = true;
+      } else {
+        if (kind === 'send' || kind === 'retry' || kind === 'check' && next.outcome !== 'UNCONFIRMED' && next.outcome !== 'UNAVAILABLE') predecessor = null;
+        priorReceipt ||= next.priorReceived;
+        if (stalePrevious) { attemptCapture = previousAttempt ?? current; attemptToken = previousToken; }
+        if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
+        deliveryState = next; deliveryChecked = kind === 'check';
+        if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
+          generation++; busy = false; context = null; capture = null; observation = null; paint('stale');
+        }
+      }
+      render();
+    };
+    const result = await boundedDelivery(pending, timeoutMs);
+    if (disposed || token !== deliverySequence) return;
+    if (result.timedOut) {
+      deliveryBusy = null;
+      if (kind === 'check') deliveryChecked = true;
+      render();
+      // Only a correlated Send reply may settle late. A timed-out STATUS can
+      // never publish its slot snapshot or retry grant into this view.
+      if (kind !== 'check') void pending.then(value => {
+        if (kind === 'send' && !disposed && token !== deliverySequence) {
+          const next = normalizedDelivery(value);
+          if (predecessorResult(next)) {
+            deliverySequence++; deliveryBusy = null; restorePredecessor(next); render();
+          }
+          return;
+        }
+        settle(value);
+      });
+      return;
+    }
+    settle(result.value);
+  }
+  function dispose() { disposed = true; generation++; deliverySequence++; busy = false; context = null; capture = null; observation = null; for (const [event, handler] of listeners) event.removeListener(handler); }
+  return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'), dispose};
 }
 
 export function mountPopup(doc, api) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
+  const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
+  const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
-  const view = {render({state, message, observation}) {
+  let enabled = false;
+  try {
+    const manifest = api.runtime?.getManifest?.();
+    enabled = Array.isArray(manifest?.permissions) && manifest.permissions.includes('nativeMessaging') && manifest.background?.service_worker === 'listing-delivery-background.mjs';
+  } catch { enabled = false; }
+  const deliveryClient = enabled ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api)) : null;
+  const view = {render({state, message, observation, delivery}) {
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
     preview.hidden = !observation;
-    if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; return; }
-    fields.title.textContent = observation.title;
-    fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-    fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
-    fields.url.textContent = observation.source.originalUrl;
-    fields.time.textContent = `${observation.observedAt} (UTC)`;
-    fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+    if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
+    else {
+      fields.title.textContent = observation.title;
+      fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
+      fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+      fields.url.textContent = observation.source.originalUrl;
+      fields.time.textContent = `${observation.observedAt} (UTC)`;
+      fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+    }
+    if (!deliverySection || !deliveryStatus || Object.values(deliveryButtons).some(value => !value)) return;
+    const focused = doc.activeElement;
+    deliverySection.hidden = !delivery.visible;
+    deliveryStatus.textContent = delivery.message;
+    for (const [name, control] of Object.entries(deliveryButtons)) {
+      control.hidden = !delivery[name];
+      control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
+    }
+    if (Object.values(deliveryButtons).includes(focused) && focused.hidden) {
+      const next = Object.values(deliveryButtons).find(control => !control.hidden) ?? (delivery.visible && delivery.message ? deliveryStatus : button);
+      next.focus?.();
+    }
   }};
-  const controller = createController({api, view});
+  const controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
+  for (const [name, control] of Object.entries(deliveryButtons)) control?.addEventListener('click', event => { if (event.isTrusted) return controller[name](); });
   doc.defaultView.addEventListener('pagehide', controller.dispose, {once: true});
   return controller;
 }

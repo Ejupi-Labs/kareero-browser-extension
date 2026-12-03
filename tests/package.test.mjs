@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { inflateRawSync } from 'node:zlib';
 
 const source = new URL('../src/', import.meta.url), builder = new URL('../tools/package.ps1', import.meta.url);
-const runtime = ['popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];
+const runtime = ['popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-delivery-client.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];
+const chromiumDelivery = ['listing-delivery-protocol.mjs', 'listing-delivery-background.mjs'];
 function unzip(bytes) {
   const end = bytes.lastIndexOf(Buffer.from('504b0506', 'hex')); assert.ok(end >= 0);
   let at = bytes.readUInt32LE(end + 16); const count = bytes.readUInt16LE(end + 10), result = new Map();
@@ -21,6 +22,15 @@ function unzip(bytes) {
   }
   return result;
 }
+
+test('popup keeps its preferred width and caps it to its containing block', () => {
+  const css = readFileSync(new URL('popup.css', source), 'utf8');
+  const body = /^body\s*\{([^}]+)\}/m.exec(css);
+  assert.ok(body);
+  assert.match(body[1], /(?:^|;)\s*width:\s*352px\s*(?:;|$)/);
+  assert.match(body[1], /(?:^|;)\s*max-width:\s*100%\s*(?:;|$)/);
+});
+
 test('allowlisted test packages carry exact runtime bytes and minimum manifests', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'listing-preview-package-test-'));
   const checked = realpathSync(temporary), parent = realpathSync(tmpdir());
@@ -29,12 +39,20 @@ test('allowlisted test packages carry exact runtime bytes and minimum manifests'
     const run = spawnSync('pwsh', ['-NoProfile', '-File', builder.pathname.startsWith('/') && process.platform === 'win32' ? decodeURIComponent(builder.pathname.slice(1)) : decodeURIComponent(builder.pathname), '-OutputDirectory', checked], {encoding: 'utf8', timeout: 30000});
     assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
     for (const [engine, file] of [['chromium', 'kareero-chromium.zip'], ['firefox', 'kareero-firefox.xpi']]) {
-      const entries = unzip(readFileSync(join(checked, file))); assert.deepEqual([...entries.keys()].sort(), ['manifest.json', ...runtime].sort());
+      const expected = engine === 'chromium' ? [...runtime, ...chromiumDelivery] : runtime;
+      const entries = unzip(readFileSync(join(checked, file))); assert.deepEqual([...entries.keys()].sort(), ['manifest.json', ...expected].sort());
       assert.deepEqual(entries.get('manifest.json'), readFileSync(new URL(`manifest.${engine}.json`, source)));
-      for (const path of runtime) assert.deepEqual(entries.get(path), readFileSync(new URL(path, source)), path);
+      for (const path of expected) assert.deepEqual(entries.get(path), readFileSync(new URL(path, source)), path);
       const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
-      assert.deepEqual(manifest.permissions, ['activeTab', 'scripting']); assert.equal(manifest.manifest_version, 3); assert.equal(manifest.action.default_popup, 'popup.html');
-      for (const key of ['background', 'host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) assert.equal(key in manifest, false);
+      assert.equal(manifest.manifest_version, 3); assert.equal(manifest.action.default_popup, 'popup.html');
+      for (const key of ['host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) assert.equal(key in manifest, false);
+      if (engine === 'chromium') {
+        assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage', 'nativeMessaging']);
+        assert.deepEqual(manifest.background, { service_worker: 'listing-delivery-background.mjs', type: 'module' });
+      } else {
+        assert.deepEqual(manifest.permissions, ['activeTab', 'scripting']);
+        assert.equal('background' in manifest, false);
+      }
       if (engine === 'firefox') { assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, '153.0'); assert.equal(manifest.browser_specific_settings.gecko.id, 'listing-preview@kareero.org'); }
       for (const size of [16, 32, 48]) { const icon = entries.get(`icons/kareero-${size}.png`); assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a'); assert.equal(icon.readUInt32BE(16), size); assert.equal(icon.readUInt32BE(20), size); assert.equal(icon[24], 8); assert.equal(icon[25], 6); }
     }

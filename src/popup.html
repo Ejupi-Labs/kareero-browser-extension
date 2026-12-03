@@ -31,6 +31,14 @@
       <p id="excerpt" class="excerpt"></p>
       <p class="note">Up to 1,000 characters are shown.</p>
     </section>
+    <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
+      <p id="delivery-status" class="delivery-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
+      <div class="delivery-actions">
+        <button id="send" type="button" aria-describedby="delivery-status" hidden>Send to Kareero</button>
+        <button id="check" class="secondary" type="button" aria-describedby="delivery-status" hidden>Check review status</button>
+        <button id="retry" type="button" aria-describedby="delivery-status" hidden>Retry send</button>
+      </div>
+    </section>
   </main>
 </body>
 </html>
