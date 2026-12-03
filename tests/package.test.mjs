@@ -1,0 +1,48 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { inflateRawSync } from 'node:zlib';
+
+const source = new URL('../src/', import.meta.url), builder = new URL('../tools/package.ps1', import.meta.url);
+const runtime = ['popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];
+function unzip(bytes) {
+  const end = bytes.lastIndexOf(Buffer.from('504b0506', 'hex')); assert.ok(end >= 0);
+  let at = bytes.readUInt32LE(end + 16); const count = bytes.readUInt16LE(end + 10), result = new Map();
+  for (let i = 0; i < count; i++) {
+    assert.equal(bytes.readUInt32LE(at), 0x02014b50);
+    assert.equal(bytes.readUInt16LE(at + 12), 0); assert.equal(bytes.readUInt16LE(at + 14), 0x2821);
+    const method = bytes.readUInt16LE(at + 10), size = bytes.readUInt32LE(at + 20), nameLength = bytes.readUInt16LE(at + 28), extra = bytes.readUInt16LE(at + 30), comment = bytes.readUInt16LE(at + 32), local = bytes.readUInt32LE(at + 42), name = bytes.toString('utf8', at + 46, at + 46 + nameLength);
+    assert.equal(bytes.readUInt32LE(local), 0x04034b50); const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28), packed = bytes.subarray(start, start + size);
+    assert.ok(!result.has(name)); result.set(name, method === 8 ? inflateRawSync(packed) : method === 0 ? packed : assert.fail('unsupported ZIP method'));
+    at += 46 + nameLength + extra + comment;
+  }
+  return result;
+}
+test('allowlisted test packages carry exact runtime bytes and minimum manifests', () => {
+  const temporary = mkdtempSync(join(tmpdir(), 'listing-preview-package-test-'));
+  const checked = realpathSync(temporary), parent = realpathSync(tmpdir());
+  assert.ok(resolve(checked).startsWith(resolve(parent) + sep));
+  try {
+    const run = spawnSync('pwsh', ['-NoProfile', '-File', builder.pathname.startsWith('/') && process.platform === 'win32' ? decodeURIComponent(builder.pathname.slice(1)) : decodeURIComponent(builder.pathname), '-OutputDirectory', checked], {encoding: 'utf8', timeout: 30000});
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+    for (const [engine, file] of [['chromium', 'kareero-chromium.zip'], ['firefox', 'kareero-firefox.xpi']]) {
+      const entries = unzip(readFileSync(join(checked, file))); assert.deepEqual([...entries.keys()].sort(), ['manifest.json', ...runtime].sort());
+      assert.deepEqual(entries.get('manifest.json'), readFileSync(new URL(`manifest.${engine}.json`, source)));
+      for (const path of runtime) assert.deepEqual(entries.get(path), readFileSync(new URL(path, source)), path);
+      const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+      assert.deepEqual(manifest.permissions, ['activeTab', 'scripting']); assert.equal(manifest.manifest_version, 3); assert.equal(manifest.action.default_popup, 'popup.html');
+      for (const key of ['background', 'host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) assert.equal(key in manifest, false);
+      if (engine === 'firefox') { assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, '153.0'); assert.equal(manifest.browser_specific_settings.gecko.id, 'listing-preview@kareero.org'); }
+      for (const size of [16, 32, 48]) { const icon = entries.get(`icons/kareero-${size}.png`); assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a'); assert.equal(icon.readUInt32BE(16), size); assert.equal(icon.readUInt32BE(20), size); assert.equal(icon[24], 8); assert.equal(icon[25], 6); }
+    }
+    const second = join(checked, 'second'); mkdirSync(second);
+    const rebuilt = spawnSync('pwsh', ['-NoProfile', '-File', decodeURIComponent(builder.pathname.replace(/^\/(?=[A-Za-z]:)/, '')), '-OutputDirectory', second], {encoding: 'utf8', timeout: 30000});
+    assert.equal(rebuilt.status, 0, `${rebuilt.stdout}\n${rebuilt.stderr}`);
+    for (const file of ['kareero-chromium.zip', 'kareero-firefox.xpi']) assert.deepEqual(readFileSync(join(checked, file)), readFileSync(join(second, file)), file);
+    const retry = spawnSync('pwsh', ['-NoProfile', '-File', decodeURIComponent(builder.pathname.replace(/^\/(?=[A-Za-z]:)/, '')), '-OutputDirectory', checked], {encoding: 'utf8', timeout: 30000});
+    assert.notEqual(retry.status, 0);
+  } finally { rmSync(checked, {recursive: true, force: true}); }
+});
