@@ -544,8 +544,8 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
       from.disconnect = disconnect;
       from.postMessage = value => {
         if (!connected) throw new Error('Port closed');
-      if (faults.writeFailed && from === client) throw new Error('Port write failed');
-      queueMicrotask(() => { if (connected) to.onMessage.emit(structuredClone(value)); });
+        if (faults.writeFailed && from === client) throw new Error('Port write failed');
+        queueMicrotask(() => { if (connected) to.onMessage.emit(structuredClone(value)); });
       };
     }
     faults.disconnect = disconnect;
@@ -644,6 +644,10 @@ test('Chrome requires the live original popup throughout delivery', async () => 
     ({tabs}) => { tabs.onRemoved.emit(7); },
     ({faults}) => { faults.foreignView = true; },
     ({faults}) => { faults.popupClients = []; },
+    ({faults}) => { faults.popupClients = [1, 2].map(n => ({
+      url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
+      id: 'popup-' + n, focused: true, visibilityState: 'visible',
+    })); },
     ({faults}) => { faults.popupClients = [
       {url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
        id: 'replacement', focused: true, visibilityState: 'visible'},
