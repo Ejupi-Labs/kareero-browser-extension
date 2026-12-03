@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDeliveryBroker, captureIsCurrent, installDelivery } from '../src/listing-delivery-background.mjs';
 import { createDeliveryClient } from '../src/listing-delivery-client.mjs';
+import { hasFirefoxTransfer } from '../src/firefox-transfer-permission.mjs';
 import { canonicalListing, decodeReply, listingDigest, HOST_NAME } from '../src/listing-delivery-protocol.mjs';
 import { FIXTURE_URL } from '../src/listing.mjs';
 import { createController } from '../src/popup.mjs';
@@ -126,6 +127,25 @@ test('opening is read-only and concurrent deliberate sends commit at most one ex
   assert.deepEqual(Object.keys(h.share()).sort(), ['approvedAt', 'attemptExchangeId', 'initialRefused', 'operationId', 'payloadSha256', 'prepared', 'priorReceipt', 'receipt', 'version']);
   assert.equal(JSON.stringify(h.dataWrites).includes('owned-listing'), false);
   assert.equal(JSON.stringify(h.dataWrites).includes(observation.title), false);
+});
+
+test('a late Firefox permission read cannot dispatch a timed-out status check', async () => {
+  const h = harness();
+  h.host(sent => answer(sent, 'COMMITTED', commit));
+  assert.equal((await h.broker(message('send', capture))).outcome, 'COMMITTED');
+  const pending = latch(), outbound = [];
+  const broker = createDeliveryBroker({
+    readRecord: async () => structuredClone(h.share()), writeRecord: async () => {},
+    checkCapture: async () => true, checkStatusPermission: () => pending.wait.then(() => true),
+    sendNative: request => { outbound.push(request); },
+    timeoutMs: 8, mintId: () => id(3), now: () => checkMs,
+  });
+  const result = await broker(message('check'));
+  assert.equal(result.received, true);
+  assert.equal(result.canRetry, false);
+  pending.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(outbound, []);
 });
 
 test('a later correlated check recovers the original lost receipt without sending again', async () => {
@@ -404,6 +424,67 @@ test('accepts only the popup sender and uses the fixed host through the browser 
   assert.equal(sends, 0);
   assert.equal((await client.send(capture, operationId)).received, true);
   assert.equal(sends, 1);
+});
+
+test('paired Firefox uses its own popup UUID, Promise transport and a live permission check', async () => {
+  const addon = 'listing-inbox@kareero.org', popup = 'moz-extension://'+id(87)+'/popup.html';
+  let listener, stored = {}, reads = 0, allow = false, revokeDuring = 0;
+  let liveObservation = observation, changeDuringGrantRead = false;
+  const sent = [], removed = browserEvent();
+  const sender = {id:addon, url:popup};
+  const runtime = {
+    id:addon, getURL:() => popup, onMessage:{addListener:fn => {listener=fn;}},
+    async sendMessage(request) {return listener(request,sender);},
+    async sendNativeMessage(...args) {
+      assert.equal(args.length,2);
+      assert.equal(args[0],HOST_NAME);
+      const request=args[1]; sent.push(request);
+      return answer(request,'COMMITTED',{commitReceiptId:receiptId, committedExchangeId:request.exchangeId});
+    },
+  };
+  const api = {
+    runtime, storage:{local:{get:async () => stored,set:async value => {stored=value;},remove:async () => {stored={};}}},
+    windows:{get:async id => ({id,focused:true}), onFocusChanged:browserEvent()},
+    tabs:{query:async () => [{id:7,windowId:3,active:true,url:FIXTURE_URL}],
+      onActivated:browserEvent(),onUpdated:browserEvent(),onRemoved:browserEvent()},
+    scripting:{executeScript:async () => [{frameId:0,documentId:capture.binding.documentId,result:{kind:'preview',observation:liveObservation}}]},
+    permissions:{onRemoved:removed, getAll:async () => {
+      if (++reads===revokeDuring) removed.emit({permissions:['nativeMessaging']});
+      if (changeDuringGrantRead && stored.listingDelivery?.prepared === false) {
+        liveObservation = {...observation, title: 'The posting changed during the permission read'};
+      }
+      return allow ? {permissions:['nativeMessaging'],data_collection:['browsingActivity','websiteContent']} : {};
+    }},
+  };
+  installDelivery(api,hasFirefoxTransfer);
+  for (const foreign of [{...sender,id:'listing-preview@kareero.org'}, {...sender,url:'moz-extension://'+id(88)+'/popup.html'},
+    {...sender,tab:{id:7}}]) assert.equal(listener(message('send',capture),foreign),false);
+  const client=createDeliveryClient(api,true);
+  assert.equal((await client.load()).outcome,'EMPTY');
+  assert.equal(sent.length,0);
+  assert.equal((await client.send(capture,operationId)).received,false);
+  assert.equal(sent.length,0);
+  allow=true;
+  revokeDuring=reads+2;
+  assert.equal((await client.send(capture,operationId)).received,false);
+  assert.equal(sent.length,0);
+  assert.equal((await client.load()).outcome,'EMPTY');
+  revokeDuring=0;
+  changeDuringGrantRead=true;
+  assert.equal((await client.send(capture,id(74))).received,false);
+  assert.notEqual(liveObservation.title,observation.title);
+  assert.equal(sent.length,0);
+  changeDuringGrantRead=false;
+  liveObservation=observation;
+  const confirmed=await client.send(capture,id(75));
+  assert.equal(confirmed.received,true);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].payload.observedAt,observation.observedAt);
+  allow=false;
+  const check=await client.check(confirmed.operationToken);
+  assert.equal(check.received,true);
+  assert.equal(check.currentSlot.state,'UNKNOWN');
+  assert.equal(sent.length,1);
 });
 
 async function popupSurface(nativeReply, operations = [operationId], timeoutMs = 8000) {

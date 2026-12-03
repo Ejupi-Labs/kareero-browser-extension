@@ -25,9 +25,12 @@ function state(reply) {
   };
 }
 
-export function createDeliveryClient(api) {
+export function createDeliveryClient(api, promiseReplies = false) {
   function request(action, fields = {}) {
     const message = { channel: 'listing-delivery', action, ...fields };
+    if (promiseReplies) {
+      return Promise.resolve().then(() => api.runtime.sendMessage(message)).then(state, unavailable);
+    }
     return new Promise(resolve => {
       try {
         api.runtime.sendMessage(message, reply => {

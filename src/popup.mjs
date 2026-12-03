@@ -284,10 +284,10 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     settle(result.value);
   }
   function dispose() { disposed = true; generation++; deliverySequence++; busy = false; context = null; capture = null; observation = null; for (const [event, handler] of listeners) event.removeListener(handler); }
-  return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'), dispose};
+  return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'), refresh: render, dispose};
 }
 
-export function mountPopup(doc, api) {
+export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
@@ -297,7 +297,10 @@ export function mountPopup(doc, api) {
     const manifest = api.runtime?.getManifest?.();
     enabled = Array.isArray(manifest?.permissions) && manifest.permissions.includes('nativeMessaging') && manifest.background?.service_worker === 'listing-delivery-background.mjs';
   } catch { enabled = false; }
-  const deliveryClient = enabled ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api)) : null;
+  let controller;
+  const consent = firefoxConsent?.(doc, api, () => controller?.refresh());
+  const deliveryClient = enabled || consent
+    ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api, !!consent)) : null;
   const view = {render({state, message, observation, delivery}) {
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
@@ -313,22 +316,33 @@ export function mountPopup(doc, api) {
     }
     if (!deliverySection || !deliveryStatus || Object.values(deliveryButtons).some(value => !value)) return;
     const focused = doc.activeElement;
-    deliverySection.hidden = !delivery.visible;
+    deliverySection.hidden = !delivery.visible || !!consent && !consent.allowed();
     deliveryStatus.textContent = delivery.message;
     for (const [name, control] of Object.entries(deliveryButtons)) {
       control.hidden = !delivery[name];
       control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
     }
-    if (Object.values(deliveryButtons).includes(focused) && focused.hidden) {
-      const next = Object.values(deliveryButtons).find(control => !control.hidden) ?? (delivery.visible && delivery.message ? deliveryStatus : button);
+    if (Object.values(deliveryButtons).includes(focused) && (deliverySection.hidden || focused.hidden)) {
+      const next = deliverySection.hidden ? button
+        : Object.values(deliveryButtons).find(control => !control.hidden) ?? (delivery.message ? deliveryStatus : button);
       next.focus?.();
     }
   }};
-  const controller = createController({api, view, delivery: deliveryClient});
+  controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
-  for (const [name, control] of Object.entries(deliveryButtons)) control?.addEventListener('click', event => { if (event.isTrusted) return controller[name](); });
-  doc.defaultView.addEventListener('pagehide', controller.dispose, {once: true});
+  for (const [name, control] of Object.entries(deliveryButtons)) control?.addEventListener('click', event => {
+    if (event.isTrusted && (!consent || consent.allowed())) return controller[name]();
+  });
+  doc.defaultView.addEventListener('pagehide', () => { consent?.dispose(); controller.dispose(); }, {once: true});
   return controller;
 }
 
-if (typeof document !== 'undefined') mountPopup(document, globalThis.browser ?? globalThis.chrome);
+if (typeof document !== 'undefined') {
+  const api = globalThis.browser ?? globalThis.chrome;
+  if (api?.runtime?.id === 'listing-inbox@kareero.org') {
+    import('./firefox-transfer-permission.mjs').then(
+      module => mountPopup(document, api, module.mountFirefoxConsent),
+      () => mountPopup(document, api),
+    );
+  } else mountPopup(document, api);
+}
