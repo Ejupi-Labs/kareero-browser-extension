@@ -487,7 +487,7 @@ test('paired Firefox uses its own popup UUID, Promise transport and a live permi
   assert.equal(sent.length,1);
 });
 
-async function popupSurface(nativeReply, operations = [operationId], timeoutMs = 8000) {
+async function popupSurface(nativeReply, operations = [operationId], timeoutMs = 8000, actionPopup = false) {
   const calls = [], faults = {};
   let receive, storage = {}, view, observedAt = observation.observedAt, operationIndex = 0, controller;
   const extension = 'abcdefghijklmnopabcdefghijklmnop';
@@ -519,6 +519,40 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
       reply(nativeReply(sent, calls));
     },
   };
+  const popupWindow = new EventTarget();
+  popupWindow.document = Object.assign(new EventTarget(), {
+    visibilityState: 'visible', hasFocus: () => faults.popupFocused !== false,
+  });
+  const extensionViews = { getViews: ({type, windowId}) =>
+    type === 'popup' && windowId === (faults.popupWindowId ?? 3) ? [popupWindow] : [] };
+  if (actionPopup) {
+    runtime.onConnect = browserEvent();
+    runtime.connect = ({name}) => {
+      const makePort = () => ({name, onMessage: browserEvent(), onDisconnect: browserEvent()});
+      const client = makePort(), worker = makePort();
+      worker.sender = {id: extension, url: popup};
+      let connected = true;
+      function disconnect() {
+        if (!connected) return;
+        connected = false;
+        client.onDisconnect.emit();
+        worker.onDisconnect.emit();
+      }
+      for (const [from, to] of [[client, worker], [worker, client]]) {
+        from.disconnect = disconnect;
+        from.postMessage = value => {
+          if (!connected) throw new Error('Port closed');
+          queueMicrotask(() => { if (connected) to.onMessage.emit(structuredClone(value)); });
+        };
+      }
+      faults.disconnect = disconnect;
+      runtime.onConnect.emit(worker);
+      return client;
+    };
+  }
+  const windowClients = {matchAll: async () => faults.popupClients ?? [
+    {url: popup, id: 'popup-client', focused: true, visibilityState: 'visible'},
+  ]};
   const restartWorker = () => installDelivery({ runtime, tabs, windows, scripting, storage: { local: {
     get: async () => {
       if (faults.readbackFailed) {
@@ -558,11 +592,11 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
       if (faults.restore) throw new Error('Temporary rollback failure');
       storage = {};
     },
-  } } });
+  } } }, null, windowClients);
   async function reopenPopup() {
     controller?.dispose();
     controller = createController({
-      api: { tabs, windows, scripting }, delivery: createDeliveryClient({ runtime }), view: { render: next => { view = next; } },
+      api: { tabs, windows, scripting }, delivery: createDeliveryClient({ runtime, tabs, windows, extension: extensionViews }, false, popupWindow), view: { render: next => { view = next; } },
       now: () => new Date(observedAt), makeOperationId: () => operations[operationIndex++], timeoutMs,
     });
     await new Promise(resolve => setImmediate(resolve));
@@ -570,11 +604,46 @@ async function popupSurface(nativeReply, operations = [operationId], timeoutMs =
   }
   restartWorker();
   await reopenPopup();
-  return { calls, controller, faults, view: () => view, restartWorker, reopenPopup, onActivated, onFocusChanged,
+  return { calls, controller, faults, popupWindow, view: () => view, restartWorker, reopenPopup, onActivated, onFocusChanged,
     setObservedAt: value => { observedAt = value; } };
 }
 
 const freshEmpty = () => ({ state: 'EMPTY', checkedAt: new Date().toISOString() });
+
+test('Chrome delivers once from its focused action popup when its owning window reports blurred', async () => {
+  const {controller, calls, faults, view} = await popupSurface(firstReceipt, [operationId], 8000, true);
+  faults.windowFocused = false;
+  await controller.read();
+  await controller.send();
+  await controller.send();
+  assert.deepEqual(calls.map(call => call.kind), ['SUBMIT']);
+  assert.equal(calls[0].operationId, operationId);
+  assert.equal(view().delivery.send, false);
+});
+
+test('Chrome requires the live original popup throughout delivery', async () => {
+  for (const change of [
+    ({faults}) => { faults.popupWindowId = 4; },
+    ({faults}) => { faults.popupFocused = false; },
+    ({popupWindow}) => { popupWindow.document.visibilityState = 'hidden'; },
+    ({popupWindow}) => { popupWindow.dispatchEvent(new Event('blur')); },
+    ({faults}) => { faults.disconnect(); },
+    ({onFocusChanged}) => { onFocusChanged.emit(4); },
+    ({faults}) => { faults.popupClients = []; },
+    ({faults}) => { faults.popupClients = [
+      {url: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html',
+       id: 'replacement', focused: true, visibilityState: 'visible'},
+    ]; },
+  ]) {
+    const surface = await popupSurface(firstReceipt, [operationId], 8000, true);
+    surface.faults.windowFocused = false;
+    await surface.controller.read();
+    surface.faults.pausePromotion = () => change(surface);
+    await surface.controller.send();
+    assert.equal(surface.calls.length, 0);
+    surface.controller.dispose();
+  }
+});
 
 test('the popup uses the exact native grant only on a separate Retry action', async () => {
   const grant = id(80);

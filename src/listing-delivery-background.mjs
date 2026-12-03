@@ -40,7 +40,7 @@ function comparableCapture(capture) {
   return listing ? { ...listing, binding } : null;
 }
 
-export async function captureIsCurrent(api, { binding, payload, bytes }, signal, firefoxPermission = null) {
+export async function captureIsCurrent(api, { binding, payload, bytes }, signal, firefoxPermission = null, popupFocus = null) {
   let invalidated = !!signal?.aborted;
   const bindings = [
     [api.tabs?.onActivated, ({ tabId, windowId }) => {
@@ -74,7 +74,9 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal,
     const t = Array.isArray(tabs) && tabs.length === 1 ? tabs[0] : null;
     if (invalidated || t?.active !== true || t.id !== binding.tabId || t.windowId !== binding.windowId || t.url !== FIXTURE_URL) return false;
     const window = await api.windows.get(binding.windowId);
-    return !invalidated && window?.id === binding.windowId && window.focused === true;
+    if (invalidated || window?.id !== binding.windowId || typeof window.focused !== 'boolean') return false;
+    if (!popupFocus) return window.focused;
+    return await popupFocus(binding.windowId, signal) === true && !invalidated;
   };
   const exactFrame = entries => Array.isArray(entries) && entries.length === 1 &&
     entries[0]?.frameId === 0 && entries[0].documentId === binding.documentId;
@@ -96,7 +98,8 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal,
     signal?.addEventListener('abort', abort, { once: true });
     if (firefoxPermission && !await firefoxPermission(api)) return false;
     if (!await activeMatches() || !await stillReviewed({ documentIds: [binding.documentId] }) || !await activeMatches()) return false;
-    return await stillReviewed({ frameIds: [0] }) && !invalidated;
+    if (!await stillReviewed({ frameIds: [0] }) || invalidated) return false;
+    return !popupFocus || await activeMatches() && !invalidated;
   } finally {
     signal?.removeEventListener('abort', abort);
     stopListening();
@@ -222,7 +225,7 @@ export function createDeliveryBroker({
     await Promise.resolve().then(() => writeRecord(record)).catch(() => {});
   }
 
-  async function submit(action, capture, previous, operationToken, retryToken) {
+  async function submit(action, capture, previous, operationToken, retryToken, popupFocus) {
     const approval = comparableCapture(capture);
     const held = retainedOutcome(previous);
     const retry = action === 'retry';
@@ -258,7 +261,7 @@ export function createDeliveryBroker({
     const current = async () => {
       const witness = new AbortController();
       try {
-        return await bounded(() => checkCapture(approval, witness.signal), timeoutMs / (retry ? 2 : 3), false);
+        return await bounded(() => checkCapture(approval, witness.signal, popupFocus), timeoutMs / (retry ? 2 : 3), false);
       } finally {
         witness.abort();
       }
@@ -328,7 +331,7 @@ export function createDeliveryBroker({
     return projection(result.outcome, record, result.currentSlot);
   }
 
-  async function perform(message) {
+  async function perform(message, popupFocus) {
     const required = ['channel', 'action'];
     const action = message?.action;
     if (message?.channel !== 'listing-delivery' || !['load', 'send', 'check', 'retry'].includes(action)) return unavailable();
@@ -346,24 +349,46 @@ export function createDeliveryBroker({
         canSend: !record || !!(record.initialRefused || record.prepared), canRetry: false, retryToken: null,
       };
       case 'send':
-      case 'retry': return submit(action, message.capture, record, message.operationToken, message.retryToken);
+      case 'retry': return submit(action, message.capture, record, message.operationToken, message.retryToken, popupFocus);
       case 'check': return check(record, message.operationToken);
     }
   }
 
-  return message => {
-    const next = queue.then(() => perform(message)).catch(unavailable);
+  return (message, popupFocus) => {
+    const next = queue.then(() => perform(message, popupFocus)).catch(unavailable);
     queue = next;
     return next;
   };
 }
 
-export function installDelivery(api, firefoxPermission = null) {
+function samplePopupFocus(port, windowId, signal) {
+  if (signal.aborted) return false;
+  const sample = crypto.randomUUID();
+  return new Promise(resolve => {
+    const refuse = () => finish(false);
+    function onReply(reply) {
+      if (reply?.sample === sample) finish(reply.focused === true);
+    }
+    function finish(focused) {
+      port.onMessage.removeListener(onReply);
+      port.onDisconnect.removeListener(refuse);
+      signal.removeEventListener('abort', refuse);
+      resolve(focused);
+    }
+    port.onMessage.addListener(onReply);
+    port.onDisconnect.addListener(refuse);
+    signal.addEventListener('abort', refuse, {once: true});
+    try { port.postMessage({action: 'sample-popup-focus', windowId, sample}); }
+    catch { refuse(); }
+  });
+}
+
+export function installDelivery(api, firefoxPermission = null, windowClients = globalThis.clients) {
   const { runtime, storage } = api;
   const broker = createDeliveryBroker({
     readRecord: async () => (await storage.local.get(STORAGE_KEY))[STORAGE_KEY] ?? null,
     writeRecord: record => record ? storage.local.set({ [STORAGE_KEY]: record }) : storage.local.remove(STORAGE_KEY),
-    checkCapture: (capture, signal) => captureIsCurrent(api, capture, signal, firefoxPermission),
+    checkCapture: (capture, signal, popupFocus) => captureIsCurrent(api, capture, signal, firefoxPermission, popupFocus),
     checkStatusPermission: firefoxPermission && (() => firefoxPermission(api)),
     sendNative: firefoxPermission ? request => runtime.sendNativeMessage(HOST_NAME, request) : request => new Promise((resolve, reject) => {
       runtime.sendNativeMessage(HOST_NAME, request, reply => {
@@ -372,9 +397,39 @@ export function installDelivery(api, firefoxPermission = null) {
       });
     }),
   });
+  const fromPopup = sender => sender?.id === runtime.id && sender.url === runtime.getURL('popup.html') && !sender.tab;
+  if (!firefoxPermission) runtime.onConnect?.addListener(port => {
+    if (port.name !== 'listing-delivery' || !fromPopup(port.sender)) {
+      port.disconnect();
+      return;
+    }
+    function submitOnce(message) {
+      port.onMessage.removeListener(submitOnce);
+      if (message?.action !== 'send' && message?.action !== 'retry') {
+        port.disconnect();
+        return;
+      }
+      // The service worker sees the focused document. Only that popup can
+      // join its own Window object to the browser window hosting the listing.
+      let clientId;
+      async function popupFocus(windowId, signal) {
+        const clients = await windowClients.matchAll({type: 'window', includeUncontrolled: true});
+        const popups = clients.filter(client => client.url === port.sender.url);
+        const popup = popups[0];
+        if (signal.aborted || popups.length !== 1 || !popup.id ||
+            popup.focused !== true || popup.visibilityState !== 'visible' ||
+            (clientId !== undefined && clientId !== popup.id)) return false;
+        clientId = popup.id;
+        return samplePopupFocus(port, windowId, signal);
+      }
+      void broker(message, popupFocus).then(reply => {
+        try { port.postMessage(reply); } catch { /* The originating popup closed. */ }
+      });
+    }
+    port.onMessage.addListener(submitOnce);
+  });
   runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message?.channel !== 'listing-delivery' || sender?.id !== runtime.id ||
-      sender.url !== runtime.getURL('popup.html') || sender.tab) return false;
+    if (message?.channel !== 'listing-delivery' || !fromPopup(sender)) return false;
     if (firefoxPermission) return broker(message);
     void broker(message).then(sendResponse);
     return true;
