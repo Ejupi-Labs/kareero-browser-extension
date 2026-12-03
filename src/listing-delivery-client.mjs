@@ -25,11 +25,70 @@ function state(reply) {
   };
 }
 
-export function createDeliveryClient(api, promiseReplies = false) {
+// A port ties each focus query and the final reply to the document that sent
+// this one approval, even when Chrome omits documentId on the popup sender.
+function sendFromActionPopup(api, popup, message) {
+  return new Promise(resolve => {
+    const {windowId} = message.capture.binding;
+    const doc = popup.document;
+    const serviceWorker = popup.navigator.serviceWorker;
+    const port = api.runtime.connect({name: 'listing-delivery'});
+    let lostFocus = false;
+    let finished = false;
+    const invalidate = () => {
+      if (lostFocus) return;
+      lostFocus = true;
+      try { port.postMessage({action: 'popup-focus-lost'}); } catch { finish(null); }
+    };
+    const visibilityChanged = () => { if (doc.visibilityState !== 'visible') invalidate(); };
+    // The challenge arrives at the WindowClient selected by the worker.
+    // Reply only on the initiating port, while this is still the host's popup.
+    async function onSample({data, source}) {
+      if (data?.action !== 'sample-popup-focus' || data.windowId !== windowId ||
+          source?.scriptURL !== api.runtime.getURL('listing-delivery-background.mjs')) return;
+      let focused = false;
+      try {
+        const owner = await api.windows.getCurrent();
+        focused = !lostFocus && owner.id === windowId &&
+          api.extension.getViews({type: 'popup'}).includes(popup) &&
+          doc.visibilityState === 'visible' && doc.hasFocus();
+      } catch { /* Missing browser evidence withholds delivery. */ }
+      if (!finished) {
+        try { port.postMessage({sample: data.sample, focused}); } catch { finish(null); }
+      }
+    }
+
+    function finish(reply) {
+      if (finished) return;
+      finished = true;
+      popup.removeEventListener('blur', invalidate);
+      popup.removeEventListener('pagehide', invalidate);
+      doc.removeEventListener('visibilitychange', visibilityChanged);
+      serviceWorker.removeEventListener('message', onSample);
+      port.disconnect();
+      resolve(state(reply));
+    }
+    port.onDisconnect.addListener(() => {
+      void api.runtime.lastError;
+      finish(null);
+    });
+    port.onMessage.addListener(finish);
+    popup.addEventListener('blur', invalidate);
+    popup.addEventListener('pagehide', invalidate);
+    doc.addEventListener('visibilitychange', visibilityChanged);
+    serviceWorker.addEventListener('message', onSample);
+    try { port.postMessage(message); } catch { finish(null); }
+  }).catch(unavailable);
+}
+
+export function createDeliveryClient(api, promiseReplies = false, popup = globalThis.window) {
   function request(action, fields = {}) {
     const message = { channel: 'listing-delivery', action, ...fields };
     if (promiseReplies) {
       return Promise.resolve().then(() => api.runtime.sendMessage(message)).then(state, unavailable);
+    }
+    if (action === 'send' || action === 'retry') {
+      return sendFromActionPopup(api, popup, message);
     }
     return new Promise(resolve => {
       try {
