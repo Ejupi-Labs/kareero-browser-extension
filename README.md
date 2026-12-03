@@ -2,12 +2,12 @@
 
 Kareero Listing Preview reads and displays one supported synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The supported test page is the owned local fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. The original tab stays available. Reading needs no desktop host or account.
 
-| Test package | Available controls |
+| Test package | Scope |
 | --- | --- |
 | Chromium ZIP | Read and Preview. A separate **Send to Kareero** action is available in a paired profile. |
 | Firefox preview XPI | Read and Preview with the ordinary preview extension. |
 | Firefox paired XPI | Read and Preview with opt-in local delivery through the paired extension. |
-| Safari Web Extension | Read and Preview source and an unsigned Apple Silicon build check. |
+| Safari Web Extension | Unsigned Apple Silicon build of the containing app and embedded Web Extension. |
 
 ## Build and load the Chromium and Firefox test packages
 
@@ -33,7 +33,7 @@ In Chrome, choose **Send to Kareero** from the toolbar popup on the tab where yo
 
 Native messaging supports **Send to Kareero** and **Check review status**. The popup retains the operation identity, payload digest and receipt evidence needed for recovery across popup closure. The raw preview and browser tab or document identifiers stay out of that record. Checking can confirm an earlier receipt and report whether it was waiting at the last check. Retry is a separate action using the original preview in the same popup after Kareero confirms it is safe. If Kareero confirms that it refused the first attempt before recording it, read the listing again to start a new send.
 
-The linked hosted Chrome test on Ubuntu 26.04 x86-64 reached the Send authorization request after reading and reviewing the preview. Its receipt ends before the Send click and inbox delivery. The linked Firefox inspection covers temporary installation of the ordinary preview extension and the Extensions panel. The source and package checks also cover the opt-in Firefox package. [Hosted Chrome receipt](https://github.com/Ejupi-Labs/kareero-harness/actions/runs/47013914973/job/143938481682) · [Stock Firefox inspection](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/runs/46928100363)
+Delivery was verified with the Chromium package in Chrome 158 and the paired XPI in Firefox 161 on Linux ARM64. In each browser, **Read this listing** displayed the six preview fields for the supported synthetic Odoo listing. Selecting **Send to Kareero** once produced one listing. In the Windows ARM64 desktop app, **Browser inbox** showed one card for that delivery, and the same single card was visible after quitting and reopening Kareero. [Kareero desktop inbox](https://github.com/Ejupi-Labs/kareero-harness#what-you-can-do)
 
 ## Safari build verification
 
@@ -45,4 +45,4 @@ python3 -B tests/safari/bundle_shape.py
 python3 -B tools/package_safari.py build /absolute/path/to/new/safari-build
 ```
 
-The workflow checks the exact staged resources and verifies the containing app and embedded extension as ARM64. The dedicated workflow records the exact source SHA for each build. Signing, installation, enablement and in-browser Read remain unqualified. [Safari build checks](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/workflows/safari-preview-build.yml)
+Safari verification covers only the unsigned build. The workflow checks the staged resources and verifies that the containing app and embedded extension are ARM64. [Safari build checks](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/workflows/safari-preview-build.yml)
