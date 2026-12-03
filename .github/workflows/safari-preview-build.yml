@@ -1,0 +1,60 @@
+name: Safari preview build
+
+on:
+  push:
+    branches: [verify/safari-preview-build, feature/safari-preview-package]
+
+permissions:
+  contents: read
+
+jobs:
+  native-build:
+    name: Build Safari containing app and extension
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Identify the Apple Silicon toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --find safari-web-extension-packager
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.18.1
+      - name: Check preview behavior and exact packaged resources
+        run: |
+          node --test tests/safari/source.test.mjs
+          python3 -B tests/safari/bundle_shape.py
+          python3 -B tools/package_safari.py archive "$RUNNER_TEMP/safari-resources.zip"
+          echo "f8a01ee22d29dd76c34cffaafea0c256510d2cf345a89e7c23ce545574b6485a  $RUNNER_TEMP/safari-resources.zip" | shasum -a 256 -c -
+      - name: Compile and inspect the native bundle
+        run: |
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          from tools.package_safari import build, bundle_identity
+
+          output = build(Path(os.environ["RUNNER_TEMP"]) / "safari-native")
+          extension, executables = bundle_identity(Path(output["bundle"]))
+          receipt = output["build"]
+          receipt["sourceCommit"] = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+          receipt["xcode"] = output["xcode"]
+          receipt["embeddedBundle"] = extension.name
+          receipt["signingAllowedInBuild"] = False
+          receipt["executables"] = {
+              role: {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+              for role, path in zip(("containingApp", "extension"), executables)
+          }
+          print(json.dumps(receipt, sort_keys=True))
+          PY
