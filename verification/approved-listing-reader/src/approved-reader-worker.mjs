@@ -1,0 +1,26 @@
+import { automaticReader } from './browser-automatic-reader.mjs';
+import { exactKeys } from './browser-session-wire.mjs';
+
+export function registerApprovedReader(api) {
+  const reader = automaticReader(api);
+  const popup = api.runtime.getURL('approved-reader.html');
+  api.runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id !== api.runtime.id || sender.url !== popup || sender.tab) return false;
+    if (exactKeys(message, ['type']) && message.type === 'start_approved_read') {
+      reader.start().then(respond);
+      return true;
+    }
+    if (exactKeys(message, ['type', 'readId', 'granted']) && message.type === 'approve_read_origin'
+        && typeof message.granted === 'boolean') {
+      reader.approve(message.readId, message.granted).then(respond);
+      return true;
+    }
+    if (exactKeys(message, ['type']) && message.type === 'end') {
+      reader.end();
+      respond({ state: 'ended' });
+    }
+    return false;
+  });
+}
+
+if (globalThis.chrome?.runtime?.onMessage) registerApprovedReader(globalThis.chrome);

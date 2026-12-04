@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+import { automaticReader, publicationDigest } from '../src/browser-automatic-reader.mjs';
+import { HOST_NAME } from '../src/browser-session-wire.mjs';
+
+const readId = '11111111-1111-4111-8111-111111111111';
+const goalId = '22222222-2222-4222-8222-222222222222';
+const context = { version: 2, readId, goalId, grantRevision: 3 };
+const origin = 'https://workshop.example';
+const safe = origin + '/jobs/42';
+const exact = safe + '?utm_source=public#responsibilities';
+const selectionDigest = createHash('sha256').update(['kareero-retained-tab-v1', readId, exact].join('\0')).digest('hex');
+const span = (value, block) => ({ value, source: { kind: 'text_span', block, start: 0, end: Buffer.byteLength(value) } });
+const evidence = { blocks: ['Pâtissier', 'Expérience du fournil.', 'Genève'], title: span('Pâtissier', 0),
+  description: span('Expérience du fournil.', 1), complete: false,
+  requirements: [], location: span('Genève', 2), identity: null, channels: [] };
+const approval = () => ({ ...context, type: 'automatic_reader_offer', origin, selectionDigest,
+  expiresAt: Math.floor(Date.now() / 1000) + 60 });
+const navigate = (url = exact) => ({ ...context, type: 'automatic_reader_navigate', url, selectionDigest, sequence: 1 });
+
+function event() {
+  const callbacks = [];
+  return { addListener: fn => callbacks.push(fn), fire: (...args) => callbacks.forEach(fn => fn(...args)) };
+}
+function fixture({ granted = true, replace = false, redirect = false, changeBeforeLaunch = false, observation, focusDelay = 0 } = {}) {
+  const frames = [];
+  const open = [];
+  const captured = [];
+  let tab = { id: 8, windowId: 2, url: 'https://unrelated.example/', status: 'complete', active: true };
+  let doc = 'original';
+  let waits = [];
+  const onMessage = event(), onDisconnect = event(), onUpdated = event();
+  const port = { onMessage, onDisconnect, disconnect: () => onDisconnect.fire(),
+    postMessage: value => { frames.push(value); for (const resolve of waits.splice(0)) resolve(value); } };
+  const window = { id: 2, type: 'normal', focused: true };
+  const api = {
+    tabs: { onUpdated, onRemoved: event(), onActivated: event(), query: async () => [tab],
+      create: async input => {
+        open.push(input);
+        tab = { ...tab, id: 10, url: input.url };
+        if (redirect) onUpdated.fire(tab.id, { url: safe + '/other' }, tab);
+        return tab;
+      } },
+    windows: { getLastFocused: async () => window, get: async () => window, onFocusChanged: event() },
+    permissions: { contains: async value => { assert.deepEqual(value, { origins: [origin + '/*'] }); return granted; } },
+    runtime: { connectNative: name => { assert.equal(name, HOST_NAME); return port; } },
+    scripting: { executeScript: async ({ target, args, func }) => {
+      if (func?.name === 'publicationFocused') return [{ frameId: 0, documentId: doc, result: focusDelay-- <= 0 }];
+      if (!args) return [{ frameId: 0, documentId: doc, result: tab.url }];
+      captured.push(target);
+      if (replace) doc = 'replaced';
+      return [{ frameId: 0, documentId: doc, result: observation ?? { ...evidence, outcome: 'publication_candidate' } }];
+    } },
+  };
+  const reader = automaticReader(api, { delay: async () => {} });
+  const wait = () => new Promise(resolve => { waits.push(resolve); });
+  async function start() {
+    const hello = wait();
+    const reply = reader.start();
+    assert.deepEqual(await hello, { type: 'automatic_reader_hello', version: 2 });
+    onMessage.fire(approval());
+    const response = await reply;
+    if (changeBeforeLaunch) granted = false;
+    return response;
+  }
+  return { reader, start, wait, frames, open, captured, onMessage, grant: () => { granted = true; } };
+}
+
+test('publication digest matches the native UTF-8 vector', async () => {
+  const vector = { blocks: ['Pâtissier', 'Genève'], title: span('Pâtissier', 0),
+    description: { value: 'Expérience du fournil.', source: { kind: 'semantic_field', field: 'description' } },
+    complete: true, requirements: [], location: span('Genève', 1), identity: null, channels: [] };
+  assert.equal(await publicationDigest({ ...context, selectionDigest: 'a'.repeat(64) }, safe, vector),
+    'c592e52285985d847d29b2ca7248d72a9bd32678bf37eea57b8c05ccdb4a44be');
+  vector.blocks.push(vector.description.value);
+  assert.equal(await publicationDigest({ ...context, selectionDigest: 'a'.repeat(64) }, safe, vector),
+    '3fff8c7ba5f95d87c0bb57a42d6d31fa3b60c57613c85bf9399957735e9517f6');
+  const semantic = (value, field) => ({ value, source: { kind: 'semantic_field', field } });
+  const channel = (kind, label, url, block) => ({ kind, label, url, source: span(label, block).source });
+  const full = {
+    blocks: ['Pâtissier', 'Expérience du fournil.', 'Maîtrise du levain', 'Genève',
+      'Équipe du Rhône', 'POST-42', 'Candidater', 'Déposer', 'Contact général'],
+    title: span('Pâtissier', 0),
+    description: semantic('Expérience du fournil.', 'description'),
+    complete: true,
+    requirements: [semantic('Maîtrise du levain', 'qualifications')],
+    location: span('Genève', 3),
+    identity: { organization: semantic('Équipe du Rhône', 'hiringOrganization'), postingId: semantic('POST-42', 'identifier') },
+    channels: [
+      channel('application_link', 'Candidater', origin + '/apply/42', 6),
+      channel('application_control', 'Déposer', null, 7),
+      channel('contact_hint', 'Contact général', null, 8),
+    ],
+  };
+  assert.equal(await publicationDigest({ ...context, selectionDigest: 'a'.repeat(64) }, safe, full),
+    'e766eb6500fe778bd1b69fa6a137ecaa61a871438ea0de8658bd1b523b7e16e5');
+});
+
+test('an approved exact address opens once and the result binds a rendered candidate', async () => {
+  const f = fixture({ focusDelay: 3 });
+  try {
+    assert.deepEqual(await f.start(), { state: 'waiting_for_read' });
+    assert.deepEqual(f.open, []);
+    assert.deepEqual(f.frames[1], { ...context, type: 'automatic_reader_ready', state: 'ready' });
+    const reply = f.wait();
+    f.onMessage.fire(navigate());
+    const result = await reply;
+    assert.deepEqual(f.open, [{ windowId: 2, active: true, url: exact }]);
+    assert.deepEqual(f.captured, [{ tabId: 10, documentIds: ['original'] }]);
+    assert.equal(result.outcome, 'publication_candidate');
+    assert.equal(result.evidenceDigest, await publicationDigest({ ...context, selectionDigest }, safe, evidence));
+    assert.equal(result.url, safe);
+    assert.doesNotMatch(JSON.stringify(result), /utm_source|#responsibilities/u);
+    f.onMessage.fire(navigate());
+    assert.equal(f.open.length, 1);
+    assert.equal(f.reader.isOpen(), false);
+  } finally { f.reader.end(); }
+});
+
+test('an origin approval must be positive in Chrome and a revoked grant prevents any navigation', async () => {
+  const denied = fixture({ granted: false });
+  try {
+    assert.deepEqual(await denied.start(), { state: 'permission_required', origin, readId });
+    const frame = denied.wait();
+    assert.deepEqual(await denied.reader.approve(readId, true), { state: 'unavailable' });
+    assert.equal((await frame).state, 'permission_required');
+    assert.equal(denied.open.length, 0);
+  } finally { denied.reader.end(); }
+  const revoked = fixture({ changeBeforeLaunch: true });
+  try {
+    await revoked.start();
+    const frame = revoked.wait();
+    revoked.onMessage.fire(navigate());
+    assert.equal((await frame).outcome, 'permission_required');
+    assert.equal(revoked.open.length, 0);
+  } finally { revoked.reader.end(); }
+});
+
+test('wrong selection, redirect and document replacement cannot emit a publication', async () => {
+  const wrong = fixture();
+  try {
+    await wrong.start();
+    wrong.onMessage.fire(navigate(exact.replace('responsibilities', 'overview')));
+    for (let attempt = 0; attempt < 100 && wrong.reader.isOpen(); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+    assert.equal(wrong.reader.isOpen(), false);
+    assert.equal(wrong.open.length, 0);
+  } finally { wrong.reader.end(); }
+  for (const control of [{ replace: true }, { redirect: true }, { focusDelay: Infinity },
+    { observation: { outcome: 'needs_navigation' } }]) {
+    const f = fixture(control);
+    try {
+      await f.start();
+      const frame = f.wait();
+      f.onMessage.fire(navigate());
+      const result = await frame;
+      assert.equal(result.outcome, control.observation ? 'needs_navigation' : 'wrong_document');
+      assert.equal(result.evidence, null);
+      assert.equal(f.open.length, 1);
+      if (control.focusDelay) assert.equal(f.captured.length, 0);
+    } finally { f.reader.end(); }
+  }
+});
