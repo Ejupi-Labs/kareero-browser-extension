@@ -1,5 +1,5 @@
 import { applyBrowserAction } from './browser-session-page.mjs';
-import { exactKeys, FRAME_LIMIT, HOST_NAME, isChallenge, publicUrl, readCommand } from './browser-session-wire.mjs';
+import { exactKeys, FRAME_LIMIT, HOST_NAME, publicUrl, readCommand } from './browser-session-wire.mjs';
 
 export function browserSession(api, { delay = ms => new Promise(resolve => setTimeout(resolve, ms)), lifetime = 90_000 } = {}) {
   let current = null;
@@ -99,8 +99,8 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     }
   }
 
-  async function attach(challenge) {
-    if (!isChallenge(challenge) || current) return 'unavailable';
+  async function attach() {
+    if (current) return 'unavailable';
     const token = ++generation;
     try {
       const tab = await activeTab();
@@ -132,7 +132,7 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
         }
         void run(session, frame);
       });
-      port.postMessage({ version: 1, type: 'hello', challenge, origin, url: tab.url });
+      port.postMessage({ version: 1, type: 'hello', origin, url: tab.url });
       return await accepted;
     } catch {
       if (token === generation) end();
@@ -165,8 +165,8 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
       respond({ state: 'ended' });
       return false;
     }
-    if (!exactKeys(message, ['type', 'challenge']) || message.type !== 'attach') return false;
-    session.attach(message.challenge).then(state => respond({ state }));
+    if (!exactKeys(message, ['type']) || message.type !== 'attach') return false;
+    session.attach().then(state => respond({ state }));
     return true;
   });
 }

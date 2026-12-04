@@ -50,9 +50,9 @@ function fixture() {
   };
   const session = browserSession(api, { delay: async () => {} });
   async function attach() {
-    const challenge = next();
-    const expected = session.attach(hello.challenge);
-    assert.deepEqual(await challenge, hello);
+    const request = next();
+    const expected = session.attach();
+    assert.deepEqual(await request, hello);
     port.onMessage.fire(attached);
     assert.equal(await expected, 'attached');
   }
@@ -89,7 +89,7 @@ test('one reviewed navigation and observation use distinct witnessed documents',
 test('an unacknowledged attach becomes unavailable when the native port ends', async () => {
   const f = fixture();
   const next = f.next();
-  const acceptance = f.session.attach(hello.challenge);
+  const acceptance = f.session.attach();
   await next;
   f.port.onDisconnect.fire();
   assert.equal(await acceptance, 'unavailable');

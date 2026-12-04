@@ -2,9 +2,6 @@ export const HOST_NAME = 'com.ejupilabs.kareero.browser_session';
 export const LISTING_LIMIT = 8;
 export const FRAME_LIMIT = 16384;
 
-export const isChallenge = value => typeof value === 'string'
-  && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(value);
-
 export function exactKeys(record, fields) {
   return !!record && typeof record === 'object' && !Array.isArray(record)
     && Object.keys(record).length === fields.length && fields.every(field => Object.hasOwn(record, field));

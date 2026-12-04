@@ -1,5 +1,4 @@
-const form = document.querySelector('#attachment');
-const code = document.querySelector('#code');
+const attach = document.querySelector('#attachment');
 const status = document.querySelector('#status');
 
 async function send(message) {
@@ -13,12 +12,10 @@ async function send(message) {
   }
 }
 
-form.addEventListener('submit', event => {
-  event.preventDefault();
+attach.addEventListener('click', event => {
   if (!event.isTrusted) return;
-  const challenge = code.value.trim();
-  code.value = '';
-  void send({ type: 'attach', challenge });
+  attach.disabled = true;
+  void send({ type: 'attach' }).finally(() => { attach.disabled = false; });
 });
 
 document.querySelector('#stop').addEventListener('click', event => {

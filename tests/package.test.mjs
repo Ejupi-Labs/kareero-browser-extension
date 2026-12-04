@@ -112,6 +112,10 @@ test('browser session package is opt-in and requests no persistent host or profi
     const entries = unzip(readFileSync(join(checked, 'kareero-browser-session.zip')));
     assert.throws(() => readFileSync(join(checked, 'kareero-chromium.zip')), { code: 'ENOENT' });
     const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+    assert.equal(manifest.name, 'Kareero Companion');
+    const developmentKey = readFileSync(new URL('../tools/companion-development-public-key.txt', import.meta.url), 'utf8').trim();
+    assert.equal(manifest.key, developmentKey);
+    assert.equal(chromeExtensionId(Buffer.from(developmentKey, 'base64')), 'ecmebohahpppjkdmbelpjhgjajogncjk');
     assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'nativeMessaging']);
     for (const key of ['host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) {
       assert.equal(Object.hasOwn(manifest, key), false);
@@ -124,6 +128,11 @@ test('browser session package is opt-in and requests no persistent host or profi
   } finally { rmSync(checked, { recursive: true, force: true }); }
 });
 
+function chromeExtensionId(publicDer) {
+  return createHash('sha256').update(publicDer).digest('hex').slice(0, 32)
+    .replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+}
+
 test('stable browser session identity is validated and leaves every other ZIP member byte-identical', () => {
   const checked = realpathSync(mkdtempSync(join(tmpdir(), 'kareero-browser-session-identity-')));
   assert.ok(resolve(checked).startsWith(resolve(realpathSync(tmpdir())) + sep));
@@ -131,8 +140,7 @@ test('stable browser session identity is validated and leaves every other ZIP me
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const publicDer = publicKey.export({ type: 'spki', format: 'der' });
   const publicBase64 = publicDer.toString('base64');
-  const extensionId = createHash('sha256').update(publicDer).digest('hex').slice(0, 32)
-    .replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+  const extensionId = chromeExtensionId(publicDer);
   const args = ['-BrowserSessionPublicKeyFile', keyFile, '-ExpectedBrowserSessionId', extensionId];
   const build = (leaf, ...flags) => spawnSync('pwsh', ['-NoProfile', '-File', fileURLToPath(builder),
     '-OutputDirectory', join(checked, leaf), ...flags], { encoding: 'utf8', timeout: 30000 });
@@ -147,13 +155,16 @@ test('stable browser session identity is validated and leaves every other ZIP me
     const pinned = unzip(zip('first'));
     const defaultBuild = build('default', '-BrowserSession');
     assert.equal(defaultBuild.status, 0, defaultBuild.stderr);
-    const unpinned = unzip(zip('default'));
+    const development = unzip(zip('default'));
     const manifest = JSON.parse(pinned.get('manifest.json'));
     assert.equal(manifest.key, publicBase64);
     delete manifest.key;
-    assert.deepEqual(manifest, JSON.parse(unpinned.get('manifest.json')));
-    assert.deepEqual([...pinned.keys()], [...unpinned.keys()]);
-    for (const [path, bytes] of pinned) if (path !== 'manifest.json') assert.deepEqual(bytes, unpinned.get(path), path);
+    const developmentManifest = JSON.parse(development.get('manifest.json'));
+    assert.notEqual(developmentManifest.key, publicBase64);
+    delete developmentManifest.key;
+    assert.deepEqual(manifest, developmentManifest);
+    assert.deepEqual([...pinned.keys()], [...development.keys()]);
+    for (const [path, bytes] of pinned) if (path !== 'manifest.json') assert.deepEqual(bytes, development.get(path), path);
 
     for (const [leaf, flags] of [
       ['wrong-id', ['-BrowserSession', ...args.slice(0, 3), 'a'.repeat(32)]],

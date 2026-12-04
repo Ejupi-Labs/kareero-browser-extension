@@ -59,6 +59,11 @@ if ($PSBoundParameters.ContainsKey('BrowserSessionPublicKeyFile') -or $PSBoundPa
   if (-not $BrowserSession -or -not $BrowserSessionPublicKeyFile -or -not $ExpectedBrowserSessionId) {
     throw 'A stable identity requires the browser session package, public key and expected extension ID.'
   }
+} elseif ($BrowserSession) {
+  $BrowserSessionPublicKeyFile = Join-Path $PSScriptRoot 'companion-development-public-key.txt'
+  $ExpectedBrowserSessionId = 'ecmebohahpppjkdmbelpjhgjajogncjk'
+}
+if ($BrowserSession) {
   $key = Read-BrowserSessionPublicKey $BrowserSessionPublicKeyFile $ExpectedBrowserSessionId
   $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.browser-session.json') -Raw | ConvertFrom-Json -AsHashtable
   if ($manifest.Contains('key')) { throw 'Browser session manifest already declares an identity.' }

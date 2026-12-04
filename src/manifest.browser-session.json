@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Kareero Browser Session",
+  "name": "Kareero Companion",
   "version": "0.1.0",
   "description": "Attach a reviewed Kareero session to the selected browser tab.",
   "permissions": ["activeTab", "scripting", "nativeMessaging"],
