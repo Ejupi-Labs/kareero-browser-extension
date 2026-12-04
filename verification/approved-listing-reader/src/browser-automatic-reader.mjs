@@ -1,0 +1,259 @@
+import { exactKeys, FRAME_LIMIT, HOST_NAME, publicUrl } from './browser-session-wire.mjs';
+import { helloAddress, retainedSelectionMatches } from './browser-configured-reader.mjs';
+import { readConfiguredPage } from './browser-reader-page.mjs';
+
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(value);
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+const encoder = new TextEncoder();
+const baseKeys = ['type', 'version', 'readId', 'goalId', 'grantRevision'];
+const requirementFields = ['qualifications', 'skills', 'educationRequirements', 'experienceRequirements'];
+
+function offer(frame) {
+  if (!exactKeys(frame, [...baseKeys, 'origin', 'selectionDigest', 'expiresAt'])
+      || frame.type !== 'automatic_reader_offer' || frame.version !== 2 || !uuid(frame.readId) || !uuid(frame.goalId)
+      || !Number.isSafeInteger(frame.grantRevision) || frame.grantRevision < 1 || !digest(frame.selectionDigest)
+      || typeof frame.origin !== 'string' || publicUrl(frame.origin + '/')?.origin !== frame.origin
+      || new URL(frame.origin).port
+      || !Number.isSafeInteger(frame.expiresAt) || frame.expiresAt <= Math.floor(Date.now() / 1000)) return null;
+  return frame;
+}
+
+function sameOffer(frame, value) {
+  return frame.version === 2 && frame.readId === value.readId && frame.goalId === value.goalId
+    && frame.grantRevision === value.grantRevision;
+}
+
+function binding(value) {
+  return { version: 2, readId: value.readId, goalId: value.goalId, grantRevision: value.grantRevision };
+}
+
+function clean(value, max) {
+  return typeof value === 'string' && value.length > 0 && encoder.encode(value).length <= max
+    && value.trim() === value && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
+function validatedEvidence(raw) {
+  if (!exactKeys(raw, ['outcome', 'blocks', 'title', 'description', 'complete', 'requirements', 'location', 'identity', 'channels'])
+      || raw.outcome !== 'publication_candidate' || typeof raw.complete !== 'boolean'
+      || !Array.isArray(raw.blocks) || raw.blocks.length < 2 || raw.blocks.length > 24
+      || !raw.blocks.every(item => clean(item, 4096))) return null;
+  const field = (item, max, semantic = []) => {
+    if (!exactKeys(item, ['value', 'source']) || !clean(item.value, max)) return false;
+    const source = item.source;
+    if (exactKeys(source, ['kind', 'field']) && source.kind === 'semantic_field') {
+      return semantic.includes(source.field) && raw.blocks.includes(item.value);
+    }
+    return exactKeys(source, ['kind', 'block', 'start', 'end']) && source.kind === 'text_span'
+      && Number.isSafeInteger(source.block) && source.block >= 0 && source.block < raw.blocks.length
+      && source.start === 0 && source.end === encoder.encode(raw.blocks[source.block]).length
+      && item.value === raw.blocks[source.block];
+  };
+  if (!field(raw.title, 200) || !field(raw.description, 4096, ['description'])
+      || !Array.isArray(raw.requirements) || raw.requirements.length > 4
+      || !raw.requirements.every(item => field(item, 400, requirementFields))
+      || !(raw.location === null || field(raw.location, 200, ['jobLocation']))
+      || !(raw.identity === null || (exactKeys(raw.identity, ['organization', 'postingId'])
+        && (raw.identity.organization !== null || raw.identity.postingId !== null)
+        && (raw.identity.organization === null || field(raw.identity.organization, 200, ['hiringOrganization']))
+        && (raw.identity.postingId === null || field(raw.identity.postingId, 200, ['identifier']))))
+      || !Array.isArray(raw.channels) || raw.channels.length > 4
+      || !raw.channels.every(channel => exactKeys(channel, ['kind', 'label', 'url', 'source'])
+        && field({ value: channel.label, source: channel.source }, 150)
+        && (channel.kind === 'application_link' ? publicUrl(channel.url)?.href === channel.url && !!channel.url
+          : ['contact_hint', 'application_control'].includes(channel.kind) && channel.url === null))) return null;
+  const { blocks, title, description, complete, requirements, location, identity, channels } = raw;
+  return { blocks, title, description, complete, requirements, location, identity, channels };
+}
+
+export async function publicationDigest(scope, url, evidence) {
+  const locator = source => source.kind === 'text_span'
+    ? [source.kind, source.block, source.start, source.end] : [source.kind, source.field];
+  const field = item => {
+    if (item === null) return null;
+    return [item.value, locator(item.source)];
+  };
+  const sequence = [
+    scope.readId, scope.goalId, scope.grantRevision, scope.selectionDigest, url,
+    evidence.blocks, field(evidence.title), field(evidence.description), evidence.complete,
+    evidence.requirements.map(field), field(evidence.location),
+    evidence.identity ? [field(evidence.identity.organization), field(evidence.identity.postingId)] : null,
+    evidence.channels.map(channel => [channel.kind, channel.label, channel.url, locator(channel.source)]),
+  ];
+  const input = encoder.encode('kareero-rendered-publication-v1\0' + JSON.stringify(sequence));
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function automaticReader(api, { delay = ms => new Promise(resolve => setTimeout(resolve, ms)), lifetime = 60_000 } = {}) {
+  let current = null;
+  let starting = false;
+  let generation = 0;
+  const live = session => current === session;
+  const valid = session => live(session) && Date.now() < session.deadline;
+  const permission = session => api.permissions.contains({ origins: [session.offer.origin + '/*'] });
+
+  function end() {
+    generation++;
+    const session = current;
+    current = null;
+    if (!session) return;
+    clearTimeout(session.timer);
+    session.resolve({ state: 'unavailable' });
+    try { session.port.disconnect(); } catch { /* Already closed. */ }
+  }
+
+  function ready(session, granted) {
+    if (!valid(session) || session.phase !== 'permission') return;
+    session.phase = granted ? 'ready' : 'settled';
+    const state = granted ? 'ready' : 'permission_required';
+    session.port.postMessage({ type: 'automatic_reader_ready', ...binding(session.offer), state });
+  }
+
+  async function approve(readId, granted) {
+    const session = current;
+    if (!session?.offer || readId !== session.offer.readId || session.phase !== 'permission') return { state: 'unavailable' };
+    try {
+      const allowed = granted && await permission(session);
+      if (!valid(session)) return { state: 'unavailable' };
+      ready(session, allowed);
+      return { state: allowed ? 'waiting_for_read' : 'unavailable' };
+    } catch { if (live(session)) end(); return { state: 'unavailable' }; }
+  }
+
+  async function active(session, exact) {
+    const [tab, extra] = await api.tabs.query({ active: true, windowId: session.windowId });
+    if (!valid(session) || extra || !tab?.active || tab.incognito || tab.id !== session.tabId || tab.url !== exact
+        || tab.status !== 'complete' || !(await api.windows.get(session.windowId))?.focused) return null;
+    return tab;
+  }
+
+  async function documentId(target, exact) {
+    const [witness, extra] = await api.scripting.executeScript({ target, func: () => location.href });
+    return !extra && witness?.frameId === 0 && witness.result === exact && typeof witness.documentId === 'string'
+      ? witness.documentId : null;
+  }
+
+  async function awaitFocus(session, target, owner, exact) {
+    for (let attempt = 0; attempt < 20 && valid(session); attempt++) {
+      if (!await active(session, exact)) return false;
+      const [witness, extra] = await api.scripting.executeScript({ target, func: function publicationFocused() {
+        return document.visibilityState === 'visible' && document.hasFocus();
+      } });
+      if (extra || witness?.frameId !== 0 || witness.documentId !== owner || !valid(session)) return false;
+      if (witness.result === true) return true;
+      await delay(50);
+    }
+    return false;
+  }
+
+  async function navigate(session, frame) {
+    const scope = session.offer;
+    const stop = () => { if (live(session)) end(); };
+    if (session.phase !== 'ready' || !exactKeys(frame, [...baseKeys, 'sequence', 'url', 'selectionDigest'])
+        || frame.type !== 'automatic_reader_navigate' || !sameOffer(frame, scope) || frame.sequence !== 1
+        || frame.selectionDigest !== scope.selectionDigest) return stop();
+    session.phase = 'navigating';
+    session.exact = frame.url;
+    session.redirected = new Set();
+    const address = helloAddress(frame.url);
+    const result = async (outcome, evidence = null, witness = null) => {
+      const url = outcome === 'publication_candidate' ? address.href : null;
+      const evidenceDigest = evidence ? await publicationDigest(scope, url, evidence) : null;
+      if (!valid(session)) return stop();
+      if (witness && (!await active(session, frame.url) || !await permission(session)
+          || await documentId(witness.target, frame.url) !== witness.owner || !valid(session))) {
+        return result('wrong_document');
+      }
+      const reply = { type: 'automatic_reader_result', ...binding(scope), sequence: 1,
+        selectionDigest: scope.selectionDigest, outcome, url, evidence, evidenceDigest };
+      if (encoder.encode(JSON.stringify(reply)).length > FRAME_LIMIT) return result('insufficient_evidence');
+      session.phase = 'settled';
+      session.port.postMessage(reply);
+    };
+    try {
+      if (!address || address.origin !== scope.origin || !await retainedSelectionMatches({
+        sessionId: scope.readId, selectionDigest: scope.selectionDigest, url: address.href,
+      }, frame.url) || !valid(session)) return stop();
+      if (!await permission(session)) return result('permission_required');
+      if (!valid(session) || !(await api.windows.get(session.windowId))?.focused || !valid(session)) return stop();
+      const opened = await api.tabs.create({ windowId: session.windowId, active: true, url: frame.url });
+      if (!valid(session) || !Number.isInteger(opened?.id) || opened.windowId !== session.windowId) return stop();
+      session.tabId = opened.id;
+      let tab = null;
+      for (let attempt = 0; attempt < 100 && valid(session); attempt++) {
+        tab = await active(session, frame.url);
+        if (tab || session.redirected.has(session.tabId)) break;
+        await delay(50);
+      }
+      if (!tab || session.redirected.has(session.tabId) || !valid(session)) return result('wrong_document');
+      if (!await permission(session)) return result('permission_required');
+      const owner = await documentId({ tabId: tab.id, frameIds: [0] }, frame.url);
+      if (!owner || !valid(session)) return result('wrong_document');
+      const target = { tabId: tab.id, documentIds: [owner] };
+      session.phase = 'reading';
+      if (!await awaitFocus(session, target, owner, frame.url)) return result('wrong_document');
+      if (!await permission(session)) return result('permission_required');
+      if (!valid(session)) return stop();
+      const [observed, extra] = await api.scripting.executeScript({ target, world: 'ISOLATED',
+        func: readConfiguredPage, args: [frame.url, 'detail', null, false, false, true] });
+      if (extra || observed?.frameId !== 0 || observed.documentId !== owner
+          || !await active(session, frame.url) || !await permission(session)
+          || await documentId(target, frame.url) !== owner || !valid(session)) return result('wrong_document');
+      if (observed.result?.outcome === 'needs_navigation') return result('needs_navigation');
+      const evidence = validatedEvidence(observed.result);
+      return evidence ? result('publication_candidate', evidence, { target, owner }) : result('insufficient_evidence');
+    } catch { if (valid(session)) return result('wrong_document'); stop(); }
+  }
+
+  async function start() {
+    if (current || starting) return { state: 'unavailable' };
+    starting = true;
+    const token = ++generation;
+    try {
+      const window = await api.windows.getLastFocused();
+      if (token !== generation || !window?.focused || window.incognito || window.type !== 'normal'
+          || !Number.isInteger(window.id)) return { state: 'unavailable' };
+      const port = api.runtime.connectNative(HOST_NAME);
+      const session = { port, windowId: window.id, phase: 'hello', deadline: Date.now() + lifetime };
+      current = session;
+      const accepted = new Promise(resolve => { session.resolve = resolve; });
+      session.timer = setTimeout(() => { if (live(session)) end(); }, lifetime);
+      port.onDisconnect.addListener(() => { if (live(session)) end(); });
+      port.onMessage.addListener(async frame => {
+        if (!valid(session)) return;
+        if (session.phase !== 'hello') { void navigate(session, frame); return; }
+        session.offer = offer(frame);
+        if (!session.offer) return end();
+        session.deadline = Math.min(session.deadline, session.offer.expiresAt * 1000);
+        session.phase = 'permission';
+        try {
+          const granted = await permission(session);
+          if (!valid(session)) return;
+          if (granted) {
+            ready(session, true);
+            session.resolve({ state: 'waiting_for_read' });
+          } else {
+            session.resolve({ state: 'permission_required', origin: session.offer.origin, readId: session.offer.readId });
+          }
+        } catch { if (live(session)) end(); }
+      });
+      port.postMessage({ type: 'automatic_reader_hello', version: 2 });
+      return await accepted;
+    } catch { end(); return { state: 'unavailable' }; }
+    finally { starting = false; }
+  }
+  api.tabs.onUpdated.addListener((tabId, change, tab) => {
+    if (current?.tabId === tabId && current.phase === 'reading' && (change.status === 'loading' || 'url' in change)) return end();
+    if (current?.phase === 'navigating' && tab?.windowId === current.windowId
+        && (current.tabId === undefined || current.tabId === tabId) && 'url' in change && change.url !== current.exact) {
+      if (current.redirected.size >= 16) return end();
+      current.redirected.add(tabId);
+    }
+  });
+  api.tabs.onRemoved.addListener(tabId => { if (current?.tabId === tabId) end(); });
+  api.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    if (current?.phase === 'reading' && current.windowId === windowId && current.tabId !== tabId) end();
+  });
+  api.windows.onFocusChanged.addListener(windowId => { if (current && current.windowId !== windowId) end(); });
+  return { start, approve, end, isOpen: () => starting || current !== null };
+}
