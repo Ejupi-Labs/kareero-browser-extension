@@ -1,0 +1,9 @@
+# Stable browser session package identity
+
+Build the final unpacked Chrome package with an approved public RSA SubjectPublicKeyInfo and its independently recorded extension ID. Verify canonical public-key bytes and the expected Chromium identifier before creating the archive. The same key produces the same ID across versions and directories. Supply the public key as one base64 line and keep the signing credential with its release owner. This archive prepares the documented unpacked setup. Chrome Web Store publication and signed distribution are separate release steps.
+
+Pass `-BrowserSession` to `tools/package.ps1` for the pinned development identity. For isolated identity tests, pass the explicit pair `-BrowserSessionPublicKeyFile <absolute-path> -ExpectedBrowserSessionId <id>` as well. The packager adds the public key only to the browser session manifest. Failed validation leaves no archive. The historical packages retain their files and permissions. Accept a package only after the installed Chrome extension shows the expected ID and the installed native host lists that exact `chrome-extension://` origin.
+
+Build twice from the same public key to different output directories and verify the same ZIP bytes, ID and permissions. Reject a missing or mismatched ID, malformed input, a private-key structure or use with a different package. Browser qualification must still verify the installed ID and normal native messaging with the desktop worker. Package construction alone does not establish registration or attachment.
+
+[Chrome manifest key](https://developer.chrome.com/docs/extensions/reference/manifest/key) · [Chromium identifier calculation](https://chromium.googlesource.com/chromium/src/+/main/components/crx_file/id_util.cc) · [Native messaging host origins](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging#native-messaging-host)

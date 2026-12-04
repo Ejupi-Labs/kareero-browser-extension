@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -99,4 +100,87 @@ test('paired Firefox package is selected separately and requires explicit transf
       assert.equal(Object.hasOwn(manifest, key), false);
     assert.notEqual(build('-FirefoxDelivery').status, 0);
   } finally { rmSync(checked, {recursive: true, force: true}); }
+});
+
+test('browser session package is opt-in and requests no persistent host or profile access', () => {
+  const checked = realpathSync(mkdtempSync(join(tmpdir(), 'kareero-browser-session-package-')));
+  assert.ok(resolve(checked).startsWith(resolve(realpathSync(tmpdir())) + sep));
+  try {
+    const build = spawnSync('pwsh', ['-NoProfile', '-File', fileURLToPath(builder),
+      '-OutputDirectory', checked, '-BrowserSession'], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(build.status, 0, build.stderr);
+    const entries = unzip(readFileSync(join(checked, 'kareero-browser-session.zip')));
+    assert.throws(() => readFileSync(join(checked, 'kareero-chromium.zip')), { code: 'ENOENT' });
+    const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+    assert.equal(manifest.name, 'Kareero Companion');
+    const developmentKey = readFileSync(new URL('../tools/companion-development-public-key.txt', import.meta.url), 'utf8').trim();
+    assert.equal(manifest.key, developmentKey);
+    assert.equal(chromeExtensionId(Buffer.from(developmentKey, 'base64')), 'ecmebohahpppjkdmbelpjhgjajogncjk');
+    assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'nativeMessaging']);
+    for (const key of ['host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) {
+      assert.equal(Object.hasOwn(manifest, key), false);
+    }
+    const leaves = ['browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+      'browser-session-page.mjs', 'browser-session-wire.mjs', 'popup.css',
+      'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];
+    assert.deepEqual([...entries.keys()].sort(), ['manifest.json', ...leaves].sort());
+    for (const leaf of leaves) assert.deepEqual(entries.get(leaf), readFileSync(new URL(leaf, source)));
+  } finally { rmSync(checked, { recursive: true, force: true }); }
+});
+
+function chromeExtensionId(publicDer) {
+  return createHash('sha256').update(publicDer).digest('hex').slice(0, 32)
+    .replace(/[0-9a-f]/g, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+}
+
+test('stable browser session identity is validated and leaves every other ZIP member byte-identical', () => {
+  const checked = realpathSync(mkdtempSync(join(tmpdir(), 'kareero-browser-session-identity-')));
+  assert.ok(resolve(checked).startsWith(resolve(realpathSync(tmpdir())) + sep));
+  const keyFile = join(checked, 'public-key.txt');
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicDer = publicKey.export({ type: 'spki', format: 'der' });
+  const publicBase64 = publicDer.toString('base64');
+  const extensionId = chromeExtensionId(publicDer);
+  const args = ['-BrowserSessionPublicKeyFile', keyFile, '-ExpectedBrowserSessionId', extensionId];
+  const build = (leaf, ...flags) => spawnSync('pwsh', ['-NoProfile', '-File', fileURLToPath(builder),
+    '-OutputDirectory', join(checked, leaf), ...flags], { encoding: 'utf8', timeout: 30000 });
+  const zip = leaf => readFileSync(join(checked, leaf, 'kareero-browser-session.zip'));
+  try {
+    writeFileSync(keyFile, `${publicBase64}\n`);
+    for (const leaf of ['first', 'second']) {
+      const result = build(leaf, '-BrowserSession', ...args);
+      assert.equal(result.status, 0, result.stderr);
+    }
+    assert.deepEqual(zip('first'), zip('second'));
+    const pinned = unzip(zip('first'));
+    const defaultBuild = build('default', '-BrowserSession');
+    assert.equal(defaultBuild.status, 0, defaultBuild.stderr);
+    const development = unzip(zip('default'));
+    const manifest = JSON.parse(pinned.get('manifest.json'));
+    assert.equal(manifest.key, publicBase64);
+    delete manifest.key;
+    const developmentManifest = JSON.parse(development.get('manifest.json'));
+    assert.notEqual(developmentManifest.key, publicBase64);
+    delete developmentManifest.key;
+    assert.deepEqual(manifest, developmentManifest);
+    assert.deepEqual([...pinned.keys()], [...development.keys()]);
+    for (const [path, bytes] of pinned) if (path !== 'manifest.json') assert.deepEqual(bytes, development.get(path), path);
+
+    for (const [leaf, flags] of [
+      ['wrong-id', ['-BrowserSession', ...args.slice(0, 3), 'a'.repeat(32)]],
+      ['no-id', ['-BrowserSession', ...args.slice(0, 2)]],
+      ['wrong-package', args],
+    ]) {
+      assert.notEqual(build(leaf, ...flags).status, 0);
+      assert.throws(() => zip(leaf), { code: 'ENOENT' });
+    }
+    for (const [leaf, value] of [
+      ['malformed', 'AAAA'],
+      ['private', privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')],
+    ]) {
+      writeFileSync(keyFile, value);
+      assert.notEqual(build(leaf, '-BrowserSession', ...args).status, 0);
+      assert.throws(() => zip(leaf), { code: 'ENOENT' });
+    }
+  } finally { rmSync(checked, { recursive: true, force: true }); }
 });

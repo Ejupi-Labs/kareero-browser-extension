@@ -1,9 +1,75 @@
-param([Parameter(Mandatory = $true)][string]$OutputDirectory, [switch]$FirefoxDelivery)
+param(
+  [Parameter(Mandatory = $true)][string]$OutputDirectory,
+  [switch]$FirefoxDelivery,
+  [switch]$BrowserSession,
+  [string]$BrowserSessionPublicKeyFile,
+  [string]$ExpectedBrowserSessionId
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($FirefoxDelivery -and $BrowserSession) { throw "Choose one optional package." }
+
+function Read-BrowserSessionPublicKey([string]$Path, [string]$ExtensionId) {
+  if (-not [System.IO.Path]::IsPathFullyQualified($Path) -or $ExtensionId -cnotmatch '^[a-p]{32}$') {
+    throw 'Provide an absolute public-key path and the approved Chrome extension ID.'
+  }
+  try {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+      if ($stream.Length -lt 1 -or $stream.Length -gt 4096) { throw 'Size' }
+      $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::ASCII)
+      $encoded = $reader.ReadToEnd() -creplace '\r?\n\z', ''
+    } finally { $stream.Dispose() }
+    $bytes = [Convert]::FromBase64String($encoded)
+    if ([Convert]::ToBase64String($bytes) -cne $encoded) { throw 'Encoding' }
+
+    $der = [System.Formats.Asn1.AsnEncodingRules]::DER
+    $outer = [System.Formats.Asn1.AsnReader]::new([System.ReadOnlyMemory[byte]]::new($bytes), $der)
+    $public = $outer.ReadSequence()
+    $algorithm = $public.ReadSequence()
+    if ($algorithm.ReadObjectIdentifier() -cne '1.2.840.113549.1.1.1') { throw 'Algorithm' }
+    $algorithm.ReadNull()
+    $algorithm.ThrowIfNotEmpty()
+    $unusedBits = 0
+    $publicBits = $public.ReadBitString([ref]$unusedBits)
+    $public.ThrowIfNotEmpty()
+    $outer.ThrowIfNotEmpty()
+    $rsa = [System.Formats.Asn1.AsnReader]::new([System.ReadOnlyMemory[byte]]::new($publicBits), $der)
+    $key = $rsa.ReadSequence()
+    $modulus = $key.ReadInteger()
+    $exponent = $key.ReadInteger()
+    $key.ThrowIfNotEmpty()
+    $rsa.ThrowIfNotEmpty()
+    if ($unusedBits -ne 0 -or $modulus.Sign -ne 1 -or $modulus.IsEven -or $modulus.GetBitLength() -lt 2048 -or
+        $modulus.GetBitLength() -gt 4096 -or $exponent -lt 3 -or $exponent.IsEven -or $exponent -ge $modulus) {
+      throw 'RSA key'
+    }
+  } catch { throw 'Expected one canonical base64 RSA public key.' }
+
+  $hex = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).Substring(0, 32)
+  $computedId = -join @(foreach ($digit in $hex.ToCharArray()) { [char](97 + [Convert]::ToInt32([string]$digit, 16)) })
+  if ($computedId -cne $ExtensionId) { throw 'Public key does not match the approved Chrome extension ID.' }
+  return $encoded
+}
 
 if (-not [System.IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
+$sessionManifest = $null
+if ($PSBoundParameters.ContainsKey('BrowserSessionPublicKeyFile') -or $PSBoundParameters.ContainsKey('ExpectedBrowserSessionId')) {
+  if (-not $BrowserSession -or -not $BrowserSessionPublicKeyFile -or -not $ExpectedBrowserSessionId) {
+    throw 'A stable identity requires the browser session package, public key and expected extension ID.'
+  }
+} elseif ($BrowserSession) {
+  $BrowserSessionPublicKeyFile = Join-Path $PSScriptRoot 'companion-development-public-key.txt'
+  $ExpectedBrowserSessionId = 'ecmebohahpppjkdmbelpjhgjajogncjk'
+}
+if ($BrowserSession) {
+  $key = Read-BrowserSessionPublicKey $BrowserSessionPublicKeyFile $ExpectedBrowserSessionId
+  $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.browser-session.json') -Raw | ConvertFrom-Json -AsHashtable
+  if ($manifest.Contains('key')) { throw 'Browser session manifest already declares an identity.' }
+  $manifest['key'] = $key
+  $sessionManifest = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $manifest -Depth 10 -Compress))
+}
 $leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-delivery-client.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
 $chromiumDelivery = @('listing-delivery-protocol.mjs', 'listing-delivery-background.mjs')
 foreach ($leaf in ($leaves + $chromiumDelivery)) { if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" } }
@@ -18,6 +84,15 @@ if ($FirefoxDelivery) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
   }
 }
+$sessionLeaves = @('browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+  'browser-session-page.mjs', 'browser-session-wire.mjs', 'popup.css',
+  'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
+if ($BrowserSession) {
+  $packages = ,@('browser-session', 'kareero-browser-session.zip')
+  foreach ($leaf in ($sessionLeaves + 'manifest.browser-session.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
+  }
+}
 foreach ($package in $packages) { if (Test-Path -LiteralPath (Join-Path $output $package[1])) { throw 'Output package already exists.' } }
 Add-Type -AssemblyName System.IO.Compression
 foreach ($package in $packages) {
@@ -27,7 +102,8 @@ foreach ($package in $packages) {
     $zip = [System.IO.Compression.ZipArchive]::new($file, [System.IO.Compression.ZipArchiveMode]::Create, $true)
     try {
       $mapping = @([pscustomobject]@{ Source = "manifest.$($package[0]).json"; Name = 'manifest.json' })
-      foreach ($leaf in $leaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
+      $baseLeaves = if ($package[0] -eq 'browser-session') { $sessionLeaves } else { $leaves }
+      foreach ($leaf in $baseLeaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
       if ($package[0] -in @('chromium','firefox-paired')) {
         foreach ($leaf in $chromiumDelivery) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
       }
@@ -37,7 +113,11 @@ foreach ($package in $packages) {
         }
       }
       foreach ($entry in $mapping) {
-        $input = [System.IO.File]::OpenRead((Join-Path $source $entry.Source))
+        $input = if ($null -ne $sessionManifest -and $entry.Name -eq 'manifest.json') {
+          [System.IO.MemoryStream]::new($sessionManifest, $false)
+        } else {
+          [System.IO.File]::OpenRead((Join-Path $source $entry.Source))
+        }
         try { $zipEntry = $zip.CreateEntry($entry.Name, [System.IO.Compression.CompressionLevel]::Optimal); $zipEntry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero); $outputStream = $zipEntry.Open(); try { $input.CopyTo($outputStream) } finally { $outputStream.Dispose() } } finally { $input.Dispose() }
       }
     } finally { $zip.Dispose() }

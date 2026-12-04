@@ -46,3 +46,11 @@ python3 -B tools/package_safari.py build /absolute/path/to/new/safari-build
 ```
 
 Safari verification covers only the unsigned build. The workflow checks the staged resources and verifies that the containing app and embedded extension are ARM64. [Safari build checks](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/workflows/safari-preview-build.yml)
+
+## Kareero Companion for Windows
+
+Build the Harness-directed Chrome package with `pwsh -NoProfile -File tools/package.ps1 -OutputDirectory <absolute-directory> -BrowserSession`. It uses the pinned Companion development identity. Load the resulting ZIP's contents as an unpacked extension in a dedicated Chrome test profile. The historical Preview packages remain available for the earlier local inbox flow.
+
+Use the installed Harness CLI to pair the displayed Chrome extension ID once. Review a saved goal and HTTPS origin in Harness, then choose **Attach this tab** on the intended page. A connected tab can supply bounded visible JobPosting summaries and follow one reviewed visible same-origin link. The CLI reports a local observation receipt. **End session** closes access to that tab. Keep the CLI and the selected browser window available while the operation settles.
+
+The current browser commands cover one website origin, a top-level document and a uniquely identified visible link. Portal registration, credentials, uploads and application sends still require the installed round trip and its receiver checks. [Session specification](specs/browser-agent-session/spec.md) · [Installation and attachment](specs/browser-agent-session/installation-and-attachment.md)

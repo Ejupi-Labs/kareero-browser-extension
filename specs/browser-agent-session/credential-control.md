@@ -1,0 +1,7 @@
+# Browser credential control
+
+The first browser consumer implements the native broker's credential preflight and fill exchange. The packaged adapter describes one HTTPS document, form, destination, visible account and realm markers, the account input and one exact password input. It obtains a document-local witness after a positive read of those controls. Installed Chrome still binds the tab, main-frame document and live native peer before starting this consumer. The source consumer alone confers no authority.
+
+Preflight accepts only the native session and current grant revision, sequence, action, original attempt, purpose, exact identity and unexpired deadline for that witness. It returns a fresh one-use readiness reference. Fill accepts only the next sequence with that readiness and exact action, then rejoins the current focused form and the observed nodes before placing the broker's secret. Expiry is checked against both wall and monotonic time. The password control's old or resulting value is never read. Keep the incoming secret out of state, observations and results. The only possible effect here is placement and ordinary input/change events. Sign-in and registration activation remain separate.
+
+Verify a positive fill with no control-value read or click, exact wire keys, readiness replay rejection, owner/context/control replacement, visible challenge, and late release. The native adapter must separately prove claim and revocation fencing, exact installed peer and receipt settlement before the installed product advertises this capability.
