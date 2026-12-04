@@ -68,7 +68,7 @@ def build_zip(source):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build the approved listing reader test ZIP.")
+    parser = argparse.ArgumentParser(description="Build the Kareero Companion approved listing reader ZIP.")
     parser.add_argument("output", type=Path)
     parser.add_argument("--expected-sha256")
     args = parser.parse_args()

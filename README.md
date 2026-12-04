@@ -1,4 +1,15 @@
-# Kareero Listing Preview
+# Kareero Companion
+
+Companion opens and reads a listing approved in Kareero Harness. To build the local Chrome package from a Git checkout, use PowerShell 7 and Python 3.
+
+```powershell
+$output = Join-Path ([System.IO.Path]::GetTempPath()) 'kareero-companion-package'
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory $output -Companion
+```
+
+The command writes `kareero-companion.zip` and refuses to replace an existing package. For local setup, extract the ZIP and use **Load unpacked** on `chrome://extensions` in the Chrome profile chosen for Kareero. Verify the extension ID `ecmebohahpppjkdmbelpjhgjajogncjk`. Pair it from the installed Harness with `kareero-cli browser-session pair EXTENSION_ID` and check `kareero-cli browser-session status`. Open a listing from the Companion toolbar after reviewing it in Harness. Chrome can prompt for site access to the approved HTTPS origin. [Build checks and removal](companion/README.md)
+
+## Kareero Listing Preview
 
 Kareero Listing Preview reads and displays one supported synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The supported test page is the owned local fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. The original tab stays available. Reading needs no desktop host or account.
 

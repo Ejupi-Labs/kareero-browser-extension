@@ -4,7 +4,7 @@ The qualification runner can obtain the exact read-only Companion input from one
 
 The package contains the controller, its passive reader dependencies, the approved-read toolbar controls and the public development key. The only native message entry points start the approved read, answer the scoped permission prompt or end the session. Portal, credential, upload, submission and legacy delivery controls are outside its package. The extension requests only the already reviewed origin when the operator approves that browser permission.
 
-The candidate descends from the current public default branch and adds only this verification directory. Package the closed manifest and file list from its exact checked-out Git bytes, with sorted ZIP members, fixed attributes and no compression. Build twice and require the expected SHA-256 and extension ID. The runner receives the full commit ID and ZIP digest separately and compares them before loading the fixture package. Keep the product package and installed user profile outside this test.
+The retained qualification candidate adds only its own verification directory to the public default branch. Package the closed manifest and file list from its exact checked-out Git bytes, with sorted ZIP members, fixed attributes and no compression. Build twice and require the expected SHA-256 and extension ID. The runner receives the full commit ID and ZIP digest separately and compares them before loading the fixture package. Keep the product package and installed user profile outside this test.
 
 ## Verification
 

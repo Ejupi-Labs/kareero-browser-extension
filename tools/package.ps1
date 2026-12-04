@@ -1,16 +1,38 @@
-param([Parameter(Mandatory = $true)][string]$OutputDirectory, [switch]$FirefoxDelivery)
+param(
+  [Parameter(Mandatory = $true)][string]$OutputDirectory,
+  [switch]$FirefoxDelivery,
+  [switch]$Companion
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if (-not [System.IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
-$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
+
+function Get-PackageOutputDirectory {
+  if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
+  $resolved = (Resolve-Path -LiteralPath $OutputDirectory).Path
+  if (-not (Test-Path -LiteralPath $resolved -PathType Container)) { throw 'OutputDirectory is not a directory.' }
+  return $resolved
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+if ($Companion) {
+  if ($FirefoxDelivery) { throw 'Choose either Companion or Firefox delivery.' }
+  $python = if ($IsWindows) { 'python' } else { 'python3' }
+  $builder = Join-Path $root 'companion/package.py'
+  $path = Join-Path (Get-PackageOutputDirectory) 'kareero-companion.zip'
+  & $python -B $builder $path | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Companion packaging failed.' }
+  Write-Output $path
+  return
+}
+
+$source = Join-Path $root 'src'
 $leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-delivery-client.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
 $chromiumDelivery = @('listing-delivery-protocol.mjs', 'listing-delivery-background.mjs')
 foreach ($leaf in ($leaves + $chromiumDelivery)) { if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" } }
 foreach ($engine in @('chromium', 'firefox')) { if (-not (Test-Path -LiteralPath (Join-Path $source "manifest.$engine.json") -PathType Leaf)) { throw 'Missing manifest.' } }
-if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
-$output = (Resolve-Path -LiteralPath $OutputDirectory).Path
-if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw 'OutputDirectory is not a directory.' }
+$output = Get-PackageOutputDirectory
 $packages = @(@('chromium', 'kareero-chromium.zip'), @('firefox', 'kareero-firefox.xpi'))
 if ($FirefoxDelivery) {
   $packages = ,@('firefox-paired', 'kareero-firefox-paired.xpi')
