@@ -11,3 +11,9 @@ The candidate descends from the current public default branch and adds only this
 1. Compare the copied controller and passive reader modules byte for byte with their reviewed source. Verify the Git parent and file list.
 2. Run the existing controller and reader tests to verify the native message, exact citation and digest, permission refusal, document ownership, lower rendered sections and passive Apply evidence. Test the narrow worker dispatch, including rejected portal and foreign messages.
 3. Package twice and verify a single byte-identical ZIP, exact members, the development identity and the denied extra-file case. Provide the exact candidate and digest for the carrier's separately authorized stock Chrome check. The package tests use synthetic data.
+
+## Companion build and checks
+
+The normal PowerShell packager offers a `-Companion` selection and creates `kareero-companion.zip` with the same closed package builder and reader sources. One maintained `companion/` directory provides those sources, their package builder and their tests. The retained verification commit remains the immutable runner input. For this integration, compare archive members and the complete digest from the normal command to that input. Use LF source checkouts and preserve binary icons so the normal output is reproducible on Windows and Linux.
+
+Document the Companion build, scoped Chrome setup, Harness pairing and removal at the main README. Keep the existing default preview and opt-in paired Firefox commands, their package names and permission sets. Companion builds do not write preview archives, and an existing destination is preserved. The standard source-check job exercises the same Node reader and worker tests, Python manifest and ZIP checks, and the normal build entry. Tests use synthetic data. Report local build and CI results separately from the independently qualified installed Chrome journey.
