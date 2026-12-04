@@ -1,6 +1,7 @@
-param([Parameter(Mandatory = $true)][string]$OutputDirectory, [switch]$FirefoxDelivery)
+param([Parameter(Mandatory = $true)][string]$OutputDirectory, [switch]$FirefoxDelivery, [switch]$BrowserSession)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($FirefoxDelivery -and $BrowserSession) { throw "Choose one optional package." }
 
 if (-not [System.IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
@@ -18,6 +19,15 @@ if ($FirefoxDelivery) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
   }
 }
+$sessionLeaves = @('browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+  'browser-session-page.mjs', 'browser-session-wire.mjs', 'popup.css',
+  'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
+if ($BrowserSession) {
+  $packages = ,@('browser-session', 'kareero-browser-session.zip')
+  foreach ($leaf in ($sessionLeaves + 'manifest.browser-session.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
+  }
+}
 foreach ($package in $packages) { if (Test-Path -LiteralPath (Join-Path $output $package[1])) { throw 'Output package already exists.' } }
 Add-Type -AssemblyName System.IO.Compression
 foreach ($package in $packages) {
@@ -27,7 +37,8 @@ foreach ($package in $packages) {
     $zip = [System.IO.Compression.ZipArchive]::new($file, [System.IO.Compression.ZipArchiveMode]::Create, $true)
     try {
       $mapping = @([pscustomobject]@{ Source = "manifest.$($package[0]).json"; Name = 'manifest.json' })
-      foreach ($leaf in $leaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
+      $baseLeaves = if ($package[0] -eq 'browser-session') { $sessionLeaves } else { $leaves }
+      foreach ($leaf in $baseLeaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
       if ($package[0] -in @('chromium','firefox-paired')) {
         foreach ($leaf in $chromiumDelivery) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
       }

@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Kareero Browser Session",
+  "version": "0.1.0",
+  "description": "Attach a reviewed Kareero session to the selected browser tab.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "background": { "service_worker": "browser-session.mjs", "type": "module" },
+  "action": { "default_title": "Kareero browser session", "default_popup": "browser-session.html" },
+  "icons": { "16": "icons/kareero-16.png", "32": "icons/kareero-32.png", "48": "icons/kareero-48.png" }
+}

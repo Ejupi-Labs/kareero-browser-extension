@@ -100,3 +100,25 @@ test('paired Firefox package is selected separately and requires explicit transf
     assert.notEqual(build('-FirefoxDelivery').status, 0);
   } finally { rmSync(checked, {recursive: true, force: true}); }
 });
+
+test('browser session package is opt-in and requests no persistent host or profile access', () => {
+  const checked = realpathSync(mkdtempSync(join(tmpdir(), 'kareero-browser-session-package-')));
+  assert.ok(resolve(checked).startsWith(resolve(realpathSync(tmpdir())) + sep));
+  try {
+    const build = spawnSync('pwsh', ['-NoProfile', '-File', fileURLToPath(builder),
+      '-OutputDirectory', checked, '-BrowserSession'], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(build.status, 0, build.stderr);
+    const entries = unzip(readFileSync(join(checked, 'kareero-browser-session.zip')));
+    assert.throws(() => readFileSync(join(checked, 'kareero-chromium.zip')), { code: 'ENOENT' });
+    const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
+    assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'nativeMessaging']);
+    for (const key of ['host_permissions', 'optional_host_permissions', 'content_scripts', 'externally_connectable']) {
+      assert.equal(Object.hasOwn(manifest, key), false);
+    }
+    const leaves = ['browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+      'browser-session-page.mjs', 'browser-session-wire.mjs', 'popup.css',
+      'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];
+    assert.deepEqual([...entries.keys()].sort(), ['manifest.json', ...leaves].sort());
+    for (const leaf of leaves) assert.deepEqual(entries.get(leaf), readFileSync(new URL(leaf, source)));
+  } finally { rmSync(checked, { recursive: true, force: true }); }
+});

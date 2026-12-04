@@ -46,3 +46,11 @@ python3 -B tools/package_safari.py build /absolute/path/to/new/safari-build
 ```
 
 Safari verification covers only the unsigned build. The workflow checks the staged resources and verifies that the containing app and embedded extension are ARM64. [Safari build checks](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/workflows/safari-preview-build.yml)
+
+## Browser session test package for Windows
+
+The separate Chromium package adds a Harness-directed browser session. Build it with `pwsh -NoProfile -File tools/package.ps1 -OutputDirectory <absolute-directory> -BrowserSession`. Load the resulting ZIP's contents as an unpacked extension in a dedicated Chrome test profile. Keep the existing listing preview packages for the separate local inbox flow.
+
+Use the installed Harness CLI to pair the displayed Chrome extension ID and review one saved goal and HTTPS origin. Copy the session code from the reviewed local CLI operation to **Attach this tab** in the Companion action popup on the intended page. A connected tab can supply bounded visible JobPosting summaries and follow one reviewed visible same-origin link. The CLI reports a local observation receipt. **End session** closes access to that tab. Keep the CLI and the selected browser window available while the operation settles.
+
+The first package handles one website origin, a top-level document and a uniquely identified visible link. It has no application, upload, signup or credential capability. Test the actual extension and Windows host together in a fresh profile before qualifying that platform. [Session specification](specs/browser-agent-session/spec.md)

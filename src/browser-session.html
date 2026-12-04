@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kareero browser session</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="browser-session-popup.mjs"></script>
+</head>
+<body>
+  <main class="surface">
+    <h1>Kareero browser session</h1>
+    <form id="attachment">
+      <label for="code">Session code from Kareero</label>
+      <input id="code" maxlength="36" autocomplete="off" spellcheck="false" required>
+      <button type="submit">Attach this tab</button>
+    </form>
+    <button id="stop" type="button" class="secondary">End session</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
