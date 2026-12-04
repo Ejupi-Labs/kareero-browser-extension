@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { request } from 'node:https';
 import { test } from 'node:test';
 import { fixtureAddress, fixtureDocument, startFixtureSite } from './browser-session/fixture-site.mjs';
@@ -27,6 +28,7 @@ function visit(url, { method = 'GET', headers = {}, body, ca } = {}) {
       const body = [];
       incoming.on('data', chunk => body.push(chunk));
       incoming.on('end', () => resolve({ status: incoming.statusCode, location: incoming.headers.location,
+        setCookie: incoming.headers['set-cookie'],
         body: Buffer.concat(body).toString('utf8') }));
       incoming.on('error', reject);
     });
@@ -38,6 +40,12 @@ function visit(url, { method = 'GET', headers = {}, body, ca } = {}) {
 
 function registration(origin, address = fixtureAddress) {
   const body = new URLSearchParams({ email: address, operation: 'register' }).toString();
+  return { method: 'POST', body, headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded',
+    'Content-Length': Buffer.byteLength(body) } };
+}
+
+function credentialForm(origin, operation, password) {
+  const body = new URLSearchParams({ email: fixtureAddress, password, operation }).toString();
   return { method: 'POST', body, headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded',
     'Content-Length': Buffer.byteLength(body) } };
 }
@@ -105,5 +113,40 @@ test('changed data and foreign origin do not create an accepted receipt', async 
     assert.equal((await visit(`${origin}/register`, { ...foreign, ca })).status, 403);
     assert.deepEqual(site.readback(), { counts: { register: 1, submit: 1 }, registration: undefined, application: undefined });
     assert.equal((await visit(`${origin}/status/application`, { ca })).status, 404);
+  } finally { await site.close(); }
+});
+
+test('one synthetic registration and sign-in unlock one attachment send and the same passive receipt', async () => {
+  const credentials = testCertificate();
+  const site = await startFixtureSite({ ...credentials, authenticated: true, dropApplicationResponse: true });
+  const { origin } = site;
+  const ca = credentials.cert;
+  const password = randomBytes(32).toString('base64url');
+  try {
+    assert.equal((await visit(`${origin}/apply`, { ca })).status, 403);
+    assert.match((await visit(`${origin}/register`, { ca })).body, /autocomplete="new-password"/u);
+    assert.match((await visit(`${origin}/sign-in`, { ca })).body, /autocomplete="current-password"/u);
+    assert.equal((await visit(`${origin}/register`, { ...credentialForm(origin, 'register', password), ca })).location,
+      '/status/registration');
+    assert.equal((await visit(`${origin}/sign-in`, {
+      ...credentialForm(origin, 'sign-in', randomBytes(32).toString('base64url')), ca,
+    })).status, 403);
+    const signIn = await visit(`${origin}/sign-in`, { ...credentialForm(origin, 'sign-in', password), ca });
+    assert.equal(signIn.location, '/apply');
+    assert.equal(signIn.setCookie?.length, 1);
+    assert.ok(signIn.setCookie[0].endsWith('; Path=/; Secure; HttpOnly; SameSite=Strict'));
+    const cookie = signIn.setCookie[0].split(';', 1)[0];
+    assert.equal((await visit(`${origin}/apply`, { ca, headers: { Cookie: cookie } })).status, 200);
+    const post = await application(origin);
+    await assert.rejects(visit(`${origin}/submit`, { ...post, ca, headers: { ...post.headers, Cookie: cookie } }),
+      { code: 'ECONNRESET' });
+    const ledger = site.readback();
+    assert.equal((await visit(`${origin}/status/application`, { ca })).status, 403);
+    const recovery = await visit(`${origin}/status/application`, { ca, headers: { Cookie: cookie } });
+    assert.equal(recovery.status, 200);
+    assert.ok(recovery.body.includes(ledger.application));
+    assert.deepEqual(site.readback(), ledger);
+    assert.deepEqual(ledger.counts, { register: 1, submit: 1 });
+    assert.equal(ledger.signIns, 1);
   } finally { await site.close(); }
 });
