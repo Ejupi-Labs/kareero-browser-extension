@@ -2,7 +2,14 @@ name: Safari preview build
 
 on:
   push:
-    branches: [verify/safari-preview-build, feature/safari-preview-package]
+    branches: [main]
+    paths:
+      - 'safari/**'
+      - 'src/**'
+      - 'tests/safari/**'
+      - 'tools/package_safari.py'
+      - '.github/workflows/safari-preview-build.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -59,6 +59,8 @@ Delivery was verified with the Chromium package in Chrome 158 and the paired XPI
 
 ## Safari build verification
 
+[Using the Safari preview and saving a listing manually](safari/README.md)
+
 On Apple Silicon with Xcode, use a new absolute output directory to build the unsigned containing app and embedded Web Extension.
 
 ```sh
