@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Kareero Companion",
+  "version": "0.1.0",
+  "description": "Open and read an approved listing.",
+  "permissions": [
+    "scripting",
+    "nativeMessaging"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "approved-reader-worker.mjs",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Kareero browser session",
+    "default_popup": "approved-reader.html"
+  },
+  "icons": {
+    "16": "icons/kareero-16.png",
+    "32": "icons/kareero-32.png",
+    "48": "icons/kareero-48.png"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx8jvdbxnju4Ep2SYRBp8SEebJk/XxxrW0TDKc24CN1H89S957jPENWzaPcFSaMnUM2O0PCgcH6+x/mU5zwyXVAM2mT3/0YP2RdaRcEw5/0fwAWmwIrXPDFFBOawweUG7kLZLMKG6MjHHqTQN904KLZZ4jnxHztodcddPr+eTDmz/+ic0EotmN5dN9ygoAb1D4d2TXB9o2l+rZuVncHzwpao0xMF1c7+PqRpWVOjUzzsqCSRdXpsdXTgyTfscKNPfK39uD12GcGf/SQxcyQkaIYZeNqNa2XOytE6cLxAHVGmjahaAEmdoGeg0pwumj1TQpLrbK8nRv2VCCSofQPYnOQIDAQAB"
+}
