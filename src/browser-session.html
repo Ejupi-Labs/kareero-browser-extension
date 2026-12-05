@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kareero Companion</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="browser-session-popup.mjs"></script>
+</head>
+<body>
+  <main class="surface">
+    <h1>Kareero Companion</h1>
+    <button id="attachment" type="button">Attach this tab</button>
+    <button id="attachment-with-receipt" type="button" class="secondary">Attach and verify a Lever receipt</button>
+    <button id="approved-read" type="button">Open approved page</button>
+    <button id="allow-origin" type="button" class="secondary" hidden>Allow access to this site</button>
+    <button id="stop" type="button" class="secondary">End session</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>
