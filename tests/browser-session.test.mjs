@@ -1,0 +1,388 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { browserSession } from '../src/browser-session.mjs';
+import { helloAddress } from '../src/browser-configured-reader.mjs';
+import { checkedPortalReply, portalCommand } from '../src/browser-session-portal.mjs';
+import { HOST_NAME, publicUrl, readCommand } from '../src/browser-session-wire.mjs';
+
+const [hello, attached, navigate, navResult, observe, observation] =
+  JSON.parse(readFileSync(new URL('./browser-session/vectors.json', import.meta.url), 'utf8'));
+
+function listeners() {
+  const handlers = [];
+  return { addListener: fn => handlers.push(fn), fire: (...data) => handlers.forEach(fn => fn(...data)) };
+}
+
+function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
+  const posted = [], targets = [], discarded = [], identityReads = [];
+  let tab = { id: 8, windowId: 2, url: initialUrl, active: true, status: 'complete' };
+  let doc = 'original';
+  let disconnects = 0;
+  let pageFocused = true;
+  let windowFocused = true;
+  let delayHook = async () => {};
+  let wake;
+  const next = () => new Promise(resolve => { wake = resolve; });
+  const port = {
+    onMessage: listeners(), onDisconnect: listeners(),
+    postMessage: value => { posted.push(value); wake?.(value); wake = null; },
+    disconnect: () => { disconnects++; port.onDisconnect.fire(); },
+  };
+  const events = { onRemoved: listeners(), onActivated: listeners(), onUpdated: listeners() };
+  const land = url => {
+    tab = { ...tab, url };
+    doc = 'destination';
+    events.onUpdated.fire(tab.id, { url });
+  };
+  const api = {
+    tabs: { ...events, query: async () => [tab], update: async (id, changes) => {
+      assert.equal(id, tab.id);
+      land(changes.url);
+    } },
+    windows: { onFocusChanged: listeners(), get: async () => ({ focused: windowFocused }) },
+    runtime: { connectNative: name => { assert.equal(name, HOST_NAME); return port; } },
+    scripting: {
+      executeScript: async ({ target, args, files, world, func }) => {
+        if (files) {
+          assert.deepEqual(files, ['browser-portal-isolated.js']);
+          assert.equal(world, 'ISOLATED');
+          targets.push(target);
+          return [{ frameId: 0, documentId: doc }];
+        }
+        if (!args) {
+          if (func?.name !== 'portalPageFocused') identityReads.push(target);
+          return [{ frameId: 0, documentId: doc, result: func?.name === 'portalPageFocused' ? pageFocused : tab.url }];
+        }
+        if (func?.name === 'discardPortalState') {
+          assert.equal(world, 'ISOLATED');
+          discarded.push({ target, scope: args[0] });
+          return [{ frameId: 0, documentId: doc, result: null }];
+        }
+        targets.push(target);
+        if (func?.name === 'readConfiguredPage') {
+          assert.equal(world, 'ISOLATED');
+          return [{ frameId: 0, documentId: doc,
+            result: readerPage(args, () => { doc = 'replaced'; }) }];
+        }
+        if (world === 'ISOLATED') return [{ frameId: 0, documentId: doc, result: portalResult(args[1], land) }];
+        if (args[1].kind === 'navigate') {
+          return [{ frameId: 0, documentId: doc, result: { outcome: 'ready' } }];
+        }
+        return [{
+          frameId: 0, documentId: doc,
+          result: { outcome: 'ok', listings: observation.listings },
+        }];
+      },
+    },
+  };
+  const session = browserSession(api, { delay: () => delayHook() });
+  async function attach(approval = attached, state = approval.type === 'attached' ? 'attached' : approval.type) {
+    const request = next();
+    const expected = session.attach();
+    const url = helloAddress(initialUrl);
+    assert.deepEqual(await request, { ...hello, url: url.href, origin: url.origin });
+    port.onMessage.fire(approval);
+    assert.equal(await expected, state);
+  }
+  return { session, port, api, next, attach, posted, targets, discarded, identityReads, disconnects: () => disconnects,
+    land, setPageFocus: focused => { pageFocused = focused; },
+    setWindowFocus: id => { windowFocused = id === 2; api.windows.onFocusChanged.fire(id); },
+    setDelay: hook => { delayHook = hook; } };
+}
+
+test('one retained read binds the full address but publishes only the safe path and visible evidence', async () => {
+  const url = hello.origin + '/jobs/details?utm_source=public#responsibilities';
+  const sessionId = randomUUID();
+  const goalId = randomUUID();
+  const selectionDigest = createHash('sha256').update(['kareero-retained-tab-v1', sessionId, url].join('\0')).digest('hex');
+  const safe = helloAddress(url).href;
+  const approval = { type: 'retained_reader_attached', version: 2, sessionId, goalId, url: safe, selectionDigest };
+  const command = { type: 'retained_reader_command', version: 2, sessionId, goalId, sequence: 1 };
+  for (const [outcome, read, title, excerpt] of [
+    ['selected_page', { outcome: 'selected_page', items: [{ url, title: 'Bread production', text: 'Mix and prepare dough' }], links: [] }, 'Bread production', 'Mix and prepare dough'],
+    ['needs_navigation', { outcome: 'needs_navigation', items: [], links: [] }, null, null],
+    ['insufficient_evidence', { outcome: 'insufficient_evidence', items: [], links: [] }, null, null],
+    ['insufficient_evidence', { outcome: 'selected_page', items: [{ url, title: 'Bread production', text: url }], links: [] }, null, null],
+  ]) {
+    const f = fixture(undefined, { initialUrl: url, readerPage: args => {
+      assert.deepEqual(args, [url, 'detail', null, false, true]);
+      return read;
+    } });
+    try {
+      await f.attach(approval, 'reader_attached');
+      const observed = f.next();
+      f.port.onMessage.fire(command);
+      assert.deepEqual(await observed, { type: 'retained_reader_result', version: 2, sequence: 1,
+        sessionId, goalId, url: safe, selectionDigest, outcome, title, excerpt });
+      f.port.onMessage.fire(command);
+      assert.equal(f.disconnects(), 1);
+      assert.equal(f.targets.length, 1);
+    } finally { f.session.end(); }
+  }
+});
+
+test('retained attachment rejects query and fragment changes and discards a moving document', async () => {
+  const url = hello.origin + '/jobs/details?utm_source=public#responsibilities';
+  const sessionId = randomUUID();
+  const goalId = randomUUID();
+  const selectionDigest = createHash('sha256').update(['kareero-retained-tab-v1', sessionId, url].join('\0')).digest('hex');
+  const approval = { type: 'retained_reader_attached', version: 2, sessionId, goalId,
+    url: helloAddress(url).href, selectionDigest };
+  const command = { type: 'retained_reader_command', version: 2, sessionId, goalId, sequence: 1 };
+  for (const initialUrl of [url.replace('public', 'other'), url.replace('responsibilities', 'overview'),
+    url.replace('/jobs/details', '/jobs/different'), url.replace(hello.origin, 'https://other.example')]) {
+    const f = fixture(undefined, { initialUrl, readerPage: () => assert.fail('Unexpected capture') });
+    await f.attach(approval, 'unavailable');
+    assert.equal(f.targets.length, 0);
+    assert.equal(f.posted.length, 1);
+  }
+  for (const navigation of [false, true]) {
+    const f = fixture(undefined, { initialUrl: url, readerPage: (_, replace) => {
+      if (navigation) f.land(url.replace('public', 'other'));
+      else replace();
+      return { outcome: 'selected_page', items: [{ url, title: 'Bread production', text: 'Mix and prepare dough' }], links: [] };
+    } });
+    try {
+      await f.attach(approval, 'reader_attached');
+      f.port.onMessage.fire(command);
+      for (let attempt = 0; attempt < 100 && f.disconnects() === 0; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1));
+      }
+      assert.equal(f.disconnects(), 1);
+      assert.equal(f.posted.length, 1);
+    } finally { f.session.end(); }
+  }
+});
+
+test('configured reads publish only the approved query and bind the chosen tab, document and goal before and after the DOM action', async () => {
+  const url = hello.origin + '/jobs/details?job=42';
+  const approval = { type: 'reader_attached', version: 2, sessionId: randomUUID(), goalId: randomUUID(),
+    source: { sourceId: randomUUID(), revision: 1, origin: hello.origin, pathPrefix: '/jobs/',
+      queryRule: { path: '/jobs/details', key: 'job' }, mode: 'detail', rule: null } };
+  const command = { type: 'reader_command', version: 2, sessionId: approval.sessionId, goalId: approval.goalId, sequence: 1 };
+  const read = { outcome: 'selected_page', items: [{ url, title: 'Reviewed posting', text: 'Visible excerpt' }], links: [] };
+  const good = fixture(undefined, { initialUrl: url, readerPage: args => {
+    assert.deepEqual(args, [url, 'detail', null]);
+    return read;
+  } });
+  try {
+    await good.attach(approval);
+    const reply = good.next();
+    good.port.onMessage.fire(command);
+    const observed = await reply;
+    assert.equal(good.posted[0].url, hello.origin + '/jobs/details');
+    assert.equal(observed.url, url);
+    assert.equal(observed.goalId, approval.goalId);
+    assert.equal(observed.sessionId, approval.sessionId);
+    assert.deepEqual(good.targets, [{ tabId: 8, documentIds: ['original'] }]);
+    good.port.onMessage.fire(command);
+    assert.equal(good.disconnects(), 1);
+    assert.equal(good.posted.length, 2);
+  } finally { good.session.end(); }
+
+  for (const changed of ['goal', 'document']) {
+    const f = fixture(undefined, { initialUrl: url, readerPage: (_args, replace) => {
+      assert.equal(changed, 'document');
+      replace();
+      return read;
+    } });
+    await f.attach(approval);
+    const disconnected = new Promise(resolve => f.port.onDisconnect.addListener(resolve));
+    f.port.onMessage.fire(changed === 'goal' ? { ...command, goalId: randomUUID() } : command);
+    await disconnected;
+    assert.equal(f.targets.length, changed === 'goal' ? 0 : 1);
+    assert.equal(f.posted.length, 1);
+  }
+  const sensitive = fixture(undefined, { initialUrl: url + '&session=unique' });
+  await sensitive.attach(approval, 'unavailable');
+  assert.equal(sensitive.posted[0].url, hello.origin + '/jobs/details');
+  assert.deepEqual(sensitive.targets, []);
+  assert.deepEqual(sensitive.identityReads, []);
+});
+
+test('a configured probe binds the permitted source before any injection and accepts one immediately queued command', async () => {
+  const url = hello.origin + '/jobs/details?job=42';
+  const approval = { type: 'reader_attached', version: 2, sessionId: randomUUID(), goalId: randomUUID(), offerRules: true,
+    source: { sourceId: randomUUID(), revision: 1, origin: hello.origin, pathPrefix: '/jobs/',
+      queryRule: { path: '/jobs/details', key: 'job' }, mode: 'detail', rule: null } };
+  const command = { type: 'reader_command', version: 2, sessionId: approval.sessionId, goalId: approval.goalId, sequence: 1 };
+  const foreign = fixture(undefined, { initialUrl: 'https://outside.example/jobs/details?job=42' });
+  await foreign.attach(approval, 'unavailable');
+  assert.deepEqual(foreign.targets, []);
+  assert.deepEqual(foreign.identityReads, []);
+  assert.equal(foreign.posted.length, 1);
+  const f = fixture(undefined, { initialUrl: url, readerPage: args => {
+    assert.deepEqual(args, [url, 'detail', null, true]);
+    return { outcome: 'selected_page', links: [], items: [{ url, title: 'Visible title', text: 'Public excerpt' }],
+      ruleOptions: [{ rule: { root: 'main.opening', title: 'h1', text: 'p.summary', link: null },
+        items: [{ url, title: 'Visible title' }] }] };
+  } });
+  try {
+    const hello = f.next();
+    const attach = f.session.attach();
+    assert.equal((await hello).url, approval.source.origin + '/jobs/details');
+    assert.deepEqual(f.identityReads, []);
+    const reply = f.next();
+    f.port.onMessage.fire(approval);
+    f.port.onMessage.fire(command);
+    assert.equal(await attach, 'reader_attached');
+    const result = await reply;
+    assert.equal(result.ruleOptions.length, 1);
+    assert.equal(result.goalId, approval.goalId);
+    assert.deepEqual(f.targets, [{ tabId: 8, documentIds: ['original'] }]);
+  } finally { f.session.end(); }
+});
+
+test('a same-URL reload while binding a configured probe discards the queued command', async () => {
+  const url = hello.origin + '/jobs/details';
+  const approval = { type: 'reader_attached', version: 2, sessionId: randomUUID(), goalId: randomUUID(), offerRules: true,
+    source: { sourceId: randomUUID(), revision: 1, origin: hello.origin, pathPrefix: '/jobs/',
+      queryRule: null, mode: 'detail', rule: null } };
+  const command = { type: 'reader_command', version: 2, sessionId: approval.sessionId, goalId: approval.goalId, sequence: 1 };
+  const f = fixture(undefined, { initialUrl: url, readerPage: () => assert.fail('Reloaded document was read') });
+  const execute = f.api.scripting.executeScript;
+  f.api.scripting.executeScript = request => {
+    f.api.tabs.onUpdated.fire(8, { status: 'loading' });
+    return execute(request);
+  };
+  const initial = f.next();
+  const attach = f.session.attach();
+  await initial;
+  f.port.onMessage.fire(approval);
+  f.port.onMessage.fire(command);
+  assert.equal(await attach, 'unavailable');
+  assert.deepEqual(f.targets, []);
+  assert.equal(f.posted.length, 1);
+});
+
+test('the common wire vectors restrict action, version, sequence and destination', () => {
+  assert.deepEqual(readCommand(navigate, 1, hello.origin), navigate.action);
+  assert.deepEqual(readCommand(observe, 2, hello.origin), observe.action);
+  assert.equal(readCommand(navigate, 2, hello.origin), null);
+  assert.equal(readCommand(navigate, 1, 'https://other.example'), null);
+  assert.equal(readCommand({ ...observe, version: 2 }, 2, hello.origin), null);
+  assert.equal(readCommand({ ...observe, action: { ...observe.action, limit: 9 } }, 2, hello.origin), null);
+  assert.equal(publicUrl('https://jobs.example/detail?session=secret'), null);
+  assert.equal(publicUrl('https://user@jobs.example/detail'), null);
+});
+
+test('one reviewed navigation and observation use distinct witnessed documents', async () => {
+  const f = fixture();
+  try {
+    await f.attach();
+    let result = f.next();
+    f.port.onMessage.fire(navigate);
+    assert.deepEqual(await result, navResult);
+    result = f.next();
+    f.port.onMessage.fire(observe);
+    assert.deepEqual(await result, observation);
+    assert.deepEqual(f.targets, [
+      { tabId: 8, documentIds: ['original'] }, { tabId: 8, documentIds: ['destination'] },
+    ]);
+  } finally { f.session.end(); }
+});
+
+test('an unacknowledged attach becomes unavailable when the native port ends', async () => {
+  const f = fixture();
+  const next = f.next();
+  const acceptance = f.session.attach();
+  await next;
+  f.port.onDisconnect.fire();
+  assert.equal(await acceptance, 'unavailable');
+  assert.equal(f.targets.length, 0);
+});
+
+test('tab switch and changed origin each withhold before injecting a command', async () => {
+  for (const change of ['tab', 'origin']) {
+    const f = fixture();
+    await f.attach();
+    if (change === 'tab') f.api.tabs.onActivated.fire({ tabId: 9, windowId: 2 });
+    else f.api.tabs.onUpdated.fire(8, { url: 'https://another.example/' });
+    f.port.onMessage.fire(navigate);
+    assert.equal(f.disconnects(), 1);
+    assert.deepEqual(f.targets, []);
+  }
+});
+
+test('the packaged page rule rejects offscreen, ambiguous and downloading links', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { applyBrowserAction } = await import('../src/browser-session-page.mjs');
+  const target = new URL(navigate.action.url);
+  const scope = {
+    location: new URL(hello.url),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    innerWidth: 600, innerHeight: 450,
+  };
+  const makeLink = ({ top = 0, download = false } = {}) => ({
+    href: target.href, target: '_self', parentElement: null,
+    closest: () => null, hasAttribute: name => name === 'download' && download,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top, bottom: top + 20, width: 100, height: 20 }),
+    contains: node => node === link,
+  });
+  const link = makeLink();
+  const response = links => {
+    scope.document = { visibilityState: 'visible', querySelectorAll: () => links, elementFromPoint: () => link };
+    scope.expected = hello.url;
+    scope.action = navigate.action;
+    return runInNewContext('(' + applyBrowserAction.toString() + ')(expected, action)', scope).outcome;
+  };
+  assert.equal(response([link]), 'ready');
+  assert.equal(response([makeLink({ top: 500 })]), 'unsupported');
+  assert.equal(response([makeLink({ download: true })]), 'unsupported');
+  assert.equal(response([link, makeLink()]), 'unsupported');
+});
+
+test('hosted portal can return from desktop focus only on the same Chrome tab and full address', async () => {
+  const base = 'https://jobs.lever.co/example/11111111-1111-4111-8111-111111111111/apply';
+  const pageUrl = base + '?source=public#form';
+  const sessionId = randomUUID();
+  const selectionDigest = createHash('sha256').update(['kareero-reviewed-application-tab-v1', sessionId, pageUrl].join('\0')).digest('hex');
+  const approval = { type: 'portal_attached', version: 1, sessionId, grantRevision: 1, expiresAt: Date.now() + 20000,
+    purpose: 'hosted_application', selectionDigest };
+  const route = { adapter: 'lever_hosted', pageUrl, destination: base, title: 'Synthetic opportunity' };
+  const command = { version: 1, type: 'portal_command', sessionId, grantRevision: 1,
+    seq: 1, actionId: randomUUID(), deadline: Date.now() + 10000,
+    action: { kind: 'form', route, command: { kind: 'inspect_application' } } };
+  const f = fixture(() => ({ outcome: 'unsupported' }), { initialUrl: pageUrl });
+  try {
+    await f.attach(approval);
+    f.setWindowFocus(-1);
+    f.setDelay(() => { f.setWindowFocus(2); });
+    const checked = f.next();
+    f.port.onMessage.fire(command);
+    assert.deepEqual((await checked).result, { outcome: 'unsupported' });
+    assert.equal(f.disconnects(), 0);
+    f.setWindowFocus(3);
+    assert.equal(f.disconnects(), 1);
+  } finally { f.session.end(); }
+
+  const other = fixture(() => assert.fail('Wrong address must not reach the evaluator'), { initialUrl: pageUrl + 'changed' });
+  await other.attach(approval, 'unavailable');
+  assert.equal(other.disconnects(), 1);
+
+  const state = { id: sessionId, revision: 1, next: 1, until: approval.expiresAt, hosted: selectionDigest };
+  const submit = { ...command, action: { ...command.action,
+    command: { kind: 'submit', controlId: 'field-3', witness: randomUUID(), approved: [] } } };
+  assert.ok(portalCommand(submit, state, pageUrl, new URL(base).origin));
+  assert.equal(portalCommand({ ...submit, action: { ...submit.action, confirmationUrl: base + '/made-up' } },
+    state, pageUrl, new URL(base).origin), null);
+  assert.equal(checkedPortalReply(submit, state, { outcome: 'confirmed', providerRef: randomUUID() }), null);
+});
+
+test('the distributable application wire rejects credential and registration frames', () => {
+  const pageUrl = 'https://jobs.lever.co/synthetic/11111111-1111-4111-8111-111111111111/apply';
+  const origin = new URL(pageUrl).origin;
+  const id = randomUUID();
+  const context = { id, revision: 1, next: 1, until: Date.now() + 20000, hosted: 'a'.repeat(64) };
+  const frame = { version: 1, type: 'portal_command', sessionId: id, grantRevision: 1, seq: 1,
+    actionId: randomUUID(), deadline: Date.now() + 10000 };
+  for (const kind of ['credential_fill', 'registration_activate', 'receipt', 'navigate']) {
+    assert.equal(portalCommand({ ...frame, action: { kind, url: pageUrl } }, context, pageUrl, origin), null);
+  }
+  for (const kind of ['register', 'inspect', 'upload']) {
+    const route = { pageUrl, destination: pageUrl, adapter: 'lever_hosted', title: 'Synthetic opportunity' };
+    assert.equal(portalCommand({ ...frame, action: { kind: 'form', route, command: { kind } } }, context, pageUrl, origin), null);
+  }
+});

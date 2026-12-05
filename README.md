@@ -1,4 +1,22 @@
-# Kareero Listing Preview
+# Kareero browser extensions
+
+## Kareero Companion for Chrome
+
+The Companion connects a paired Windows installation of Kareero to the exact Chrome tab for an approved listing or application. In Kareero, open **Settings**, choose **Kareero Companion**, and pair the installed native host. In Chrome, use the Companion toolbar control to open an approved page or attach the reviewed application tab. Site access is requested for the chosen origin when necessary.
+
+From a saved packet, Kareero can inspect an official application form, review the data to place and request separately approved submission. The initial hosted adapter handles supported Lever forms. The optional **Attach and verify a Lever receipt** control requests Chrome permission to observe the specific submission response. If the provider receipt is unavailable, check the attempt in Kareero before taking another action.
+
+Build the development-identity Companion ZIP with PowerShell 7 from a new output directory. The package uses the stable extension ID specified by the packager and is separate from the listing preview packages below.
+
+```powershell
+node --test tests/*.test.mjs
+$output = Join-Path $env:TEMP 'kareero-browser-companion'
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory $output -BrowserSession
+```
+
+The local package includes Chrome permissions for scripting, Native Messaging and temporary tab access. The optional receipt observation permission is requested by an explicit toolbar action. Use Chrome's normal extension installation controls for the selected test profile. Remove the pairing in Kareero when it is no longer needed.
+
+## Kareero Listing Preview
 
 Kareero Listing Preview reads and displays one supported synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The supported test page is the owned local fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. The original tab stays available. Reading needs no desktop host or account.
 
