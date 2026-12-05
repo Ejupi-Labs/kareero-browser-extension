@@ -55,11 +55,11 @@ function fixture({ granted = true, replace = false, redirect = false, changeBefo
   };
   const reader = automaticReader(api, { delay: async () => {} });
   const wait = () => new Promise(resolve => { waits.push(resolve); });
-  async function start() {
+  async function start(purpose) {
     const hello = wait();
     const reply = reader.start();
     assert.deepEqual(await hello, { type: 'automatic_reader_hello', version: 2 });
-    onMessage.fire(approval());
+    onMessage.fire(purpose ? { ...approval(), purpose } : approval());
     const response = await reply;
     if (changeBeforeLaunch) granted = false;
     return response;
@@ -160,6 +160,46 @@ test('wrong selection, redirect and document replacement cannot emit a publicati
       assert.equal(result.evidence, null);
       assert.equal(f.open.length, 1);
       if (control.focusDelay) assert.equal(f.captured.length, 0);
+    } finally { f.reader.end(); }
+  }
+});
+
+const form = { action: `${origin}/jobs/42/application`, fields: [
+  { kind: 'email', required: true }, { kind: 'file', required: true }, { kind: 'textarea', required: false },
+] };
+
+test('application form uses the normal paired reader and keeps the full destination out of its result', async () => {
+  const f = fixture({ observation: { outcome: 'observed', form } });
+  try {
+    assert.deepEqual(await f.start('application_form'), { state: 'waiting_for_form' });
+    const reply = f.wait();
+    f.onMessage.fire(navigate());
+    const result = await reply;
+    assert.deepEqual(f.open, [{ windowId: 2, active: true, url: exact }]);
+    assert.deepEqual(f.captured, [{ tabId: 10, documentIds: ['original'] }]);
+    assert.deepEqual(result, { type: 'application_form_result', ...context, sequence: 1,
+      selectionDigest, outcome: 'observed', form });
+    assert.doesNotMatch(JSON.stringify(result), /utm_source|#responsibilities/u);
+    f.onMessage.fire(navigate());
+    assert.equal(f.open.length, 1);
+  } finally { f.reader.end(); }
+});
+
+test('application form keeps ambiguity and rejects an unbound or externally directed result', async () => {
+  for (const [options, outcome] of [
+    [{ observation: { outcome: 'ambiguous', form: null } }, 'ambiguous'],
+    [{ observation: { outcome: 'observed', form: { ...form, action: 'https://foreign.example/submit' } } }, 'ambiguous'],
+    [{ observation: { outcome: 'observed', form: { ...form, fields: [{ kind: 'email', value: 'sample@example.invalid' }] } } }, 'ambiguous'],
+    [{ observation: { outcome: 'observed', form }, replace: true }, 'wrong_document'],
+    [{ observation: { outcome: 'observed', form }, redirect: true }, 'wrong_document'],
+  ]) {
+    const f = fixture(options);
+    try {
+      await f.start('application_form');
+      const reply = f.wait();
+      f.onMessage.fire(navigate());
+      assert.deepEqual(await reply, { type: 'application_form_result', ...context, sequence: 1,
+        selectionDigest, outcome, form: null });
     } finally { f.reader.end(); }
   }
 });

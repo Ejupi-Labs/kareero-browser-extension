@@ -12,8 +12,10 @@ async function send(message) {
       status.textContent = 'Kareero requests read access to ' + reply.origin + '.';
       return;
     }
-    if (reply?.state === 'waiting_for_read') {
-      status.textContent = 'Kareero is opening the approved listing.';
+    if (reply?.state === 'waiting_for_read' || reply?.state === 'waiting_for_form') {
+      status.textContent = reply.state === 'waiting_for_form'
+        ? 'Kareero is opening the application form for inspection.'
+        : 'Kareero is opening the approved listing.';
       window.close();
       return;
     }

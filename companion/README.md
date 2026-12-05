@@ -1,6 +1,6 @@
 # Approved listing reader
 
-This package provides Kareero Companion's approved-listing read for a designated Chrome profile. The toolbar opens a listing already approved in the installed Harness and can end that read session. A Chrome site-access prompt applies to the origin shown in the toolbar.
+This package provides Kareero Companion's approved-listing read for a designated Chrome profile. The toolbar opens the page approved in the installed Harness. Use **Open approved page** for a reviewed listing or an official application form inspection. Results appear in Harness. End the session from the toolbar when needed. A Chrome site-access prompt applies to the origin shown in the toolbar.
 
 ## Build checks
 

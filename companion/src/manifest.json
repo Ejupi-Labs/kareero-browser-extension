@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Kareero Companion",
   "version": "0.1.0",
-  "description": "Open and read an approved listing.",
+  "description": "Open and read an approved listing or application form.",
   "permissions": [
     "scripting",
     "nativeMessaging"

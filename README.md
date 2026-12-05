@@ -1,6 +1,6 @@
 # Kareero Companion
 
-Companion opens and reads a listing approved in Kareero Harness. To build the local Chrome package from a Git checkout, use PowerShell 7 and Python 3.
+Companion opens and reads a listing or application page approved in Kareero Harness. To build the local Chrome package from a Git checkout, use PowerShell 7 and Python 3.
 
 ```powershell
 $output = Join-Path ([System.IO.Path]::GetTempPath()) 'kareero-companion-package'
