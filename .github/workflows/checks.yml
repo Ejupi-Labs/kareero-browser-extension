@@ -2,7 +2,7 @@ name: Companion checks
 
 on:
   push:
-    branches: [main, feature/send-listing-to-inbox]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -28,6 +28,10 @@ jobs:
           pwsh --version
       - name: Test reader, popup, delivery and packages
         run: node --test tests/*.test.mjs
+      - name: Test the read-only Companion and its package
+        run: |
+          node --test companion/tests/*.test.mjs
+          python3 -B -m unittest discover -s companion/tests -p 'test_*.py'
 
   codeql:
     name: CodeQL JavaScript and TypeScript

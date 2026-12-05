@@ -46,6 +46,36 @@ class ApprovedReaderPackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build_zip(copy)
 
+    def test_normal_companion_package_matches_reader_and_preserves_destinations(self):
+        builder = ROOT.parent / "tools" / "package.ps1"
+        with tempfile.TemporaryDirectory() as working:
+            output = Path(working) / "build"
+            command = ["pwsh", "-NoProfile", "-File", str(builder), "-OutputDirectory", str(output), "-Companion"]
+            conflict = subprocess.run([*command, "-FirefoxDelivery"], capture_output=True, timeout=30)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertFalse(output.exists())
+
+            subprocess.run(command, capture_output=True, check=True, timeout=30)
+            expected = build_zip(ROOT / "src")
+            archive = output / "kareero-companion.zip"
+            self.assertEqual(list(output.iterdir()), [archive])
+            self.assertEqual(archive.read_bytes(), expected)
+
+            repeated = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertNotEqual(repeated.returncode, 0)
+            self.assertEqual(archive.read_bytes(), expected)
+
+    def test_read_only_build_rejects_another_target_before_creating_output(self):
+        builder = ROOT.parent / "tools" / "package.ps1"
+        with tempfile.TemporaryDirectory() as working:
+            destination = Path(working) / "packages"
+            for other in ("-BrowserSession", "-FirefoxDelivery"):
+                result = subprocess.run(["pwsh", "-NoProfile", "-File", str(builder),
+                                         "-OutputDirectory", str(destination), "-Companion", other],
+                                        capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(destination.exists())
+
     def test_checksum_gate_refuses_output_before_creating_a_file(self):
         with tempfile.TemporaryDirectory() as working:
             output = Path(working) / "approved-listing-reader.zip"

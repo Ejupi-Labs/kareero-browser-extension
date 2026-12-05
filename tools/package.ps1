@@ -2,12 +2,13 @@ param(
   [Parameter(Mandatory = $true)][string]$OutputDirectory,
   [switch]$FirefoxDelivery,
   [switch]$BrowserSession,
+  [switch]$Companion,
   [string]$BrowserSessionPublicKeyFile,
   [string]$ExpectedBrowserSessionId
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($FirefoxDelivery -and $BrowserSession) { throw "Choose one optional package." }
+if (([int]$FirefoxDelivery.IsPresent + [int]$BrowserSession.IsPresent + [int]$Companion.IsPresent) -gt 1) { throw "Choose one optional package." }
 
 function Read-BrowserSessionPublicKey([string]$Path, [string]$ExtensionId) {
   if (-not [System.IO.Path]::IsPathFullyQualified($Path) -or $ExtensionId -cnotmatch '^[a-p]{32}$') {
@@ -53,6 +54,26 @@ function Read-BrowserSessionPublicKey([string]$Path, [string]$ExtensionId) {
 }
 
 if (-not [System.IO.Path]::IsPathFullyQualified($OutputDirectory)) { throw 'OutputDirectory must be an absolute path.' }
+function Get-PackageOutputDirectory {
+  if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
+  $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
+  if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw 'OutputDirectory is not a directory.' }
+  return $output
+}
+
+if ($Companion) {
+  if ($PSBoundParameters.ContainsKey('BrowserSessionPublicKeyFile') -or $PSBoundParameters.ContainsKey('ExpectedBrowserSessionId')) {
+    throw 'The read-only package uses its own pinned development identity.'
+  }
+  $output = Get-PackageOutputDirectory
+  $python = if ($IsWindows) { 'python' } else { 'python3' }
+  $builder = Join-Path (Split-Path -Parent $PSScriptRoot) 'companion/package.py'
+  $path = Join-Path $output 'kareero-companion.zip'
+  & $python -B $builder $path | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Companion packaging failed.' }
+  Write-Output $path
+  return
+}
 $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
 $sessionManifest = $null
 $portalScript = $null
@@ -94,9 +115,7 @@ $leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-deli
 $chromiumDelivery = @('listing-delivery-protocol.mjs', 'listing-delivery-background.mjs')
 foreach ($leaf in ($leaves + $chromiumDelivery)) { if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" } }
 foreach ($engine in @('chromium', 'firefox')) { if (-not (Test-Path -LiteralPath (Join-Path $source "manifest.$engine.json") -PathType Leaf)) { throw 'Missing manifest.' } }
-if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory | Out-Null }
-$output = (Resolve-Path -LiteralPath $OutputDirectory).Path
-if (-not (Test-Path -LiteralPath $output -PathType Container)) { throw 'OutputDirectory is not a directory.' }
+$output = Get-PackageOutputDirectory
 $packages = @(@('chromium', 'kareero-chromium.zip'), @('firefox', 'kareero-firefox.xpi'))
 if ($FirefoxDelivery) {
   $packages = ,@('firefox-paired', 'kareero-firefox-paired.xpi')

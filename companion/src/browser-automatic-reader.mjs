@@ -1,6 +1,7 @@
 import { exactKeys, FRAME_LIMIT, HOST_NAME, publicUrl } from './browser-session-wire.mjs';
 import { helloAddress, retainedSelectionMatches } from './browser-configured-reader.mjs';
 import { readConfiguredPage } from './browser-reader-page.mjs';
+import { checkedFormInspection, formFieldKinds, inspectApplicationForm } from './browser-application-form.mjs';
 
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(value);
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
@@ -9,7 +10,9 @@ const baseKeys = ['type', 'version', 'readId', 'goalId', 'grantRevision'];
 const requirementFields = ['qualifications', 'skills', 'educationRequirements', 'experienceRequirements'];
 
 function offer(frame) {
-  if (!exactKeys(frame, [...baseKeys, 'origin', 'selectionDigest', 'expiresAt'])
+  const keys = [...baseKeys, 'origin', 'selectionDigest', 'expiresAt'];
+  const shape = exactKeys(frame, keys) || (frame?.purpose === 'application_form' && exactKeys(frame, [...keys, 'purpose']));
+  if (!shape
       || frame.type !== 'automatic_reader_offer' || frame.version !== 2 || !uuid(frame.readId) || !uuid(frame.goalId)
       || !Number.isSafeInteger(frame.grantRevision) || frame.grantRevision < 1 || !digest(frame.selectionDigest)
       || typeof frame.origin !== 'string' || publicUrl(frame.origin + '/')?.origin !== frame.origin
@@ -91,6 +94,7 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
   const live = session => current === session;
   const valid = session => live(session) && Date.now() < session.deadline;
   const permission = session => api.permissions.contains({ origins: [session.offer.origin + '/*'] });
+  const waitingState = session => session.offer.purpose === 'application_form' ? 'waiting_for_form' : 'waiting_for_read';
 
   function end() {
     generation++;
@@ -116,7 +120,7 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
       const allowed = granted && await permission(session);
       if (!valid(session)) return { state: 'unavailable' };
       ready(session, allowed);
-      return { state: allowed ? 'waiting_for_read' : 'unavailable' };
+      return { state: allowed ? waitingState(session) : 'unavailable' };
     } catch { if (live(session)) end(); return { state: 'unavailable' }; }
   }
 
@@ -148,6 +152,7 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
 
   async function navigate(session, frame) {
     const scope = session.offer;
+    const formPurpose = scope.purpose === 'application_form';
     const stop = () => { if (live(session)) end(); };
     if (session.phase !== 'ready' || !exactKeys(frame, [...baseKeys, 'sequence', 'url', 'selectionDigest'])
         || frame.type !== 'automatic_reader_navigate' || !sameOffer(frame, scope) || frame.sequence !== 1
@@ -158,20 +163,22 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
     const address = helloAddress(frame.url);
     const result = async (outcome, evidence = null, witness = null) => {
       const url = outcome === 'publication_candidate' ? address.href : null;
-      const evidenceDigest = evidence ? await publicationDigest(scope, url, evidence) : null;
+      const evidenceDigest = !formPurpose && evidence ? await publicationDigest(scope, url, evidence) : null;
       if (!valid(session)) return stop();
       if (witness && (!await active(session, frame.url) || !await permission(session)
           || await documentId(witness.target, frame.url) !== witness.owner || !valid(session))) {
         return result('wrong_document');
       }
-      const reply = { type: 'automatic_reader_result', ...binding(scope), sequence: 1,
-        selectionDigest: scope.selectionDigest, outcome, url, evidence, evidenceDigest };
-      if (encoder.encode(JSON.stringify(reply)).length > FRAME_LIMIT) return result('insufficient_evidence');
+      const common = { ...binding(scope), sequence: 1, selectionDigest: scope.selectionDigest, outcome };
+      const reply = formPurpose ? { type: 'application_form_result', ...common, form: evidence }
+        : { type: 'automatic_reader_result', ...common, url, evidence, evidenceDigest };
+      if (encoder.encode(JSON.stringify(reply)).length > FRAME_LIMIT) return result(formPurpose ? 'ambiguous' : 'insufficient_evidence');
       session.phase = 'settled';
       session.port.postMessage(reply);
     };
     try {
-      if (!address || address.origin !== scope.origin || !await retainedSelectionMatches({
+      if (!address || address.origin !== scope.origin
+          || !await retainedSelectionMatches({
         sessionId: scope.readId, selectionDigest: scope.selectionDigest, url: address.href,
       }, frame.url) || !valid(session)) return stop();
       if (!await permission(session)) return result('permission_required');
@@ -195,10 +202,15 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
       if (!await permission(session)) return result('permission_required');
       if (!valid(session)) return stop();
       const [observed, extra] = await api.scripting.executeScript({ target, world: 'ISOLATED',
-        func: readConfiguredPage, args: [frame.url, 'detail', null, false, false, true] });
+        func: formPurpose ? inspectApplicationForm : readConfiguredPage,
+        args: formPurpose ? [frame.url, formFieldKinds] : [frame.url, 'detail', null, false, false, true] });
       if (extra || observed?.frameId !== 0 || observed.documentId !== owner
           || !await active(session, frame.url) || !await permission(session)
           || await documentId(target, frame.url) !== owner || !valid(session)) return result('wrong_document');
+      if (formPurpose) {
+        const inspection = checkedFormInspection(observed.result, scope.origin);
+        return result(inspection.outcome, inspection.form, { target, owner });
+      }
       if (observed.result?.outcome === 'needs_navigation') return result('needs_navigation');
       const evidence = validatedEvidence(observed.result);
       return evidence ? result('publication_candidate', evidence, { target, owner }) : result('insufficient_evidence');
@@ -231,7 +243,7 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
           if (!valid(session)) return;
           if (granted) {
             ready(session, true);
-            session.resolve({ state: 'waiting_for_read' });
+            session.resolve({ state: waitingState(session) });
           } else {
             session.resolve({ state: 'permission_required', origin: session.offer.origin, readId: session.offer.readId });
           }

@@ -11,6 +11,7 @@ MEMBERS = {
     "approved-reader-popup.mjs",
     "approved-reader-worker.mjs",
     "approved-reader.html",
+    "browser-application-form.mjs",
     "browser-automatic-reader.mjs",
     "browser-configured-reader.mjs",
     "browser-reader-page.mjs",
@@ -26,7 +27,7 @@ MANIFEST = {
     "manifest_version": 3,
     "name": "Kareero Companion",
     "version": "0.1.0",
-    "description": "Open and read an approved listing.",
+    "description": "Open and read an approved listing or application form.",
     "permissions": ["scripting", "nativeMessaging"],
     "optional_host_permissions": ["https://*/*"],
     "background": {"service_worker": "approved-reader-worker.mjs", "type": "module"},
@@ -68,7 +69,7 @@ def build_zip(source):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build the approved listing reader test ZIP.")
+    parser = argparse.ArgumentParser(description="Build the Kareero Companion approved listing reader ZIP.")
     parser.add_argument("output", type=Path)
     parser.add_argument("--expected-sha256")
     args = parser.parse_args()

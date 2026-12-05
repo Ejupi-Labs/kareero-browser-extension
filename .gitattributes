@@ -1,0 +1,2 @@
+companion/src/** text=auto eol=lf
+companion/src/icons/*.png -text !eol

@@ -16,6 +16,10 @@ pwsh -NoProfile -File tools/package.ps1 -OutputDirectory $output -BrowserSession
 
 The local package includes Chrome permissions for scripting, Native Messaging and temporary tab access. The optional receipt observation permission is requested by an explicit toolbar action. Use Chrome's normal extension installation controls for the selected test profile. Remove the pairing in Kareero when it is no longer needed.
 
+## Read-only Companion for Chrome
+
+For a profile dedicated to reading approved listings and inspecting official application forms, build the read-only package with `tools/package.ps1 -OutputDirectory <absolute-directory> -Companion`. It shares the development extension ID with the reviewed application Companion, so install one variant per Chrome profile. [Read-only Companion setup](companion/README.md)
+
 ## Kareero Listing Preview
 
 Kareero Listing Preview reads and displays one supported synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The supported test page is the owned local fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. The original tab stays available. Reading needs no desktop host or account.
