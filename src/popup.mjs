@@ -248,7 +248,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       const newerView = generation !== readToken;
       const currentPresentation = newerView ? null : presentation;
       const next = normalizedDelivery(result, kind === 'check');
-      const layoutChange = newerView ? 'earlier-delivery' : null;
+      const layoutChange = newerView ? 'earlier-delivery' : 'delivery-settlement';
       if (kind === 'check' && predecessorResult(next)) { restorePredecessor(next); render(currentPresentation, layoutChange); return; }
       if (kind === 'check' && newerView) { render(null, layoutChange); return; }
       const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
@@ -275,7 +275,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     if (result.timedOut) {
       deliveryBusy = null;
       if (kind === 'check') deliveryChecked = true;
-      if (generation === readToken) render(presentation);
+      if (generation === readToken) render(presentation, 'delivery-settlement');
       else render(null, 'earlier-delivery');
       // Only a correlated Send reply may settle late. A timed-out STATUS can
       // never publish its slot snapshot or retry grant into this view.
@@ -284,7 +284,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
           const next = normalizedDelivery(value);
           if (predecessorResult(next)) {
             deliverySequence++; deliveryBusy = null; restorePredecessor(next);
-            render(null, generation !== readToken ? 'earlier-delivery' : null);
+            render(null, generation !== readToken ? 'earlier-delivery' : 'delivery-settlement');
           }
           return;
         }
@@ -309,44 +309,57 @@ function outlineExtent(doc, element) {
   return Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
 }
 
+function focusBounds(doc, focus, status) {
+  const rect = focus.getBoundingClientRect();
+  const outline = outlineExtent(doc, focus);
+  const action = {top: rect.top - outline, bottom: rect.bottom + outline};
+  if (!status?.textContent || status.hidden) return action;
+  const feedback = status.getBoundingClientRect();
+  const top = Math.min(action.top, feedback.top), bottom = Math.max(action.bottom, feedback.bottom);
+  return bottom - top <= doc.documentElement.clientHeight ? {top, bottom} : action;
+}
+
 function revealDeliveryResult(doc, focus, status) {
   const viewport = doc.documentElement?.clientHeight;
   const scroller = doc.scrollingElement;
   if (!viewport || !scroller || !focus.getBoundingClientRect) return;
-  const rect = focus.getBoundingClientRect();
-  const outline = outlineExtent(doc, focus);
-  const actionTop = rect.top - outline, actionBottom = rect.bottom + outline;
-  const feedback = status.textContent ? status.getBoundingClientRect() : rect;
-  let top = Math.min(actionTop, feedback.top), bottom = Math.max(actionBottom, feedback.bottom);
-  if (bottom - top > viewport) { top = actionTop; bottom = actionBottom; }
+  const {top, bottom} = focusBounds(doc, focus, status);
   if (top < 0) scroller.scrollTop += Math.floor(top);
   else if (bottom > viewport) scroller.scrollTop += Math.ceil(bottom - viewport);
 }
 
-function previewAnchor(doc, preview) {
+function fitsViewport(doc, bounds) {
+  return bounds.bottom > bounds.top && bounds.top >= 0 && bounds.bottom <= doc.documentElement?.clientHeight;
+}
+
+function capturePopupLayout(doc, preview, check, status) {
   const viewport = doc.documentElement?.clientHeight;
-  if (!viewport || !doc.scrollingElement || doc.hasFocus?.() === false || preview.hidden || !preview.getBoundingClientRect) return null;
-  const {top, bottom} = preview.getBoundingClientRect();
-  if (bottom <= top || bottom <= 0 || top >= viewport) return null;
+  if (!viewport || !doc.scrollingElement || doc.hasFocus?.() === false) return null;
+  const previewBounds = !preview.hidden && preview.getBoundingClientRect?.();
+  const previewTop = previewBounds && previewBounds.bottom > Math.max(0, previewBounds.top) &&
+    previewBounds.top < viewport ? previewBounds.top : null;
+  // A toolbar action can be fully visible even when the preview is offscreen.
   let control = null;
+  let feedback = null;
   const focused = doc.activeElement;
   if (focused && focused !== doc.body && focused !== doc.documentElement && !preview.contains?.(focused) && focused.getBoundingClientRect) {
     const bounds = focused.getBoundingClientRect();
-    const outline = outlineExtent(doc, focused);
-    if (bounds.bottom > bounds.top && bounds.top - outline >= 0 && bounds.bottom + outline <= viewport) control = focused;
+    if (bounds.bottom > bounds.top && fitsViewport(doc, focusBounds(doc, focused))) {
+      control = focused;
+      if (focused === check && !status.hidden && fitsViewport(doc, status.getBoundingClientRect())) feedback = status;
+    }
   }
-  return {top, control};
+  return previewTop !== null || control ? {previewTop, control, feedback} : null;
 }
 
-function restorePreviewAnchor(doc, preview, anchor) {
+function restorePopupLayout(doc, preview, anchor) {
   const scroller = doc.scrollingElement;
-  let movement = preview.getBoundingClientRect().top - anchor.top;
+  let movement = anchor.previewTop === null ? 0 : preview.getBoundingClientRect().top - anchor.previewTop;
   if (anchor.control && doc.activeElement === anchor.control && !anchor.control.closest?.('[hidden]')) {
-    const bounds = anchor.control.getBoundingClientRect();
-    const outline = outlineExtent(doc, anchor.control);
-    const minimum = bounds.bottom + outline - doc.documentElement.clientHeight;
-    const maximum = bounds.top - outline;
-    if (minimum <= maximum) movement = Math.min(maximum, Math.max(minimum, movement));
+    const {top, bottom} = focusBounds(doc, anchor.control, anchor.feedback);
+    const minimum = bottom - doc.documentElement.clientHeight;
+    if (minimum <= top && movement < minimum) movement = Math.ceil(minimum);
+    else if (minimum <= top && movement > top) movement = Math.floor(top);
   }
   if (movement) scroller.scrollTop += movement;
 }
@@ -433,19 +446,31 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
       // The action still owns its settlement if focus initially stayed elsewhere.
       return {position: current};
     },
-    beforeRender(transition, layoutChange) {
+    beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
       let focus = null;
-      const retainPermission = current?.permission && (layoutChange === 'delivery-load' || layoutChange === 'earlier-delivery');
+      const target = doc.activeElement;
+      const retainPermission = current?.permission && !!layoutChange;
       const retainAction = (transition || layoutChange === 'earlier-delivery') && actions.includes(current?.element);
-      if (owns(transition?.position)) focus = transition.position;
+      if (permissionFeedback && doc.hasFocus?.() !== false &&
+          (actions.includes(target) || target === status || target === readAgain)) {
+        const reveal = owns(current) || fitsViewport(doc, focusBounds(doc, target));
+        focus = {...snapshot(target, permissionFeedback, true), permissionLoss: true, reveal};
+      } else if (owns(transition?.position)) focus = transition.position;
       else if ((retainAction || retainPermission) && owns(current)) focus = current;
       forgetTab();
       clear();
       return focus;
     },
-    settle(transition, focus, sectionHidden) {
+    settle(transition, focus, sectionHidden, layoutChange) {
       const target = focus.element;
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
+      if (focus.permissionLoss) {
+        if (focus.reveal) {
+          current = moveFocus(read, focus.feedback, true);
+          schedule(current);
+        } else read.focus({preventScroll: true});
+        return;
+      }
       current = focus;
       const unavailable = target !== read && (sectionHidden || !usable(target));
       if (unavailable) {
@@ -455,7 +480,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
         if (transition) transition.position = current;
       }
       // Even if focus survives, the new result can wrap after a resize frame ran.
-      if (transition || focus.permission || unavailable) schedule(current);
+      if (transition || focus.permission || unavailable || layoutChange === 'earlier-delivery') schedule(current);
     },
     layoutScrollSettled() { scrollTop = doc.scrollingElement?.scrollTop; },
     permissionStarted(target) {
@@ -499,7 +524,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   } catch { enabled = false; }
   let controller, presentation, permissionAnchor;
   const consent = firefoxConsent?.(doc, api, () => controller?.refreshPermission(), {
-    beforeChange() { permissionAnchor = previewAnchor(doc, preview); },
+    beforeChange() { permissionAnchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus); },
     started: target => presentation?.permissionStarted(target),
     owns: position => presentation?.ownsPermission(position),
     returned(target, feedback, reveal) {
@@ -517,10 +542,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     consent?.dispose();
     presentation?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
-    const deliveryFocus = presentation?.beforeRender(transition, layoutChange);
-    const anchor = consent && layoutChange && observation && observation === displayedObservation
-      ? layoutChange === 'permission' ? permissionAnchor : previewAnchor(doc, preview)
-      : null;
+    const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
+    const permissionHidesDelivery = layoutChange === 'permission' && sectionHidden && !deliverySection?.hidden;
+    const deliveryFocus = presentation?.beforeRender(transition, layoutChange, permissionHidesDelivery ? consent?.feedback : null, readAgain);
+    const preservesPreview = observation && observation === displayedObservation;
+    let anchor = null;
+    if (consent && layoutChange === 'permission') anchor = permissionAnchor;
+    else if (consent && (layoutChange === 'earlier-delivery' || layoutChange === 'delivery-load')) {
+      anchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus);
+    }
+    if (anchor && !preservesPreview) anchor.previewTop = null;
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
@@ -538,7 +569,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       }
     }
     if (!hasDeliveryControls) return;
-    deliverySection.hidden = !delivery.visible || !!consent && !consent.allowed();
+    deliverySection.hidden = sectionHidden;
     deliveryStatus.hidden = !delivery.message;
     deliveryMessage.textContent = delivery.message;
     for (const [name, control] of Object.entries(deliveryButtons)) {
@@ -552,11 +583,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
         state === 'initial' || state === 'reading' || !!consent && state !== 'stale';
     }
-    if (anchor) {
-      restorePreviewAnchor(doc, preview, anchor);
-      presentation?.layoutScrollSettled();
-    }
-    if (deliveryFocus) presentation.settle(transition, deliveryFocus, deliverySection.hidden);
+    if (anchor) restorePopupLayout(doc, preview, anchor);
+    if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
+    if (deliveryFocus) presentation.settle(transition, deliveryFocus, sectionHidden, layoutChange);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });

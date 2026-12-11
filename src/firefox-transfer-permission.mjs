@@ -101,6 +101,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   refresh();
   return {
     allowed: () => allowed,
+    feedback: status,
     dispose() {
       disposed = true;
       api.permissions?.onAdded?.removeListener(refresh);

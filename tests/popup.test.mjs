@@ -1437,8 +1437,8 @@ test('the owned Firefox permission return keeps its destination visible on later
   }
 });
 
-test('permission reveal stays owned through initial load or an earlier delivery result', async t => {
-  for (const timing of ['initial load', 'earlier delivery']) await t.test(timing, async subtest => {
+test('permission reveal survives initial load and delivery settlement for the same or earlier capture', async t => {
+  for (const timing of ['initial load', 'same capture', 'earlier delivery']) await t.test(timing, async subtest => {
     const pending = deferred(), removed = event();
     const off = {permissions: [], data_collection: []};
     let effective = timing === 'initial load' ? off : firefoxGrants, requests = 0;
@@ -1459,11 +1459,11 @@ test('permission reveal stays owned through initial load or an earlier delivery 
     read.getBoundingClientRect = () => ({top: 65 - popup.scroll.scrollTop, bottom: 109 - popup.scroll.scrollTop});
     preview.getBoundingClientRect = () => ({top: 720 - popup.scroll.scrollTop, bottom: 1320 - popup.scroll.scrollTop});
     let earlier;
-    if (timing === 'earlier delivery') {
+    if (timing !== 'initial load') {
       send.focus();
       earlier = popup.press('send');
       read.focus();
-      await popup.press('read');
+      if (timing === 'earlier delivery') await popup.press('read');
       effective = off;
       removed.emit();
       await flush();
@@ -1545,6 +1545,128 @@ test('passive permission removal preserves the active preview without scrolling 
     if (active) assert.equal(preview.getBoundingClientRect().top, before);
     else assert.equal(popup.scroll.scrollTop, scrollBefore);
     assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('a passive Firefox grant refresh recovers only focus that its delivery region hides', async t => {
+  const off = {permissions: [], data_collection: []};
+  for (const [action, result, movement] of [
+    ['send', off, 'none'], ['check', off, 'browser clears focus'], ['retry', off, 'none'],
+    ['send', firefoxGrants, 'none'], ['check', off, 'later focus'], ['check', off, 'later scroll'],
+    ['send', off, 'inactive'],
+  ]) await t.test(`${action}, ${result === off ? 'withdrawn' : 'unchanged'} grant, ${movement}`, async subtest => {
+    const removed = event(), readback = deferred();
+    subtest.after(() => readback.resolve(result));
+    let rereading = false;
+    const popup = await mountDeliveryPopup(subtest, {
+      send: message => deliveryState('UNCONFIRMED', {operationToken: message.operationToken, canCheck: true}),
+      check: message => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: message.operationToken,
+        canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
+    }, {firefoxPermission: {
+      async getAll() { return rereading ? readback.promise : firefoxGrants; },
+      async request() { assert.fail('recovering keyboard focus cannot request permission'); },
+      onRemoved: removed,
+    }});
+    popup.doc.documentElement.clientHeight = 389;
+    const [read, delivery, send, focus, preview] = ['read', 'delivery', 'send', action, 'preview'].map(id => popup.elements.get(id));
+    const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    if (action !== 'send') await popup.press('send');
+    if (action === 'retry') await popup.press('check');
+    read.focus();
+    popup.tab();
+    if (action === 'retry') popup.tab();
+    assert.equal(popup.doc.activeElement, focus);
+    if (movement === 'browser clears focus') {
+      popup.doc.body = {};
+      let hidden = delivery.hidden;
+      Object.defineProperty(delivery, 'hidden', {get: () => hidden, set(value) {
+        hidden = value;
+        if (value && popup.doc.activeElement === focus) popup.doc.activeElement = popup.doc.body;
+      }});
+    }
+    if (movement === 'inactive') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    }
+    rereading = true;
+    removed.emit();
+    assert.equal(delivery.hidden, true, 'unknown permission keeps delivery unavailable');
+    if (movement !== 'inactive') assert.equal(popup.doc.activeElement, read);
+    if (movement === 'later focus') pair.focus();
+    let previewTop;
+    if (movement === 'later scroll') {
+      popup.scroll.scrollTop = 67;
+      popup.view.dispatchEvent(new Event('scroll'));
+      previewTop = preview.getBoundingClientRect().top;
+    }
+    readback.resolve(result);
+    await flush();
+    popup.reveal();
+    assert.equal(delivery.hidden, result === off);
+    assert.match(feedback.textContent, result === off ? /Local delivery is off/ : /Local delivery is allowed/);
+    if (movement === 'inactive') assert.equal(popup.doc.activeElement, focus);
+    else if (movement === 'later focus') assert.equal(popup.doc.activeElement, pair);
+    else {
+      assert.equal(popup.doc.activeElement, read);
+      if (movement === 'later scroll') {
+        assert.equal(preview.getBoundingClientRect().top, previewTop);
+        assert.ok(read.getBoundingClientRect().top < 0, 'a newer scroll vetoes the optional reveal');
+      }
+      else containsAction(read, feedback, 389);
+      popup.tab();
+      assert.equal(popup.doc.activeElement, result === off ? allow : send);
+    }
+    assert.deepEqual(popup.calls, ['load', ...(action !== 'send' ? ['send'] : []), ...(action === 'retry' ? ['check'] : [])]);
+  });
+});
+
+test('late predecessor refusal keeps the surviving Check outcome and the Pair outline visible', async t => {
+  for (const control of ['check', 'pair']) await t.test(control, async subtest => {
+    const settlement = deferred();
+    subtest.after(() => settlement.resolve());
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true}),
+      async send() {
+        await settlement.promise;
+        return deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true});
+      },
+    }, {firefoxPermission: {
+      async getAll() { return firefoxGrants; },
+      async request() { assert.fail('presentation cannot request permission'); },
+    }});
+    popup.doc.documentElement.clientHeight = 389;
+    const [send, check, read, preview, title, result] = ['send', 'check', 'read', 'preview', 'title', 'delivery-status'].map(id => popup.elements.get(id));
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    send.focus();
+    const sending = popup.press('send');
+    read.focus();
+    popup.setTitle('New synthetic source after an earlier Send');
+    await popup.press('read');
+    await sending;
+    popup.tab();
+    if (control === 'pair') popup.tab();
+    popup.reveal();
+    const focused = control === 'check' ? check : pair;
+    const feedback = control === 'check' ? result : pair;
+    assert.equal(popup.doc.activeElement, focused);
+    if (control === 'check') popup.scroll.scrollTop += result.getBoundingClientRect().top;
+    else popup.scroll.scrollTop += pair.getBoundingClientRect().bottom + 7 - 389;
+    popup.view.dispatchEvent(new Event('scroll'));
+    const scrollBefore = popup.scroll.scrollTop;
+    containsAction(focused, feedback, 389);
+    settlement.resolve();
+    await flush();
+    popup.reveal();
+    assert.equal(popup.doc.activeElement, focused);
+    assert.match(result.textContent, /Check the previous send/);
+    assert.equal(title.textContent, 'New synthetic source after an earlier Send');
+    assert.deepEqual(popup.calls, ['load', 'send']);
+    containsAction(focused, feedback, 389);
+    if (control === 'pair') {
+      assert.notEqual(popup.scroll.scrollTop, scrollBefore);
+      assert.ok(preview.getBoundingClientRect().top >= 389);
+    }
   });
 });
 
