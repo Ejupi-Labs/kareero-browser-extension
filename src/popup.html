@@ -32,11 +32,12 @@
       <p class="note">Up to 1,000 characters are shown.</p>
     </section>
     <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
-      <p id="delivery-status" class="delivery-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
+      <p id="delivery-status" class="delivery-status" role="status" aria-label="Delivery result" aria-describedby="delivery-message" aria-live="polite" aria-atomic="true" tabindex="-1" hidden><span id="delivery-message"></span></p>
       <div class="delivery-actions">
-        <button id="send" type="button" aria-describedby="delivery-status" hidden>Send to Kareero</button>
-        <button id="check" class="secondary" type="button" aria-describedby="delivery-status" hidden>Check review status</button>
-        <button id="retry" type="button" aria-describedby="delivery-status" hidden>Retry send</button>
+        <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
+        <button id="check" class="secondary" type="button" aria-describedby="delivery-message" hidden>Check review status</button>
+        <button id="retry" type="button" aria-describedby="delivery-message" hidden>Retry send</button>
+        <button id="read-again" class="secondary" type="button" hidden>Read this listing again</button>
       </div>
     </section>
   </main>

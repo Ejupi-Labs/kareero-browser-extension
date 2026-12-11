@@ -1,4 +1,5 @@
 const dataTypes = ['browsingActivity', 'websiteContent'];
+const checkingPermission = 'Checking Firefox delivery permission. You can still read this listing.';
 
 async function readGrant(api) {
   try {
@@ -12,27 +13,33 @@ async function readGrant(api) {
 
 export async function hasFirefoxTransfer(api) { return await readGrant(api) === true; }
 
-export async function allowFirefoxTransfer(api, event) {
+async function requestTransferGrant(api, event, readAfterRejection = () => readGrant(api)) {
   if (event?.isTrusted !== true) return false;
   try {
     // Firefox needs the permission request inside the original user activation.
     const granted = await api.permissions.request({permissions: ['nativeMessaging'], data_collection: [...dataTypes]});
-    return granted === true && await hasFirefoxTransfer(api);
+    if (granted === true) return readGrant(api);
+    return granted === false ? false : null;
   } catch {
-    return false;
+    return readAfterRejection();
   }
 }
 
-export function mountFirefoxConsent(doc, api, changed) {
+export async function allowFirefoxTransfer(api, event) { return await requestTransferGrant(api, event) === true; }
+
+export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   const region = doc.createElement('section');
   region.setAttribute('aria-label', 'Local delivery permission');
   const explainer = doc.createElement('p');
+  explainer.id = 'local-delivery-disclosure';
   explainer.textContent = 'Send the reviewed title, employer if listed, excerpt, original URL, source, listing ID and read time to Kareero on this device. Firefox remembers your permission in this profile. The desktop host is registered for this OS user.';
   const button = doc.createElement('button');
+  button.id = 'allow-local-delivery';
   button.type = 'button';
   button.hidden = true;
   button.textContent = 'Allow local delivery';
   button.className = 'secondary';
+  button.setAttribute('aria-describedby', 'local-delivery-status local-delivery-disclosure');
   const details = doc.createElement('details');
   const summary = doc.createElement('summary');
   summary.textContent = 'Pair with the desktop';
@@ -40,44 +47,76 @@ export function mountFirefoxConsent(doc, api, changed) {
   setup.textContent = 'Use the Firefox pairing command from the matching Kareero desktop build under this OS account. The host can receive only from the Kareero Listing Inbox add-on. Pairing alone sends nothing.';
   details.append(summary, setup);
   const status = doc.createElement('p');
+  status.id = 'local-delivery-status';
   status.setAttribute('role', 'status');
-  region.append(explainer, details, button, status);
-  doc.getElementById('delivery').before(region);
-  let allowed = false, revision = 0, disposed = false;
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
+  region.append(button, status);
+  const disclosure = doc.createElement('div');
+  disclosure.className = 'local-delivery-disclosure';
+  disclosure.append(details, explainer);
+  const preview = doc.getElementById('preview');
+  const delivery = doc.getElementById('delivery');
+  // Firefox may clip the toolbar outside the extension document's viewport.
+  // Keep the action and status ahead of all variable-length reading content.
+  preview.parentElement.classList.add('firefox-listing-inbox');
+  preview.before(region, delivery, disclosure);
+  let allowed = false, revision = 0, disposed = false, promptPosition = null;
   const supported = typeof api.permissions?.getAll === 'function' && typeof api.permissions?.request === 'function';
   const settle = (result, ticket, message = '') => {
     if (disposed || ticket !== revision) return;
-    const hadFocus = doc.activeElement === button;
+    const hadFocus = doc.activeElement === button && doc.hasFocus?.() !== false;
+    const reveal = hadFocus && (promptPosition ? presentation.owns?.(promptPosition) : presentation.ownsFocused?.(button));
+    promptPosition = null;
+    presentation.beforeChange?.();
     allowed = result === true;
     button.hidden = allowed || result === null || !supported;
     button.disabled = false;
-    status.textContent = allowed ? 'Local delivery is allowed. Choose Send when your preview is ready.'
-      : result === null || !supported ? 'Firefox delivery permission is unavailable. You can still read this listing.'
-      : message || 'You can read and preview without local delivery.';
+    status.textContent = allowed ? 'Local delivery is allowed.'
+      : result === null || !supported ? 'Firefox delivery permission is unavailable. Reopen this popup to check again.'
+      : message || 'Local delivery is off. You can read and preview. Choose Allow local delivery to send a reviewed listing.';
     changed();
     if (hadFocus && button.hidden) {
       const send = doc.getElementById('send');
-      (send && !send.hidden && !send.closest('[hidden]') ? send : doc.getElementById('read')).focus();
+      const canSend = allowed && send && !send.hidden && !send.closest('[hidden]') &&
+        !send.disabled && send.getAttribute('aria-disabled') !== 'true';
+      const target = canSend ? send : doc.getElementById('read');
+      if (presentation.returned) presentation.returned(target, status, reveal);
+      else target.focus();
     }
   };
   const refresh = () => {
     const ticket = ++revision;
+    presentation.beforeChange?.();
     allowed = false;
+    if (supported) status.textContent = checkingPermission;
     changed();
     void readGrant(api).then(value => settle(value, ticket));
   };
   button.addEventListener('click', event => {
     if (!event.isTrusted || !supported || button.disabled) return;
     const ticket = ++revision;
-    const result = allowFirefoxTransfer(api, event);
+    promptPosition = presentation.started?.(button);
+    const result = requestTransferGrant(api, event, async () => {
+      // Let the click disable Allow even when the request throws synchronously.
+      await Promise.resolve();
+      if (disposed || ticket !== revision) return null;
+      presentation.beforeChange?.();
+      status.textContent = checkingPermission;
+      changed();
+      return readGrant(api);
+    });
     button.disabled = true;
-    void result.then(value => settle(value, ticket, 'Local delivery was not enabled. Your preview stays available.'));
+    void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
   });
   api.permissions?.onAdded?.addListener(refresh);
   api.permissions?.onRemoved?.addListener(refresh);
   refresh();
   return {
     allowed: () => allowed,
+    feedback: status,
+    allow: button,
+    pair: summary,
     dispose() {
       disposed = true;
       api.permissions?.onAdded?.removeListener(refresh);

@@ -45,23 +45,27 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   const nodes = [];
   const node = tag => {
     const listeners = new Map();
+    const attributes = new Map();
     const element = {
-      tag, addEventListener: (key, fn) => listeners.set(key, fn), append() {}, before() {}, setAttribute() {},
+      tag, addEventListener: (key, fn) => listeners.set(key, fn), append() {}, before() {},
+      setAttribute: (key, value) => attributes.set(key, value), getAttribute: key => attributes.get(key),
       activate() { listeners.get('click')?.({isTrusted: true}); }, focus() { doc.activeElement = element; },
       closest: () => null,
     };
     nodes.push(element);
     return element;
   };
-  const controls = new Map(['read','send','delivery'].map(id => [id, node(id)]));
-  const doc = {getElementById: id => controls.get(id), createElement: node, activeElement: null};
+  const controls = new Map(['read','send','delivery','delivery-status','preview'].map(id => [id, node(id)]));
+  controls.get('preview').parentElement = {classList: new Set()};
+  const doc = {getElementById: id => controls.get(id), createElement: node, activeElement: null,
+    focused: true, hasFocus() { return this.focused; }};
   let effective = {}, accept = false, requests = 0;
   const permissions = {
     getAll: async () => effective, onAdded: event(), onRemoved: event(),
     async request() { requests++; if (accept) effective = grant(); return accept; },
   };
   const consent = mountFirefoxConsent(doc, {permissions}, () => {});
-  const setup = nodes.find(n => n.tag === 'button'), status = nodes.at(-1);
+  const setup = nodes.find(n => n.tag === 'button'), status = nodes.find(n => n.id === 'local-delivery-status');
   await flush();
   assert.equal(requests, 0);
   assert.equal(consent.allowed(), false);
@@ -74,6 +78,9 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   setup.activate();
   await flush();
   assert.match(status.textContent, /preview stays available/i);
+  assert.match(status.textContent, /local delivery is off/i);
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
   assert.equal(doc.activeElement, setup);
   accept = true;
   setup.activate();
@@ -88,4 +95,54 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   assert.equal(setup.hidden, false);
   assert.equal(requests, 2);
   consent.dispose();
+
+  const reopened = mountFirefoxConsent(doc, {permissions}, () => {});
+  const reopenedStatus = nodes.filter(n => n.id === 'local-delivery-status').at(-1);
+  const reopenedAllow = nodes.filter(n => n.tag === 'button').at(-1);
+  await flush();
+  assert.match(reopenedStatus.textContent, /local delivery is off/i);
+  assert.match(reopenedStatus.textContent, /allow local delivery/i);
+  assert.equal(requests, 2);
+  reopenedAllow.focus();
+  doc.focused = false;
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), true);
+  assert.equal(doc.activeElement, reopenedAllow, 'a stale active element does not establish popup focus');
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  doc.focused = true;
+  reopenedAllow.focus();
+  controls.get('send').setAttribute('aria-disabled', 'true');
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(doc.activeElement, controls.get('read'), 'a visible but ineligible Send is not a grant fallback');
+  assert.equal(requests, 4);
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  permissions.request = async () => { requests++; effective = null; return true; };
+  reopenedAllow.focus();
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), false);
+  assert.equal(doc.activeElement, controls.get('read'));
+  assert.match(reopenedStatus.textContent, /Firefox delivery permission is unavailable/);
+  assert.equal(requests, 5);
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  permissions.request = async () => { requests++; };
+  reopenedAllow.focus();
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), false);
+  assert.equal(doc.activeElement, controls.get('read'));
+  assert.match(reopenedStatus.textContent, /Firefox delivery permission is unavailable/);
+  assert.equal(requests, 6);
+  reopened.dispose();
 });

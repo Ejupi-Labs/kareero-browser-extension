@@ -93,11 +93,12 @@ function deliveryCopy(state, checked, previous) {
 export function createController({api, view, delivery = null, timeoutMs = 8000, now = () => new Date(), makeOperationId = () => globalThis.crypto.randomUUID()}) {
   let generation = 0, disposed = false, busy = false, context = null, observation = null, capture = null, readState = 'initial';
   let client = null, deliveryReady = false, deliveryBusy = null, deliveryState = null, deliveryChecked = false, attemptCapture = null, attemptToken = null, deliverySequence = 0, priorReceipt = false;
+  let deliveryGeneration = 0;
   let predecessor = null;
   const issuedOperations = new Set();
   const listeners = [];
   const listen = (event, handler) => { if (event?.addListener) { event.addListener(handler); listeners.push([event, handler]); } };
-  const render = () => {
+  const render = (presentation = null, layoutChange = null) => {
     if (disposed) return;
     const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
     const previous = history && (!attemptCapture || capture !== attemptCapture);
@@ -107,12 +108,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       : deliveryCopy(deliveryState, deliveryChecked, previous);
     if (priorReceipt && !deliveryState?.received) deliveryMessage = `An earlier send reached Kareero on this device. ${deliveryMessage}`.trim();
     const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
-    const send = !!capture && !!deliveryState?.canSend && deliveryReady && (!attemptCapture || capture !== attemptCapture) || deliveryBusy === 'send' || previousCheck;
+    const sending = deliveryBusy === 'send';
+    const send = !!capture && !!deliveryState?.canSend && deliveryReady && (!attemptCapture || capture !== attemptCapture) || sending || previousCheck;
     const check = (!!deliveryState?.canCheck || !!attemptToken && deliveryState?.outcome === 'UNCONFIRMED') && deliveryReady || deliveryBusy === 'check';
     const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
     view.render({state: readState, message: messages[readState], observation,
       delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
-        send, check, retry, sendDisabled: previousCheck, busy: deliveryBusy}});
+        send, check, retry, sendDisabled: previousCheck, earlierActionPending: !!deliveryBusy && deliveryGeneration !== generation,
+        busy: deliveryBusy}}, presentation, layoutChange);
   };
   const paint = (state, data = null) => { if (!disposed) { readState = state; observation = data; render(); } };
   const invalidate = () => {
@@ -135,7 +138,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       client = result.value?.client ?? null;
       deliveryState = result.value?.state ?? {...safeDelivery(), outcome: 'UNAVAILABLE'};
       priorReceipt ||= deliveryState.priorReceived;
-      attemptToken = deliveryState.operationToken; deliveryReady = true; render();
+      attemptToken = deliveryState.operationToken; deliveryReady = true; render(null, 'delivery-load');
     });
   }
 
@@ -218,13 +221,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }
     const expectedOperation = attemptToken;
     const token = ++deliverySequence, readToken = generation;
-    deliveryBusy = kind;
+    deliveryBusy = kind; deliveryGeneration = readToken;
     if (kind === 'send') { if (state.received) priorReceipt = true; attemptCapture = current; deliveryState = safeDelivery(); deliveryChecked = false; }
     if (kind === 'retry') { deliveryState = {...safeDelivery(), canCheck: state.canCheck}; deliveryChecked = false; }
     // Starting a new check supersedes the earlier current-slot observation and
     // any retry grant, even if this check later times out or is superseded.
     if (kind === 'check') { deliveryState = {...state, outcome: state.received ? 'RECORDED_FOR_THIS_SEND' : 'UNCONFIRMED', currentSlot: null, canRetry: false, canSend: false, retryToken: null}; deliveryChecked = false; }
     render();
+    const presentation = view.deliveryStarted?.(kind);
     const pending = Promise.resolve().then(() => kind === 'check' ? client.check(expectedOperation) : kind === 'retry' ? client.retry(current, state.retryToken) : client.send(current, expectedOperation)).catch(() => null);
     const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
       && next?.operationToken === predecessor.token
@@ -235,18 +239,23 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       priorReceipt ||= next.priorReceived;
       deliveryState = {...next, currentSlot: null, canSend: false, canRetry: false, retryToken: null}; deliveryChecked = false;
       if (next.outcome === 'STALE_PREVIEW' && capture === saved.capture && generation === saved.generation) {
-        generation++; busy = false; context = null; capture = null; observation = null; paint('stale');
+        generation++; busy = false; context = null; capture = null; observation = null; readState = 'stale';
       }
     };
     const settle = result => {
       if (disposed || token !== deliverySequence) return;
       deliveryBusy = null;
+      const newerView = generation !== readToken;
+      const currentPresentation = newerView ? null : presentation;
       const next = normalizedDelivery(result, kind === 'check');
-      if (kind === 'check' && predecessorResult(next)) { restorePredecessor(next); render(); return; }
-      if (kind === 'check' && readToken !== generation) { render(); return; }
+      const layoutChange = newerView ? 'earlier-delivery' : 'delivery-settlement';
+      if (kind === 'check' && predecessorResult(next)) { restorePredecessor(next); render(currentPresentation, layoutChange); return; }
+      if (kind === 'check' && newerView) { render(null, layoutChange); return; }
       const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
       const previousCheck = kind === 'send' && next?.outcome === 'PREVIOUS_CHECK_REQUIRED' && previousToken !== null && next.operationToken === previousToken;
-      if (!next || (next.outcome === 'PREVIOUS_CHECK_REQUIRED' && !previousCheck) || (!stalePrevious && !previousCheck && next.operationToken !== expectedOperation)) {
+      const correlated = !!next && (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck)
+        && (stalePrevious || previousCheck || next.operationToken === expectedOperation);
+      if (!correlated) {
         deliveryState = safeDelivery(!!deliveryState?.received, !!deliveryState?.canCheck, deliveryState?.operationToken ?? null);
         if (kind === 'check') deliveryChecked = true;
       } else {
@@ -256,24 +265,26 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
         if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
         deliveryState = next; deliveryChecked = kind === 'check';
         if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
-          generation++; busy = false; context = null; capture = null; observation = null; paint('stale');
+          generation++; busy = false; context = null; capture = null; observation = null; readState = 'stale';
         }
       }
-      render();
+      render(currentPresentation, layoutChange);
     };
     const result = await boundedDelivery(pending, timeoutMs);
     if (disposed || token !== deliverySequence) return;
     if (result.timedOut) {
       deliveryBusy = null;
       if (kind === 'check') deliveryChecked = true;
-      render();
+      if (generation === readToken) render(presentation, 'delivery-settlement');
+      else render(null, 'earlier-delivery');
       // Only a correlated Send reply may settle late. A timed-out STATUS can
       // never publish its slot snapshot or retry grant into this view.
       if (kind !== 'check') void pending.then(value => {
         if (kind === 'send' && !disposed && token !== deliverySequence) {
           const next = normalizedDelivery(value);
           if (predecessorResult(next)) {
-            deliverySequence++; deliveryBusy = null; restorePredecessor(next); render();
+            deliverySequence++; deliveryBusy = null; restorePredecessor(next);
+            render(null, generation !== readToken ? 'earlier-delivery' : 'delivery-settlement');
           }
           return;
         }
@@ -283,13 +294,253 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }
     settle(result.value);
   }
-  function dispose() { disposed = true; generation++; deliverySequence++; busy = false; context = null; capture = null; observation = null; for (const [event, handler] of listeners) event.removeListener(handler); }
-  return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'), refresh: render, dispose};
+  function dispose() {
+    if (disposed) return;
+    disposed = true; generation++; deliverySequence++; busy = false; context = null; capture = null; observation = null;
+    for (const [event, handler] of listeners) event.removeListener(handler);
+    view.dispose?.();
+  }
+  return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'),
+    refreshPermission: () => render(null, 'permission'), dispose};
+}
+
+function outlineExtent(doc, element) {
+  const style = doc.defaultView.getComputedStyle(element);
+  return Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
+}
+
+function focusBounds(doc, focus, status) {
+  const rect = focus.getBoundingClientRect();
+  const outline = outlineExtent(doc, focus);
+  const action = {top: rect.top - outline, bottom: rect.bottom + outline};
+  if (!status?.textContent || status.hidden) return action;
+  const feedback = status.getBoundingClientRect();
+  const top = Math.min(action.top, feedback.top), bottom = Math.max(action.bottom, feedback.bottom);
+  return bottom - top <= doc.documentElement.clientHeight ? {top, bottom} : action;
+}
+
+function revealDeliveryResult(doc, focus, status) {
+  const viewport = doc.documentElement?.clientHeight;
+  const scroller = doc.scrollingElement;
+  if (!viewport || !scroller || !focus.getBoundingClientRect) return;
+  const {top, bottom} = focusBounds(doc, focus, status);
+  if (top < 0) scroller.scrollTop += Math.floor(top);
+  else if (bottom > viewport) scroller.scrollTop += Math.ceil(bottom - viewport);
+}
+
+function fitsViewport(doc, bounds) {
+  return bounds.bottom > bounds.top && bounds.top >= 0 && bounds.bottom <= doc.documentElement?.clientHeight;
+}
+
+function capturePopupLayout(doc, preview, check, status) {
+  const viewport = doc.documentElement?.clientHeight;
+  if (!viewport || !doc.scrollingElement || doc.hasFocus?.() === false) return null;
+  const previewBounds = !preview.hidden && preview.getBoundingClientRect?.();
+  const previewTop = previewBounds && previewBounds.bottom > Math.max(0, previewBounds.top) &&
+    previewBounds.top < viewport ? previewBounds.top : null;
+  // A toolbar action can be fully visible even when the preview is offscreen.
+  let control = null;
+  let feedback = null;
+  const focused = doc.activeElement;
+  if (focused && focused !== doc.body && focused !== doc.documentElement && !preview.contains?.(focused) && focused.getBoundingClientRect) {
+    const bounds = focused.getBoundingClientRect();
+    if (bounds.bottom > bounds.top && fitsViewport(doc, focusBounds(doc, focused))) {
+      control = focused;
+      if (focused === check && !status.hidden && fitsViewport(doc, status.getBoundingClientRect())) feedback = status;
+    }
+  }
+  return previewTop !== null || control ? {previewTop, control, feedback} : null;
+}
+
+function restorePopupLayout(doc, preview, anchor) {
+  const scroller = doc.scrollingElement;
+  let movement = anchor.previewTop === null ? 0 : preview.getBoundingClientRect().top - anchor.previewTop;
+  if (anchor.control && doc.activeElement === anchor.control && !anchor.control.closest?.('[hidden]')) {
+    const {top, bottom} = focusBounds(doc, anchor.control, anchor.feedback);
+    const minimum = bottom - doc.documentElement.clientHeight;
+    if (minimum <= top && movement < minimum) movement = Math.ceil(minimum);
+    else if (minimum <= top && movement > top) movement = Math.floor(top);
+  }
+  if (movement) scroller.scrollTop += movement;
+}
+
+function mountDeliveryPresentation(doc, controls, status, read, readStatus, consent) {
+  const win = doc.defaultView;
+  const actions = Object.values(controls);
+  const pair = consent?.pair, allow = consent?.allow;
+  const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
+  let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
+  let tab = null, tabExpiry = null, pairWasVisible = false;
+  const rememberPairVisibility = () => {
+    pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
+      fitsViewport(doc, focusBounds(doc, pair));
+  };
+  const readScroll = () => {
+    const position = doc.scrollingElement?.scrollTop;
+    if (scrollTop !== position) {
+      scrollTop = position;
+      interaction++;
+      rememberPairVisibility();
+    }
+  };
+  const snapshot = (element, feedback = element === read ? readStatus : status, permission = false) =>
+    ({element, interaction, feedback, permission});
+  const moveFocus = (target, feedback, permission) => {
+    target.focus({preventScroll: true});
+    scrollTop = doc.scrollingElement?.scrollTop;
+    return snapshot(target, feedback, permission);
+  };
+  const owns = position => {
+    readScroll();
+    return position && position.interaction === interaction &&
+      doc.activeElement === position.element && doc.hasFocus?.() !== false;
+  };
+  const clear = () => {
+    current = null;
+    if (frame !== null) { win.cancelAnimationFrame(frame); frame = null; }
+  };
+  const schedule = position => {
+    if (!owns(position) || !win.requestAnimationFrame || frame !== null) return;
+    frame = win.requestAnimationFrame(() => {
+      frame = null;
+      if (current !== position || !owns(position)) return;
+      const target = position.element;
+      if (target.hidden || target.closest?.('[hidden]')) return;
+      revealDeliveryResult(doc, target, position.feedback);
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    });
+  };
+  const forgetTab = () => {
+    tab = null;
+    if (tabExpiry !== null) { win.clearTimeout(tabExpiry); tabExpiry = null; }
+  };
+  const keyDown = event => {
+    forgetTab();
+    if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
+    tab = {event, from: doc.activeElement};
+    // Native sequential focus can follow key dispatch, but a later task must
+    // not use this key to explain an unrelated focus restoration.
+    tabExpiry = win.setTimeout(forgetTab, 0);
+  };
+  const keyUp = event => { if (event.key === 'Tab') forgetTab(); };
+  const focusChanged = event => {
+    const target = doc.activeElement;
+    const navigated = tab && !tab.event.defaultPrevented && event.isTrusted &&
+      event.target === target && target !== tab.from && doc.hasFocus?.();
+    forgetTab();
+    interaction++;
+    scrollTop = doc.scrollingElement?.scrollTop;
+    rememberPairVisibility();
+    clear();
+    if (navigated && (actions.includes(target) || target === allow || target === pair)) {
+      current = snapshot(target, target === pair ? null : target === allow ? consent.feedback : status);
+      schedule(current);
+    }
+  };
+  const resize = () => {
+    readScroll();
+    // A disclosure that fit before resize can need a reveal without a new Tab.
+    if (pairWasVisible && doc.activeElement === pair) {
+      clear();
+      current = snapshot(pair, null);
+    }
+    schedule(current);
+  };
+  const blur = () => { interaction++; pairWasVisible = false; forgetTab(); clear(); };
+  doc.addEventListener?.('keydown', keyDown, true);
+  doc.addEventListener?.('keyup', keyUp, true);
+  doc.addEventListener?.('pointerdown', forgetTab, true);
+  doc.addEventListener?.('focusin', focusChanged);
+  win.addEventListener('blur', blur);
+  win.addEventListener('scroll', readScroll, {passive: true});
+  win.addEventListener('resize', resize);
+  return {
+    started(kind) {
+      readScroll();
+      const element = controls[kind];
+      current = doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
+      schedule(current);
+      // The action still owns its settlement if focus initially stayed elsewhere.
+      return {position: current};
+    },
+    beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
+      let focus = null;
+      const target = doc.activeElement;
+      const retainPermission = current?.permission && !!layoutChange;
+      const retainAction = (transition || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement') &&
+        actions.includes(current?.element);
+      const retainDisclosure = layoutChange && current && (current.element === pair || current.element === allow);
+      if (permissionFeedback && doc.hasFocus?.() !== false &&
+          (actions.includes(target) || target === status || target === readAgain)) {
+        const reveal = owns(current);
+        focus = {...snapshot(target, permissionFeedback, true), permissionLoss: true, reveal};
+      } else if (owns(transition?.position)) focus = transition.position;
+      else if ((retainAction || retainPermission || retainDisclosure) && owns(current)) focus = current;
+      forgetTab();
+      clear();
+      return focus;
+    },
+    settle(transition, focus, sectionHidden, layoutChange) {
+      const target = focus.element;
+      if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
+      if (focus.permissionLoss) {
+        if (focus.reveal) {
+          current = moveFocus(read, focus.feedback, true);
+          schedule(current);
+        } else read.focus({preventScroll: true});
+        return;
+      }
+      current = focus;
+      const unavailable = target !== read && target !== allow && target !== pair && (sectionHidden || !usable(target));
+      if (unavailable) {
+        const next = sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
+        // A timeout may be followed by a late settlement for this action.
+        current = moveFocus(next);
+        if (transition) transition.position = current;
+      }
+      // Even if focus survives, the new result can wrap after a resize frame ran.
+      if (transition || focus.permission || unavailable || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
+          layoutChange && (target === allow || target === pair)) schedule(current);
+    },
+    layoutScrollSettled() {
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    },
+    permissionStarted(target) {
+      readScroll();
+      return doc.activeElement === target && doc.hasFocus?.() !== false ? snapshot(target) : null;
+    },
+    ownsPermission: owns,
+    ownsFocused(target) { return current?.element === target && owns(current); },
+    permissionReturned(target, feedback, reveal) {
+      if (reveal) {
+        current = moveFocus(target, feedback, true);
+        schedule(current);
+      } else {
+        target.focus({preventScroll: true});
+      }
+    },
+    dispose() {
+      forgetTab();
+      clear();
+      doc.removeEventListener?.('keydown', keyDown, true);
+      doc.removeEventListener?.('keyup', keyUp, true);
+      doc.removeEventListener?.('pointerdown', forgetTab, true);
+      doc.removeEventListener?.('focusin', focusChanged);
+      win.removeEventListener?.('blur', blur);
+      win.removeEventListener?.('scroll', readScroll);
+      win.removeEventListener?.('resize', resize);
+    },
+  };
 }
 
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
+  const deliveryMessage = doc.getElementById('delivery-message');
+  const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
   let enabled = false;
@@ -297,43 +548,84 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const manifest = api.runtime?.getManifest?.();
     enabled = Array.isArray(manifest?.permissions) && manifest.permissions.includes('nativeMessaging') && manifest.background?.service_worker === 'listing-delivery-background.mjs';
   } catch { enabled = false; }
-  let controller;
-  const consent = firefoxConsent?.(doc, api, () => controller?.refresh());
+  let controller, presentation, permissionAnchor;
+  const consent = firefoxConsent?.(doc, api, () => controller?.refreshPermission(), {
+    beforeChange() { permissionAnchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus); },
+    started: target => presentation?.permissionStarted(target),
+    owns: position => presentation?.ownsPermission(position),
+    ownsFocused: target => presentation?.ownsFocused(target),
+    returned(target, feedback, reveal) {
+      if (presentation) presentation.permissionReturned(target, feedback, reveal);
+      else target.focus({preventScroll: true});
+    },
+  });
   const deliveryClient = enabled || consent
     ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api, !!consent)) : null;
-  const view = {render({state, message, observation, delivery}) {
+  const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
+  presentation = deliveryClient && hasDeliveryControls
+    ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
+  let displayedObservation;
+  const view = {deliveryStarted: presentation?.started, dispose() {
+    consent?.dispose();
+    presentation?.dispose();
+  }, render({state, message, observation, delivery}, transition, layoutChange) {
+    const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
+    const permissionHidesDelivery = layoutChange === 'permission' && sectionHidden && !deliverySection?.hidden;
+    const deliveryFocus = presentation?.beforeRender(transition, layoutChange, permissionHidesDelivery ? consent?.feedback : null, readAgain);
+    const preservesPreview = observation && observation === displayedObservation;
+    let anchor = null;
+    if (consent && layoutChange === 'permission') anchor = permissionAnchor;
+    else if (consent && (layoutChange === 'earlier-delivery' || layoutChange === 'delivery-load' ||
+        layoutChange === 'delivery-settlement' && doc.activeElement === consent.pair)) {
+      anchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus);
+    }
+    if (anchor && !preservesPreview) anchor.previewTop = null;
+    permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
-    preview.hidden = !observation;
-    if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
-    else {
-      fields.title.textContent = observation.title;
-      fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-      fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
-      fields.url.textContent = observation.source.originalUrl;
-      fields.time.textContent = `${observation.observedAt} (UTC)`;
-      fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+    if (observation !== displayedObservation) {
+      displayedObservation = observation;
+      preview.hidden = !observation;
+      if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
+      else {
+        fields.title.textContent = observation.title;
+        fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
+        fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        fields.url.textContent = observation.source.originalUrl;
+        fields.time.textContent = `${observation.observedAt} (UTC)`;
+        fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+      }
     }
-    if (!deliverySection || !deliveryStatus || Object.values(deliveryButtons).some(value => !value)) return;
-    const focused = doc.activeElement;
-    deliverySection.hidden = !delivery.visible || !!consent && !consent.allowed();
-    deliveryStatus.textContent = delivery.message;
+    if (!hasDeliveryControls) return;
+    deliverySection.hidden = sectionHidden;
+    deliveryStatus.hidden = !delivery.message;
+    deliveryMessage.textContent = delivery.message;
     for (const [name, control] of Object.entries(deliveryButtons)) {
       control.hidden = !delivery[name];
       control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
+      // Earlier pending actions can stay visible while the newer preview is read.
+      control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
-    if (Object.values(deliveryButtons).includes(focused) && (deliverySection.hidden || focused.hidden)) {
-      const next = deliverySection.hidden ? button
-        : Object.values(deliveryButtons).find(control => !control.hidden) ?? (delivery.message ? deliveryStatus : button);
-      next.focus?.();
+    if (readAgain) {
+      // Firefox already has Pair after the result. A stale preview needs Read first.
+      readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
+        state === 'initial' || state === 'reading' || !!consent && state !== 'stale';
     }
+    if (anchor) restorePopupLayout(doc, preview, anchor);
+    if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
+    if (deliveryFocus) presentation.settle(transition, deliveryFocus, sectionHidden, layoutChange);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
+  readAgain?.addEventListener('click', event => {
+    if (!event.isTrusted || readAgain.hidden) return;
+    if (doc.activeElement === readAgain && doc.hasFocus?.() !== false) button.focus();
+    return controller.read();
+  });
   for (const [name, control] of Object.entries(deliveryButtons)) control?.addEventListener('click', event => {
     if (event.isTrusted && (!consent || consent.allowed())) return controller[name]();
   });
-  doc.defaultView.addEventListener('pagehide', () => { consent?.dispose(); controller.dispose(); }, {once: true});
+  doc.defaultView.addEventListener('pagehide', controller.dispose, {once: true});
   return controller;
 }
 
