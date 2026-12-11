@@ -1592,6 +1592,7 @@ test('a passive Firefox grant refresh recovers only focus that its delivery regi
     rereading = true;
     removed.emit();
     assert.equal(delivery.hidden, true, 'unknown permission keeps delivery unavailable');
+    assert.match(feedback.textContent, /Checking Firefox delivery permission/);
     if (movement !== 'inactive') assert.equal(popup.doc.activeElement, read);
     if (movement === 'later focus') pair.focus();
     let previewTop;
@@ -1621,8 +1622,105 @@ test('a passive Firefox grant refresh recovers only focus that its delivery regi
   });
 });
 
+test('passive permission loss preserves earlier deliberate scroll but a fresh Allow Tab can own its fallback', async t => {
+  for (const priorFocus of ['Check with later scroll', 'Allow reached after scroll']) await t.test(priorFocus, async subtest => {
+    const removed = event(), readback = deferred(), off = {permissions: [], data_collection: []};
+    subtest.after(() => readback.resolve(null));
+    const focusedAllow = priorFocus === 'Allow reached after scroll';
+    let rereading = false;
+    const popup = await mountDeliveryPopup(subtest, {
+      send: message => deliveryState('UNCONFIRMED', {operationToken: message.operationToken, canCheck: true}),
+    }, {readInitially: !focusedAllow, firefoxPermission: {
+      async getAll() { return rereading ? readback.promise : focusedAllow ? off : firefoxGrants; },
+      async request() { assert.fail('passive grant refresh must not request permission'); },
+      onRemoved: removed,
+    }});
+    const height = focusedAllow ? 315 : 389;
+    popup.doc.documentElement.clientHeight = height;
+    const [read, check] = ['read', 'check'].map(id => popup.elements.get(id));
+    const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+    if (!focusedAllow) await popup.press('send');
+    read.focus();
+    if (!focusedAllow) {
+      popup.tab();
+      popup.reveal();
+    }
+    popup.scroll.scrollTop = focusedAllow ? 70 : 90;
+    popup.view.dispatchEvent(new Event('scroll'));
+    if (focusedAllow) {
+      popup.tab();
+      popup.reveal();
+      containsAction(allow, feedback, height);
+    }
+    assert.equal(popup.doc.activeElement, focusedAllow ? allow : check);
+    assert.ok(read.getBoundingClientRect().top < 0);
+    rereading = true;
+    removed.emit();
+    assert.match(feedback.textContent, /Checking Firefox delivery permission/);
+    assert.equal(popup.doc.activeElement, focusedAllow ? allow : read);
+    const settledLayoutScroll = popup.scroll.scrollTop;
+    popup.reveal();
+    assert.equal(popup.scroll.scrollTop, settledLayoutScroll);
+    readback.resolve(null);
+    await flush();
+    popup.reveal();
+    assert.equal(popup.doc.activeElement, read);
+    assert.match(feedback.textContent, /permission is unavailable/);
+    if (focusedAllow) containsAction(read, feedback, height);
+    else assert.ok(read.getBoundingClientRect().top < 0, 'later reading scroll still vetoes revealing Read');
+    assert.deepEqual(popup.calls, focusedAllow ? ['load'] : ['load', 'send']);
+  });
+});
+
+test('same-capture predecessor refusal keeps the superseded Check and its guidance visible', async t => {
+  const pendingSend = deferred(), pendingCheck = deferred();
+  t.after(() => { pendingSend.resolve(); pendingCheck.resolve(); });
+  const popup = await mountDeliveryPopup(t, {
+    load: () => deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canSend: true, canCheck: true}),
+    async send() {
+      await pendingSend.promise;
+      return deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true});
+    },
+    async check(message) {
+      await pendingCheck.promise;
+      return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: message.operationToken,
+        canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+    },
+  }, {firefoxPermission: {
+    async getAll() { return firefoxGrants; },
+    async request() { assert.fail('presentation cannot request permission'); },
+  }});
+  const height = 315;
+  popup.doc.documentElement.clientHeight = height;
+  const [send, check, read, result, retry] = ['send', 'check', 'read', 'delivery-status', 'retry'].map(id => popup.elements.get(id));
+  send.focus();
+  await popup.press('send');
+  read.focus();
+  popup.tab();
+  assert.equal(popup.doc.activeElement, check);
+  const checking = popup.press('check');
+  await flush();
+  popup.reveal();
+  assert.equal(check.getAttribute('aria-disabled'), 'true');
+  assert.equal(send.hidden, true);
+  containsAction(check, result, height);
+  pendingSend.resolve();
+  await flush();
+  popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.equal(check.getAttribute('aria-disabled'), 'false');
+  assert.equal(send.getAttribute('aria-disabled'), 'true');
+  assert.match(result.textContent, /Check the previous send/);
+  containsAction(check, result, height);
+  pendingCheck.resolve();
+  await checking;
+  assert.match(result.textContent, /Check the previous send/);
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
 test('late predecessor refusal keeps the surviving Check outcome and the Pair outline visible', async t => {
-  for (const control of ['check', 'pair']) await t.test(control, async subtest => {
+  for (const [control, capture] of [['check', 'newer'], ['pair', 'newer'], ['pair', 'same']]) await t.test(`${control} on the ${capture} capture`, async subtest => {
     const settlement = deferred();
     subtest.after(() => settlement.resolve());
     const popup = await mountDeliveryPopup(subtest, {
@@ -1641,8 +1739,10 @@ test('late predecessor refusal keeps the surviving Check outcome and the Pair ou
     send.focus();
     const sending = popup.press('send');
     read.focus();
-    popup.setTitle('New synthetic source after an earlier Send');
-    await popup.press('read');
+    if (capture === 'newer') {
+      popup.setTitle('New synthetic source after an earlier Send');
+      await popup.press('read');
+    }
     await sending;
     popup.tab();
     if (control === 'pair') popup.tab();
@@ -1660,7 +1760,7 @@ test('late predecessor refusal keeps the surviving Check outcome and the Pair ou
     popup.reveal();
     assert.equal(popup.doc.activeElement, focused);
     assert.match(result.textContent, /Check the previous send/);
-    assert.equal(title.textContent, 'New synthetic source after an earlier Send');
+    assert.equal(title.textContent, capture === 'newer' ? 'New synthetic source after an earlier Send' : observation.title);
     assert.deepEqual(popup.calls, ['load', 'send']);
     containsAction(focused, feedback, 389);
     if (control === 'pair') {

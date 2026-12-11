@@ -12,16 +12,19 @@ async function readGrant(api) {
 
 export async function hasFirefoxTransfer(api) { return await readGrant(api) === true; }
 
-export async function allowFirefoxTransfer(api, event) {
+async function requestTransferGrant(api, event) {
   if (event?.isTrusted !== true) return false;
   try {
     // Firefox needs the permission request inside the original user activation.
     const granted = await api.permissions.request({permissions: ['nativeMessaging'], data_collection: [...dataTypes]});
-    return granted === true && await hasFirefoxTransfer(api);
+    if (granted === true) return readGrant(api);
+    return granted === false ? false : null;
   } catch {
-    return false;
+    return null;
   }
 }
+
+export async function allowFirefoxTransfer(api, event) { return await requestTransferGrant(api, event) === true; }
 
 export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   const region = doc.createElement('section');
@@ -62,7 +65,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   const settle = (result, ticket, message = '') => {
     if (disposed || ticket !== revision) return;
     const hadFocus = doc.activeElement === button && doc.hasFocus?.() !== false;
-    const reveal = hadFocus && presentation.owns?.(promptPosition);
+    const reveal = hadFocus && (promptPosition ? presentation.owns?.(promptPosition) : presentation.ownsFocused?.(button));
     promptPosition = null;
     presentation.beforeChange?.();
     allowed = result === true;
@@ -85,6 +88,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     const ticket = ++revision;
     presentation.beforeChange?.();
     allowed = false;
+    if (supported) status.textContent = 'Checking Firefox delivery permission. You can still read this listing.';
     changed();
     void readGrant(api).then(value => settle(value, ticket));
   };
@@ -92,7 +96,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     if (!event.isTrusted || !supported || button.disabled) return;
     const ticket = ++revision;
     promptPosition = presentation.started?.(button);
-    const result = allowFirefoxTransfer(api, event);
+    const result = requestTransferGrant(api, event);
     button.disabled = true;
     void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
   });
@@ -102,6 +106,8 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   return {
     allowed: () => allowed,
     feedback: status,
+    allow: button,
+    pair: summary,
     dispose() {
       disposed = true;
       api.permissions?.onAdded?.removeListener(refresh);

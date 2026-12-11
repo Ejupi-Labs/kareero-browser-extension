@@ -120,5 +120,29 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   await flush();
   assert.equal(doc.activeElement, controls.get('read'), 'a visible but ineligible Send is not a grant fallback');
   assert.equal(requests, 4);
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  permissions.request = async () => { requests++; effective = null; return true; };
+  reopenedAllow.focus();
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), false);
+  assert.equal(doc.activeElement, controls.get('read'));
+  assert.match(reopenedStatus.textContent, /Firefox delivery permission is unavailable/);
+  assert.equal(requests, 5);
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  permissions.request = async () => { requests++; };
+  reopenedAllow.focus();
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), false);
+  assert.equal(doc.activeElement, controls.get('read'));
+  assert.match(reopenedStatus.textContent, /Firefox delivery permission is unavailable/);
+  assert.equal(requests, 6);
   reopened.dispose();
 });
