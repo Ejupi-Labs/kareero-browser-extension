@@ -314,7 +314,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
   const actions = Object.values(controls);
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
-  let resizeQueued = false, tab = null, tabExpiry = null;
+  let tab = null, tabExpiry = null;
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
     if (scrollTop !== position) { scrollTop = position; interaction++; }
@@ -327,16 +327,12 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
   };
   const clear = () => {
     current = null;
-    resizeQueued = false;
     if (frame !== null) { win.cancelAnimationFrame(frame); frame = null; }
   };
-  const schedule = (position, resized = false) => {
-    if (!owns(position) || !win.requestAnimationFrame) return;
-    resizeQueued ||= resized;
-    if (frame !== null) return;
+  const schedule = position => {
+    if (!owns(position) || !win.requestAnimationFrame || frame !== null) return;
     frame = win.requestAnimationFrame(() => {
       frame = null;
-      resizeQueued = false;
       if (current !== position || !owns(position)) return;
       const target = position.element;
       if (target.hidden || target.closest?.('[hidden]')) return;
@@ -371,7 +367,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
       schedule(current);
     }
   };
-  const resize = () => schedule(current, true);
+  const resize = () => schedule(current);
   const blur = () => { interaction++; forgetTab(); clear(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
@@ -384,36 +380,30 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
     started(kind) {
       readScroll();
       const element = controls[kind];
-      if (doc.activeElement !== element || doc.hasFocus?.() === false) return null;
-      current = snapshot(element);
+      current = doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
       schedule(current);
-      return current;
+      // The action still owns its settlement if focus initially stayed elsewhere.
+      return {position: current};
     },
-    beforeRender(position) {
+    beforeRender(transition) {
       let focus = null;
-      if (owns(position)) focus = position;
-      else if (position && actions.includes(current?.element) && owns(current)) focus = current;
-      const revealAfterResize = focus !== null && focus === current && resizeQueued;
+      if (owns(transition?.position)) focus = transition.position;
+      else if (transition && actions.includes(current?.element) && owns(current)) focus = current;
       forgetTab();
       clear();
-      return focus && {focus, revealAfterResize};
+      return focus;
     },
-    settle(position, {focus, revealAfterResize}, sectionHidden) {
-      let target = focus.element;
+    settle(transition, focus, sectionHidden) {
+      const target = focus.element;
+      current = focus;
       if (sectionHidden || !usable(target)) {
-        target = sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
-        target.focus({preventScroll: true});
-      } else if (focus !== position) {
-        // Keep the new keyboard position and any resize it already owned.
-        current = focus;
-        if (revealAfterResize) schedule(current, true);
-        return;
+        const next = sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
+        next.focus({preventScroll: true});
+        scrollTop = doc.scrollingElement?.scrollTop;
+        // A timeout may be followed by a late settlement for this action.
+        transition.position = current = snapshot(next);
       }
-      scrollTop = doc.scrollingElement?.scrollTop;
-      clear();
-      // The timeout can be followed by a late settlement for this same action.
-      Object.assign(position, snapshot(target));
-      current = snapshot(target);
+      // Even if focus survives, the new result can wrap after a resize frame ran.
       schedule(current);
     },
     dispose() {
@@ -449,22 +439,26 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   const presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status) : null;
+  let displayedObservation;
   const view = {deliveryStarted: presentation?.started, dispose() {
     consent?.dispose();
     presentation?.dispose();
-  }, render({state, message, observation, delivery}, position) {
-    const deliveryFocus = presentation?.beforeRender(position);
+  }, render({state, message, observation, delivery}, transition) {
+    const deliveryFocus = presentation?.beforeRender(transition);
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
-    preview.hidden = !observation;
-    if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
-    else {
-      fields.title.textContent = observation.title;
-      fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-      fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
-      fields.url.textContent = observation.source.originalUrl;
-      fields.time.textContent = `${observation.observedAt} (UTC)`;
-      fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+    if (observation !== displayedObservation) {
+      displayedObservation = observation;
+      preview.hidden = !observation;
+      if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
+      else {
+        fields.title.textContent = observation.title;
+        fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
+        fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        fields.url.textContent = observation.source.originalUrl;
+        fields.time.textContent = `${observation.observedAt} (UTC)`;
+        fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
+      }
     }
     if (!hasDeliveryControls) return;
     deliverySection.hidden = !delivery.visible || !!consent && !consent.allowed();
@@ -479,7 +473,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
         state === 'initial' || state === 'reading' || !!consent && state !== 'stale';
     }
-    if (deliveryFocus) presentation.settle(position, deliveryFocus, deliverySection.hidden);
+    if (deliveryFocus) presentation.settle(transition, deliveryFocus, deliverySection.hidden);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });

@@ -1015,7 +1015,7 @@ test('Tab away and back can own the same Send when it disappears', async t => {
   });
 });
 
-function retryResponses(pending, canCheck = false) {
+function retryResponses(pending, canCheck = false, occupied = false) {
   let operationToken;
   return {
     send(message) {
@@ -1026,6 +1026,7 @@ function retryResponses(pending, canCheck = false) {
       canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
     async retry() {
       await pending.promise;
+      if (occupied) return deliveryState('OCCUPIED_DIFFERENT', {operationToken, canCheck, currentSlot: {state: 'OTHER', checkedAt}});
       return deliveryState('COMMITTED', {operationToken, received: true, canCheck});
     },
   };
@@ -1134,6 +1135,118 @@ test('a queued shrink still reveals a surviving Check when Retry settles first',
     assert.equal(popup.scroll.scrollTop, order === 'deliberate scroll' ? 13 : order === 'later blur' ? 0 : 69);
     if (order.endsWith('first') || order === 'coalesced resize') containsAction(check, result, 180);
   });
+});
+
+test('a surviving owned Check reveals the wrap of an occupied Retry result', async t => {
+  for (const [mode, height, expected] of [['no resize', 325, 10], ['frame first', 270, 65],
+    ['settlement first', 270, 65], ['already fits', 389, 0], ['intentional scroll', 270, 54]]) {
+    await t.test(mode, async subtest => {
+      const pending = deferred();
+      subtest.after(() => pending.resolve());
+      const popup = await mountDeliveryPopup(subtest, retryResponses(pending, true, true), {firefoxPermission: {
+        async getAll() { return firefoxGrants; }, async request() { assert.fail('result reflow cannot request permission'); },
+      }});
+      const initialHeight = mode.endsWith('first') || mode === 'intentional scroll' ? 600 : height;
+      popup.doc.documentElement.clientHeight = initialHeight;
+      const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+      send.focus(); await popup.press('send'); popup.reveal();
+      await popup.press('check'); popup.reveal();
+      popup.tab();
+      assert.equal(popup.doc.activeElement, retry);
+      const settling = popup.press('retry');
+      popup.tab('backward'); popup.reveal();
+      assert.equal(popup.doc.activeElement, check);
+      const before = result.getBoundingClientRect().bottom - result.getBoundingClientRect().top;
+      check.focus = () => assert.fail('keep the surviving control focused without refocusing');
+      let scrolling = popup.scroll.scrollTop, writes = 0;
+      Object.defineProperty(popup.scroll, 'scrollTop', {get: () => scrolling, set(value) { scrolling = value; writes++; }});
+      if (height !== initialHeight) {
+        popup.doc.documentElement.clientHeight = height;
+        popup.view.dispatchEvent(new Event('resize'));
+        if (mode === 'frame first') {
+          popup.reveal();
+          assert.equal(popup.scroll.scrollTop, 42);
+        }
+      }
+      if (mode === 'intentional scroll') {
+        popup.scroll.scrollTop = 54;
+        popup.view.dispatchEvent(new Event('scroll'));
+        writes = 0;
+      }
+      pending.resolve(); await settling; popup.reveal();
+      assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+      assert.equal(popup.doc.activeElement, check);
+      assert.match(result.textContent, /A listing was waiting in Kareero/);
+      assert.ok(result.getBoundingClientRect().bottom - result.getBoundingClientRect().top > before);
+      assert.equal(popup.scroll.scrollTop, expected);
+      assert.equal(writes, mode === 'frame first' ? 2 : mode === 'intentional scroll' || mode === 'already fits' ? 0 : 1);
+      if (mode !== 'intentional scroll') containsAction(check, result, height);
+    });
+  }
+});
+
+test('a deliberate Tab can own a pending action that began without focus', async t => {
+  for (const action of ['send', 'retry']) await t.test(action, async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    const responses = action === 'retry' ? retryResponses(pending) : {send: async message => {
+      await pending.promise;
+      return deliveryState('COMMITTED', {operationToken: message.operationToken, received: true, canCheck: true});
+    }};
+    const popup = await mountDeliveryPopup(subtest, responses, {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, async request() { assert.fail('navigation cannot request permission'); },
+    }});
+    popup.doc.documentElement.clientHeight = 600;
+    const [read, send, check, retry, result] = ['read', 'send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+    if (action === 'retry') {
+      send.focus(); await popup.press('send'); await popup.press('check'); popup.reveal();
+      assert.equal(popup.doc.activeElement, check);
+    } else read.focus();
+    const settling = popup.press(action);
+    popup.tab();
+    assert.equal(popup.doc.activeElement, action === 'retry' ? retry : send);
+    pending.resolve(); await settling; popup.reveal();
+    assert.equal(popup.doc.activeElement?.id, action === 'retry' ? result.id : check.id);
+    containsAction(popup.doc.activeElement, result, 389);
+    assert.deepEqual(popup.calls, action === 'retry' ? ['load', 'send', 'check', 'retry'] : ['load', 'send']);
+  });
+});
+
+test('a correlated earlier refusal preserves the selected text node in a newer preview', async t => {
+  const pending = deferred(), checks = [];
+  t.after(() => pending.resolve());
+  const popup = await mountDeliveryPopup(t, {
+    load: () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+    async send() {
+      await pending.promise;
+      return deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true});
+    },
+    check(message) {
+      checks.push(message.operationToken);
+      return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true});
+    },
+  });
+  const [send, read, excerpt, title, result] = ['send', 'read', 'excerpt', 'title', 'delivery-status'].map(id => popup.elements.get(id));
+  send.focus(); const settling = popup.press('send');
+  read.focus(); popup.setTitle('New synthetic source'); await popup.press('read');
+  let attachedText = {data: excerpt.textContent};
+  const anchor = {node: attachedText, start: 0, end: 17};
+  Object.defineProperty(excerpt, 'textContent', {
+    get() { return attachedText.data; },
+    set(data) { attachedText = {data}; },
+  });
+  popup.scroll.scrollTop = 61;
+  popup.view.dispatchEvent(new Event('scroll'));
+  pending.resolve(); await settling; popup.reveal();
+  assert.match(result.textContent, /Check the previous send/);
+  assert.equal(title.textContent, 'New synthetic source');
+  assert.equal(attachedText, anchor.node, 'the selected text node remains attached');
+  assert.equal(attachedText.data.slice(anchor.start, anchor.end), 'Synthetic vacancy');
+  assert.equal(popup.doc.activeElement, read);
+  assert.equal(popup.scroll.scrollTop, 61);
+  await popup.press('check');
+  assert.deepEqual(checks, [previousOperation]);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
 });
 
 test('paired popup descriptions resolve to the changing result separately from its name', async t => {
