@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createController, mountPopup } from '../src/popup.mjs';
 import { FIXTURE_URL } from '../src/listing.mjs';
+import { mountFirefoxConsent } from '../src/firefox-transfer-permission.mjs';
 
 const timestamp = '2026-11-30T12:00:00.000Z';
 const observation = {schemaVersion: 1, source: {kind: 'odoo-recruitment', origin: 'http://127.0.0.1:18669', listingId: '1', originalUrl: FIXTURE_URL}, title: 'Kareero Fixture — Synthetic Research Associate', employer: null, excerpt: 'Synthetic vacancy for the local Kareero recruitment fixture.', observedAt: timestamp};
@@ -528,7 +529,7 @@ function mockPopupTransport(t, runtime) {
   };
 }
 
-async function mountDeliveryPopup(t, responses = {}) {
+async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true} = {}) {
   const {api, controller: unused, events} = setup();
   unused.dispose();
   api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a',
@@ -538,18 +539,22 @@ async function mountDeliveryPopup(t, responses = {}) {
     getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
     async sendMessage(message, reply) {
       calls.push(message.action);
+      let result;
       if (message.action === 'load') {
-        reply(deliveryState('EMPTY', {canSend: true}));
+        result = deliveryState('EMPTY', {canSend: true});
         loaded.resolve();
       } else {
         const defaults = message.action === 'send' ? {received: true, canCheck: true, operationToken: message.operationToken}
           : {received: true, canCheck: true, operationToken: message.operationToken, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}};
-        reply(await (responses[message.action]?.(message) ?? deliveryState(
-          message.action === 'send' ? 'COMMITTED' : 'RECORDED_FOR_THIS_SEND', defaults)));
+        result = await (responses[message.action]?.(message) ?? deliveryState(
+          message.action === 'send' ? 'COMMITTED' : 'RECORDED_FOR_THIS_SEND', defaults));
       }
+      if (reply) reply(result);
+      else return result;
     },
   };
   mockPopupTransport(t, api.runtime);
+  if (firefoxPermission) api.permissions = firefoxPermission;
   const frames = new Map(), elements = new Map();
   const boxes = {send: [100, 145], check: [178, 222], 'delivery-status': [148, 169], read: [48, 93]};
   const view = Object.assign(new EventTarget(), {
@@ -562,27 +567,151 @@ async function mountDeliveryPopup(t, responses = {}) {
     activeElement: null, documentElement: {clientHeight: 200}, scrollingElement: scroll, focused: true,
     hasFocus() { return this.focused; }, getElementById: id => elements.get(id), defaultView: view,
   });
-  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) {
-    elements.set(id, {
-      textContent: '', hidden: false, attributes: new Map(), listeners: new Map(),
-      setAttribute(key, value) { this.attributes.set(key, value); },
-      getAttribute(key) { return this.attributes.get(key); },
-      addEventListener(key, callback) { this.listeners.set(key, callback); },
-      focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); },
-      getBoundingClientRect() { const [top, bottom] = boxes[id] ?? [0, 0]; return {top: top - scroll.scrollTop, bottom: bottom - scroll.scrollTop}; },
-    });
+  const root = {children: [], classList: new Set()};
+  const makeNode = (tag, id = '') => ({
+    tag, id, textContent: '', hidden: false, attributes: new Map(), listeners: new Map(), children: [],
+    append(...children) {
+      for (const child of children) { this.children.push(child); child.parentElement = this; }
+    },
+    before(...siblings) {
+      for (const sibling of siblings) {
+        const oldParent = sibling.parentElement;
+        if (oldParent) oldParent.children.splice(oldParent.children.indexOf(sibling), 1);
+        const parent = this.parentElement;
+        parent.children.splice(parent.children.indexOf(this), 0, sibling);
+        sibling.parentElement = parent;
+      }
+    },
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    getAttribute(key) { return this.attributes.get(key); },
+    addEventListener(key, callback) { this.listeners.set(key, callback); },
+    focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); },
+    getBoundingClientRect() {
+      const [top, bottom] = firefoxPermission && this.parentElement ? flowBoxes().get(this) ?? [0, 0] : boxes[id] ?? [0, 0];
+      return {top: top - scroll.scrollTop, bottom: bottom - scroll.scrollTop};
+    },
+  });
+  function flowBoxes() {
+    // Model an outer toolbar crop without changing the inner document height.
+    // Long preview and expanded instructions consume normal-flow space.
+    const positions = new Map();
+    const height = node => {
+      if (node.hidden) return 0;
+      if (node.id === 'preview') return boxes.previewHeight ?? 600;
+      if (node.tag === 'details') return node.open ? 210 : 23;
+      if (node.tag === 'summary') return 23;
+      if (node.tag === 'button') return 44;
+      if (node.tag === 'p') return node.textContent ? Math.ceil(node.textContent.length / 42) * 23 : 0;
+      if (node.id === 'read-panel') return 154;
+      return node.children.reduce((sum, child) => sum + height(child), 0);
+    };
+    function measure(node, start) {
+      const extent = height(node);
+      positions.set(node, [start, start + extent]);
+      if (!extent || ['preview', 'read-panel'].includes(node.id)) return;
+      for (const child of node.children) { measure(child, start); start += height(child); }
+    }
+    let top = 20;
+    for (const block of root.children) { measure(block, top); top += height(block) + 10; }
+    return positions;
   }
-  const controller = mountPopup(doc, api);
+  doc.createElement = tag => makeNode(tag);
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) {
+    const tag = ['read', 'send', 'check', 'retry'].includes(id) ? 'button' : id.includes('status') ? 'p' : 'section';
+    elements.set(id, makeNode(tag, id));
+  }
+  const readPanel = makeNode('section', 'read-panel');
+  readPanel.append(elements.get('read'), elements.get('status'));
+  const delivery = elements.get('delivery');
+  delivery.append(...['delivery-status', 'send', 'check', 'retry'].map(id => elements.get(id)));
+  for (const child of [readPanel, elements.get('preview'), delivery]) {
+    root.children.push(child);
+    child.parentElement = root;
+  }
+  const controller = mountPopup(doc, api, firefoxPermission ? mountFirefoxConsent : null);
   t.after(() => controller.dispose());
   await loaded.promise;
   await flush();
-  await controller.read();
+  if (readInitially) await controller.read();
   const press = id => elements.get(id).listeners.get('click')({isTrusted: true});
   return {
-    doc, view, boxes, scroll, calls, events, controller, press, elements,
+    doc, view, boxes, scroll, calls, events, controller, press, elements, root,
     reveal() { for (const [frame, callback] of [...frames]) if (frames.delete(frame)) callback(); },
   };
 }
+
+const firefoxGrants = {permissions: ['nativeMessaging'], data_collection: ['browsingActivity', 'websiteContent']};
+function containsAction(target, result, height) {
+  const action = target.getBoundingClientRect(), feedback = result.getBoundingClientRect();
+  assert.ok(Math.min(action.top - 5, feedback.top) >= 0, 'the complete focus indicator and result start inside the toolbar');
+  assert.ok(Math.max(action.bottom + 5, feedback.bottom) <= height, 'the complete action and result fit before further input');
+}
+
+test('Firefox fits settled delivery above the toolbar crop with a taller inner document', async t => {
+  let token;
+  const popup = await mountDeliveryPopup(t, {
+    send(message) {
+      token = message.operationToken;
+      return deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true});
+    },
+    check: message => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: message.operationToken,
+      canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
+    retry(message) {
+      assert.equal(message.retryToken, retryToken);
+      return deliveryState('COMMITTED', {operationToken: token, received: true});
+    },
+  }, {firefoxPermission: {async getAll() { return firefoxGrants; },
+    async request() { assert.fail('delivery UI must not request permission'); }}});
+  popup.doc.documentElement.clientHeight = 600;
+  popup.boxes.previewHeight = 770;
+  const result = popup.elements.get('delivery-status');
+  const [send, check, retry] = ['send', 'check', 'retry'].map(id => popup.elements.get(id));
+  const details = popup.root.children.flatMap(node => node.children).find(node => node.tag === 'details');
+  details.open = true;
+  send.focus();
+  await popup.press('send'); popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  containsAction(check, result, 389);
+  await popup.press('check'); popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.equal(retry.hidden, false);
+  containsAction(check, result, 389);
+  retry.focus(); popup.reveal();
+  containsAction(retry, result, 389);
+  await popup.press('retry'); popup.reveal();
+  assert.equal(popup.doc.activeElement, result);
+  containsAction(result, result, 389);
+  assert.equal(result.getAttribute('aria-label'), 'Delivery result');
+  const disclosure = popup.root.children[popup.root.children.indexOf(result.parentElement) + 1];
+  const nextSummary = disclosure.children[0].children[0];
+  assert.equal(nextSummary.textContent, 'Pair with the desktop');
+  assert.ok(nextSummary.getBoundingClientRect().bottom + 5 <= 389, 'the next Tab target fits after the named result');
+  assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+});
+
+test('Firefox keeps off guidance and explicit Allow visible after denial and with the preview open', async t => {
+  let requests = 0;
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false, firefoxPermission: {
+    async getAll() { return {permissions: [], data_collection: []}; },
+    async request() { requests++; return false; },
+  }});
+  popup.doc.documentElement.clientHeight = 600;
+  popup.boxes.previewHeight = 770;
+  const permission = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission');
+  const allow = permission.children.find(node => node.tag === 'button');
+  const statement = permission.children.find(node => node.id === 'local-delivery-status');
+  containsAction(allow, statement, 389);
+  assert.equal(requests, 0);
+  await popup.controller.read();
+  allow.focus();
+  allow.listeners.get('click')({isTrusted: true});
+  await flush();
+  containsAction(allow, statement, 389);
+  assert.match(statement.textContent, /preview stays available/);
+  assert.equal(popup.doc.activeElement, allow);
+  assert.equal(requests, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
 
 test('a keyboard Send reveals the focused Check and its whole outline and outcome', async t => {
   const popup = await mountDeliveryPopup(t);

@@ -55,7 +55,8 @@ test('permission setup, refusal and revocation keep the local preview usable', a
     nodes.push(element);
     return element;
   };
-  const controls = new Map(['read','send','delivery'].map(id => [id, node(id)]));
+  const controls = new Map(['read','send','delivery','delivery-status','preview'].map(id => [id, node(id)]));
+  controls.get('preview').parentElement = {classList: new Set()};
   const doc = {getElementById: id => controls.get(id), createElement: node, activeElement: null,
     focused: true, hasFocus() { return this.focused; }};
   let effective = {}, accept = false, requests = 0;
@@ -64,7 +65,7 @@ test('permission setup, refusal and revocation keep the local preview usable', a
     async request() { requests++; if (accept) effective = grant(); return accept; },
   };
   const consent = mountFirefoxConsent(doc, {permissions}, () => {});
-  const setup = nodes.find(n => n.tag === 'button'), status = nodes.at(-1);
+  const setup = nodes.find(n => n.tag === 'button'), status = nodes.find(n => n.id === 'local-delivery-status');
   await flush();
   assert.equal(requests, 0);
   assert.equal(consent.allowed(), false);
@@ -96,7 +97,8 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   consent.dispose();
 
   const reopened = mountFirefoxConsent(doc, {permissions}, () => {});
-  const reopenedStatus = nodes.at(-1), reopenedAllow = nodes.filter(n => n.tag === 'button').at(-1);
+  const reopenedStatus = nodes.filter(n => n.id === 'local-delivery-status').at(-1);
+  const reopenedAllow = nodes.filter(n => n.tag === 'button').at(-1);
   await flush();
   assert.match(reopenedStatus.textContent, /local delivery is off/i);
   assert.match(reopenedStatus.textContent, /allow local delivery/i);
