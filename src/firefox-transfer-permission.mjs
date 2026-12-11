@@ -23,7 +23,7 @@ export async function allowFirefoxTransfer(api, event) {
   }
 }
 
-export function mountFirefoxConsent(doc, api, changed) {
+export function mountFirefoxConsent(doc, api, changed, focusAfterPermission = target => target.focus()) {
   const region = doc.createElement('section');
   region.setAttribute('aria-label', 'Local delivery permission');
   const explainer = doc.createElement('p');
@@ -73,7 +73,7 @@ export function mountFirefoxConsent(doc, api, changed) {
       const send = doc.getElementById('send');
       const canSend = allowed && send && !send.hidden && !send.closest('[hidden]') &&
         !send.disabled && send.getAttribute('aria-disabled') !== 'true';
-      (canSend ? send : doc.getElementById('read')).focus();
+      focusAfterPermission(canSend ? send : doc.getElementById('read'), status);
     }
   };
   const refresh = () => {

@@ -675,7 +675,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     const order = descendants(root);
     const current = order.indexOf(doc.activeElement);
     const candidates = direction === 'backward' ? order.slice(0, current).reverse() : order.slice(current + 1);
-    return candidates.find(node => ['button', 'summary'].includes(node.tag) && !node.disabled && !node.closest('[hidden]'));
+    return candidates.find(node => ['button', 'summary'].includes(node.tag) && !node.disabled && node.tabIndex !== -1 && !node.closest('[hidden]'));
   };
   const tabKey = (direction = 'forward', properties = {}) => dispatch('keydown', {
     key: 'Tab', shiftKey: direction === 'backward', target: doc.activeElement, isTrusted: true, ...properties,
@@ -1210,6 +1210,142 @@ test('a deliberate Tab can own a pending action that began without focus', async
     containsAction(popup.doc.activeElement, result, 389);
     assert.deepEqual(popup.calls, action === 'retry' ? ['load', 'send', 'check', 'retry'] : ['load', 'send']);
   });
+});
+
+test('a newer capture keeps the older pending Send out of its keyboard order', async t => {
+  const pending = deferred();
+  t.after(() => pending.resolve());
+  const popup = await mountDeliveryPopup(t, {send: async message => {
+    await pending.promise;
+    return deliveryState('COMMITTED', {operationToken: message.operationToken, received: true, canCheck: true});
+  }}, {firefoxPermission: {
+    async getAll() { return firefoxGrants; },
+    async request() { assert.fail('reading and moving focus do not request permission'); },
+  }});
+  const [send, check, read, title] = ['send', 'check', 'read', 'title'].map(id => popup.elements.get(id));
+  send.focus();
+  const settling = popup.press('send');
+  assert.equal(popup.doc.activeElement, send);
+  assert.equal(send.hidden, false);
+  assert.notEqual(send.tabIndex, -1);
+  read.focus();
+  popup.setTitle('New synthetic source');
+  await popup.press('read');
+  popup.tab();
+  const newerPosition = popup.doc.activeElement;
+  assert.equal(newerPosition.textContent, 'Pair with the desktop', `focus stayed on ${newerPosition.id || newerPosition.tag}`);
+  pending.resolve();
+  await settling;
+  popup.reveal();
+  assert.equal(popup.doc.activeElement, newerPosition);
+  assert.equal(check.hidden, false);
+  assert.notEqual(check.tabIndex, -1);
+  assert.equal(title.textContent, 'New synthetic source');
+  assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+test('a correlated prior result keeps the newer Firefox preview at its latest reading position', async t => {
+  for (const [outcome, position] of [
+    ['COMMITTED', 'reading'], ['PREVIOUS_CHECK_REQUIRED', 'reading'],
+    ['COMMITTED', 'top'], ['PREVIOUS_CHECK_REQUIRED', 'inactive'],
+  ]) await t.test(`${outcome} while ${position}`, async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canSend: true, canCheck: true}),
+      async send(message) {
+        await pending.promise;
+        const operationToken = outcome === 'COMMITTED' ? message.operationToken : previousOperation;
+        return deliveryState(outcome, {operationToken, received: true, canCheck: true});
+      },
+    }, {firefoxPermission: {
+      async getAll() { return firefoxGrants; },
+      async request() { assert.fail('reflow does not request permission'); },
+    }});
+    popup.doc.documentElement.clientHeight = 389;
+    const [send, read, preview, title, excerpt, result] = ['send', 'read', 'preview', 'title', 'excerpt', 'delivery-status'].map(id => popup.elements.get(id));
+    send.focus();
+    const settling = popup.press('send');
+    read.focus();
+    popup.setTitle('Current synthetic listing');
+    await popup.press('read');
+    const selected = excerpt.textContent;
+    Object.defineProperty(excerpt, 'textContent', {
+      get: () => selected,
+      set: () => assert.fail('the retained preview text must stay attached'),
+    });
+    if (position !== 'top') {
+      popup.scroll.scrollTop = preview.getBoundingClientRect().top + 33;
+      popup.view.dispatchEvent(new Event('scroll'));
+      popup.scroll.scrollTop += 17;
+      popup.view.dispatchEvent(new Event('scroll'));
+    }
+    if (position === 'inactive') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    }
+    const before = preview.getBoundingClientRect().top;
+    const scrollBefore = popup.scroll.scrollTop;
+    pending.resolve();
+    await settling;
+    popup.reveal();
+    if (position === 'reading') {
+      assert.equal(preview.getBoundingClientRect().top, before);
+      assert.ok(outcome === 'COMMITTED' ? popup.scroll.scrollTop < scrollBefore : popup.scroll.scrollTop > scrollBefore);
+    } else assert.equal(popup.scroll.scrollTop, scrollBefore);
+    assert.equal(popup.doc.activeElement, read);
+    assert.equal(title.textContent, 'Current synthetic listing');
+    assert.equal(excerpt.textContent, selected);
+    assert.match(result.textContent, outcome === 'COMMITTED' ? /Previous send/ : /Check the previous send/);
+    assert.deepEqual(popup.calls, ['load', 'send']);
+  });
+});
+
+test('the owned Firefox permission return keeps its destination visible on later shrink', async t => {
+  for (const [target, movement] of [['send', 'none'], ['read', 'none'], ['send', 'scroll'], ['send', 'focus'], ['send', 'blur']]) {
+    await t.test(`${target} with ${movement} movement`, async subtest => {
+      let effective = {permissions: [], data_collection: []}, requests = 0;
+      const popup = await mountDeliveryPopup(subtest, {}, {readInitially: target === 'send', firefoxPermission: {
+        async getAll() { return effective; },
+        async request() { requests++; effective = firefoxGrants; return true; },
+      }});
+      popup.doc.documentElement.clientHeight = 389;
+      const permission = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission');
+      const [allow, feedback] = permission.children;
+      const focused = popup.elements.get(target);
+      if (target === 'read') focused.getBoundingClientRect = () => ({
+        top: 65 - popup.scroll.scrollTop, bottom: 109 - popup.scroll.scrollTop,
+      });
+      allow.focus();
+      await allow.listeners.get('click')({isTrusted: true});
+      await flush();
+      popup.reveal();
+      assert.equal(popup.doc.activeElement, focused);
+      assert.equal(popup.scroll.scrollTop, 0);
+      if (movement === 'scroll') {
+        popup.scroll.scrollTop = 13;
+        popup.view.dispatchEvent(new Event('scroll'));
+      } else if (movement === 'focus') {
+        popup.elements.get('read').focus();
+      } else if (movement === 'blur') {
+        popup.doc.focused = false;
+        popup.view.dispatchEvent(new Event('blur'));
+      }
+      const height = focused.getBoundingClientRect().bottom + popup.scroll.scrollTop - 15;
+      popup.doc.documentElement.clientHeight = height;
+      popup.view.dispatchEvent(new Event('resize'));
+      popup.reveal();
+      if (movement === 'none') {
+        assert.equal(popup.scroll.scrollTop, 20);
+        containsAction(focused, target === 'send' ? feedback : focused, height);
+      } else {
+        assert.equal(popup.scroll.scrollTop, movement === 'scroll' ? 13 : 0);
+      }
+      assert.equal(popup.doc.activeElement, movement === 'focus' ? popup.elements.get('read') : focused);
+      assert.equal(requests, 1);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
 });
 
 test('a correlated earlier refusal preserves the selected text node in a newer preview', async t => {
