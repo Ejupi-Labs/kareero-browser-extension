@@ -1562,10 +1562,25 @@ test('a rejected Firefox Allow readback cannot replace a newer effective grant o
         [change]: changed,
       }});
       const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+      const preview = popup.elements.get('preview');
+      const listing = popup.elements.get('title').textContent;
+      popup.doc.documentElement.clientHeight = 315;
       allow.focus();
       await allow.listeners.get('click')({isTrusted: true});
       await flush();
       assert.equal(reads, 2, 'the rejected request is waiting for its effective grant');
+      assert.match(feedback.textContent, /^Checking Firefox delivery permission/);
+      assert.doesNotMatch(feedback.textContent, /Choose Allow/);
+      assert.equal(feedback.getAttribute('role'), 'status');
+      assert.equal(allow.disabled, true);
+      assert.equal(popup.doc.activeElement, allow);
+      assert.equal(preview.hidden, false);
+      assert.equal(popup.elements.get('title').textContent, listing);
+      assert.equal(popup.elements.get('read').hidden, false);
+      popup.reveal();
+      containsAction(allow, feedback, 315);
+      await allow.listeners.get('click')({isTrusted: true});
+      assert.equal(requests, 1, 'a pending read cannot request permission again');
       changed.emit();
       await flush();
       const permitted = newer === firefoxGrants;
@@ -1585,6 +1600,38 @@ test('a rejected Firefox Allow readback cannot replace a newer effective grant o
       assert.deepEqual(popup.calls, ['load']);
     });
   }
+});
+
+test('a late Firefox permission rejection cannot announce a check after a newer grant', async t => {
+  const request = deferred(), added = event();
+  t.after(() => request.resolve());
+  const off = {permissions: [], data_collection: []};
+  let reads = 0, requests = 0;
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    async getAll() { return ++reads === 1 ? off : firefoxGrants; },
+    async request() {
+      requests++;
+      await request.promise;
+      throw new Error('ordinary permission request rejected');
+    },
+    onAdded: added,
+  }});
+  const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  allow.focus();
+  await allow.listeners.get('click')({isTrusted: true});
+  added.emit();
+  await flush();
+  assert.match(feedback.textContent, /Local delivery is allowed/);
+  const read = popup.elements.get('read');
+  read.focus();
+  request.resolve();
+  await flush();
+  assert.equal(popup.doc.activeElement, read);
+  assert.match(feedback.textContent, /Local delivery is allowed/);
+  assert.equal(allow.hidden, true);
+  assert.equal(reads, 2, 'the superseded request starts no new grant read');
+  assert.equal(requests, 1);
+  assert.deepEqual(popup.calls, ['load']);
 });
 
 test('scrolling during the permission prompt vetoes reveal while allowing the focus handoff', async t => {

@@ -1,4 +1,5 @@
 const dataTypes = ['browsingActivity', 'websiteContent'];
+const checkingPermission = 'Checking Firefox delivery permission. You can still read this listing.';
 
 async function readGrant(api) {
   try {
@@ -12,7 +13,7 @@ async function readGrant(api) {
 
 export async function hasFirefoxTransfer(api) { return await readGrant(api) === true; }
 
-async function requestTransferGrant(api, event) {
+async function requestTransferGrant(api, event, readAfterRejection = () => readGrant(api)) {
   if (event?.isTrusted !== true) return false;
   try {
     // Firefox needs the permission request inside the original user activation.
@@ -20,7 +21,7 @@ async function requestTransferGrant(api, event) {
     if (granted === true) return readGrant(api);
     return granted === false ? false : null;
   } catch {
-    return readGrant(api);
+    return readAfterRejection();
   }
 }
 
@@ -88,7 +89,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     const ticket = ++revision;
     presentation.beforeChange?.();
     allowed = false;
-    if (supported) status.textContent = 'Checking Firefox delivery permission. You can still read this listing.';
+    if (supported) status.textContent = checkingPermission;
     changed();
     void readGrant(api).then(value => settle(value, ticket));
   };
@@ -96,7 +97,15 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     if (!event.isTrusted || !supported || button.disabled) return;
     const ticket = ++revision;
     promptPosition = presentation.started?.(button);
-    const result = requestTransferGrant(api, event);
+    const result = requestTransferGrant(api, event, async () => {
+      // Let the click disable Allow even when the request throws synchronously.
+      await Promise.resolve();
+      if (disposed || ticket !== revision) return null;
+      presentation.beforeChange?.();
+      status.textContent = checkingPermission;
+      changed();
+      return readGrant(api);
+    });
     button.disabled = true;
     void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
   });
