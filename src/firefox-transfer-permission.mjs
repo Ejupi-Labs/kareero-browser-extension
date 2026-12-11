@@ -23,7 +23,7 @@ export async function allowFirefoxTransfer(api, event) {
   }
 }
 
-export function mountFirefoxConsent(doc, api, changed, focusAfterPermission = target => target.focus()) {
+export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   const region = doc.createElement('section');
   region.setAttribute('aria-label', 'Local delivery permission');
   const explainer = doc.createElement('p');
@@ -57,11 +57,14 @@ export function mountFirefoxConsent(doc, api, changed, focusAfterPermission = ta
   // Keep the action and status ahead of all variable-length reading content.
   preview.parentElement.classList.add('firefox-listing-inbox');
   preview.before(region, delivery, disclosure);
-  let allowed = false, revision = 0, disposed = false;
+  let allowed = false, revision = 0, disposed = false, promptPosition = null;
   const supported = typeof api.permissions?.getAll === 'function' && typeof api.permissions?.request === 'function';
   const settle = (result, ticket, message = '') => {
     if (disposed || ticket !== revision) return;
     const hadFocus = doc.activeElement === button && doc.hasFocus?.() !== false;
+    const reveal = hadFocus && presentation.owns?.(promptPosition);
+    promptPosition = null;
+    presentation.beforeChange?.();
     allowed = result === true;
     button.hidden = allowed || result === null || !supported;
     button.disabled = false;
@@ -73,11 +76,14 @@ export function mountFirefoxConsent(doc, api, changed, focusAfterPermission = ta
       const send = doc.getElementById('send');
       const canSend = allowed && send && !send.hidden && !send.closest('[hidden]') &&
         !send.disabled && send.getAttribute('aria-disabled') !== 'true';
-      focusAfterPermission(canSend ? send : doc.getElementById('read'), status);
+      const target = canSend ? send : doc.getElementById('read');
+      if (presentation.returned) presentation.returned(target, status, reveal);
+      else target.focus();
     }
   };
   const refresh = () => {
     const ticket = ++revision;
+    presentation.beforeChange?.();
     allowed = false;
     changed();
     void readGrant(api).then(value => settle(value, ticket));
@@ -85,6 +91,7 @@ export function mountFirefoxConsent(doc, api, changed, focusAfterPermission = ta
   button.addEventListener('click', event => {
     if (!event.isTrusted || !supported || button.disabled) return;
     const ticket = ++revision;
+    promptPosition = presentation.started?.(button);
     const result = allowFirefoxTransfer(api, event);
     button.disabled = true;
     void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
