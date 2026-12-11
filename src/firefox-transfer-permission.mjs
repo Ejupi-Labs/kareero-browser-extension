@@ -53,8 +53,6 @@ export function mountFirefoxConsent(doc, api, changed) {
   disclosure.append(details, explainer);
   const preview = doc.getElementById('preview');
   const delivery = doc.getElementById('delivery');
-  const result = doc.getElementById('delivery-status');
-  result.setAttribute('aria-label', 'Delivery result');
   // Firefox may clip the toolbar outside the extension document's viewport.
   // Keep the action and status ahead of all variable-length reading content.
   preview.parentElement.classList.add('firefox-listing-inbox');

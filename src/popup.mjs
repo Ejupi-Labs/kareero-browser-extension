@@ -311,6 +311,7 @@ function revealDeliveryResult(doc, focus, status) {
 
 function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
   const win = doc.defaultView;
+  const actions = Object.values(controls);
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
@@ -341,7 +342,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
     clear();
-    if (Object.values(controls).includes(doc.activeElement) || doc.activeElement === status) {
+    if (actions.includes(doc.activeElement) || doc.activeElement === status) {
       current = snapshot(doc.activeElement);
       schedule(current);
     }
@@ -356,18 +357,28 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
     started(kind) {
       readScroll();
       const element = controls[kind];
-      return doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
+      if (doc.activeElement !== element || doc.hasFocus?.() === false) return null;
+      current = snapshot(element);
+      schedule(current);
+      return current;
     },
     beforeRender(position) {
+      let focus = null;
+      if (owns(position)) focus = position;
+      else if (position && current?.element !== position.element && actions.includes(current?.element) && owns(current)) focus = current;
       clear();
-      return owns(position);
+      return focus;
     },
-    settle(position, sectionHidden) {
-      let target = position.element;
+    settle(position, focus, sectionHidden) {
+      let target = focus.element;
       if (sectionHidden || target.hidden) {
-        target = sectionHidden ? read : Object.values(controls).find(control =>
+        target = sectionHidden ? read : actions.find(control =>
           !control.hidden && control.getAttribute?.('aria-disabled') !== 'true') ?? (status.textContent ? status : read);
         target.focus({preventScroll: true});
+      } else if (focus !== position) {
+        // A control reached during the wait survived. Leave its position alone.
+        current = focus;
+        return;
       }
       scrollTop = doc.scrollingElement?.scrollTop;
       clear();
@@ -389,6 +400,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
+  const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
   let enabled = false;
@@ -407,7 +419,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     consent?.dispose();
     presentation?.dispose();
   }, render({state, message, observation, delivery}, position) {
-    const ownFocus = presentation?.beforeRender(position);
+    const deliveryFocus = presentation?.beforeRender(position);
     button.setAttribute('aria-disabled', String(state === 'reading'));
     status.textContent = message;
     preview.hidden = !observation;
@@ -427,10 +439,20 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       control.hidden = !delivery[name];
       control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
     }
-    if (ownFocus) presentation.settle(position, deliverySection.hidden);
+    if (readAgain) {
+      // Firefox already has Pair after the result. A stale preview needs Read first.
+      readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
+        state === 'initial' || state === 'reading' || !!consent && state !== 'stale';
+    }
+    if (deliveryFocus) presentation.settle(position, deliveryFocus, deliverySection.hidden);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
+  readAgain?.addEventListener('click', event => {
+    if (!event.isTrusted || readAgain.hidden) return;
+    if (doc.activeElement === readAgain && doc.hasFocus?.() !== false) button.focus();
+    return controller.read();
+  });
   for (const [name, control] of Object.entries(deliveryButtons)) control?.addEventListener('click', event => {
     if (event.isTrusted && (!consent || consent.allowed())) return controller[name]();
   });

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createController, mountPopup } from '../src/popup.mjs';
 import { FIXTURE_URL } from '../src/listing.mjs';
 import { mountFirefoxConsent } from '../src/firefox-transfer-permission.mjs';
@@ -584,6 +585,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     },
     setAttribute(key, value) { this.attributes.set(key, value); },
     getAttribute(key) { return this.attributes.get(key); },
+    closest(selector) {
+      assert.equal(selector, '[hidden]');
+      for (let node = this; node; node = node.parentElement) if (node.hidden) return node;
+      return null;
+    },
     addEventListener(key, callback) { this.listeners.set(key, callback); },
     focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); },
     getBoundingClientRect() {
@@ -623,7 +629,19 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   const readPanel = makeNode('section', 'read-panel');
   readPanel.append(elements.get('read'), elements.get('status'));
   const delivery = elements.get('delivery');
-  delivery.append(...['delivery-status', 'send', 'check', 'retry'].map(id => elements.get(id)));
+  const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');
+  const statusTag = markup.match(/<p\b[^>]*\bid="delivery-status"[^>]*>/)?.[0];
+  for (const [, attribute, value] of statusTag.matchAll(/([\w-]+)="([^"]*)"/g)) {
+    elements.get('delivery-status').setAttribute(attribute, value);
+  }
+  const readAgain = markup.match(/<button\b[^>]*\bid="read-again"[^>]*>([^<]+)<\/button>/);
+  if (readAgain) {
+    const recovery = makeNode('button', 'read-again');
+    recovery.textContent = readAgain[1];
+    recovery.hidden = /\bhidden>/.test(readAgain[0]);
+    elements.set(recovery.id, recovery);
+  }
+  for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|check|retry|read-again)"/g)) delivery.append(elements.get(id));
   for (const child of [readPanel, elements.get('preview'), delivery]) {
     root.children.push(child);
     child.parentElement = root;
@@ -634,8 +652,16 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   await flush();
   if (readInitially) await controller.read();
   const press = id => elements.get(id).listeners.get('click')({isTrusted: true});
+  const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
+  const sequential = direction => {
+    const order = descendants(root);
+    const current = order.indexOf(doc.activeElement);
+    const candidates = direction === 'backward' ? order.slice(0, current).reverse() : order.slice(current + 1);
+    return candidates.find(node => ['button', 'summary'].includes(node.tag) && !node.disabled && !node.closest('[hidden]'));
+  };
   return {
     doc, view, boxes, scroll, calls, events, controller, press, elements, root,
+    nextTabTarget: sequential,
     reveal() { for (const [frame, callback] of [...frames]) if (frames.delete(frame)) callback(); },
   };
 }
@@ -685,6 +711,7 @@ test('Firefox fits settled delivery above the toolbar crop with a taller inner d
   const disclosure = popup.root.children[popup.root.children.indexOf(result.parentElement) + 1];
   const nextSummary = disclosure.children[0].children[0];
   assert.equal(nextSummary.textContent, 'Pair with the desktop');
+  assert.equal(popup.nextTabTarget(), nextSummary);
   assert.ok(nextSummary.getBoundingClientRect().bottom + 5 <= 389, 'the next Tab target fits after the named result');
   assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
 });
@@ -792,6 +819,9 @@ test('a settlement can name the result while closure cancels its deferred reveal
   popup.elements.get('send').focus();
   await popup.press('send');
   assert.equal(popup.doc.activeElement, outcome);
+  assert.equal(outcome.getAttribute('aria-label'), 'Delivery result');
+  assert.equal(outcome.getAttribute('role'), 'status');
+  assert.equal(popup.nextTabTarget()?.textContent, 'Read this listing again');
   popup.reveal();
   assert.equal(popup.scroll.scrollTop, 21);
   popup.doc.documentElement.clientHeight = 160;
@@ -800,6 +830,125 @@ test('a settlement can name the result while closure cancels its deferred reveal
   popup.reveal();
   assert.equal(popup.scroll.scrollTop, 21);
   assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+test('a first stale Send offers a fresh Read after the named result in both paired popups', async t => {
+  for (const mode of ['Chromium', 'Firefox']) await t.test(mode, async subtest => {
+    const firefoxPermission = mode === 'Firefox' ? {async getAll() { return firefoxGrants; },
+      async request() { assert.fail('recovering a read must not request permission'); }} : null;
+    const popup = await mountDeliveryPopup(subtest, {send: () => deliveryState('STALE_PREVIEW', {
+      operationToken: null, canSend: true,
+    })}, {firefoxPermission});
+    if (firefoxPermission) popup.doc.documentElement.clientHeight = 600;
+    const [read, send, check, result, preview] = ['read', 'send', 'check', 'delivery-status', 'preview'].map(id => popup.elements.get(id));
+    send.focus();
+    await popup.press('send'); popup.reveal();
+    assert.equal(preview.hidden, true);
+    assert.equal(send.hidden, true);
+    assert.equal(check.hidden, true);
+    assert.equal(popup.doc.activeElement, result);
+    assert.equal(result.getAttribute('aria-label'), 'Delivery result');
+    assert.match(result.textContent, /Read the listing again/);
+    assert.doesNotMatch(result.textContent, /reached Kareero/);
+    const recovery = popup.nextTabTarget();
+    assert.equal(recovery?.textContent, 'Read this listing again');
+    if (firefoxPermission) {
+      containsAction(result, result, 389);
+      containsAction(recovery, result, 389);
+    }
+    recovery.focus();
+    if (firefoxPermission) assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
+    await recovery.listeners.get('click')({isTrusted: false});
+    assert.equal(preview.hidden, true);
+    await popup.press(recovery.id); popup.reveal();
+    assert.equal(popup.doc.activeElement, read);
+    assert.equal(preview.hidden, false);
+    assert.equal(send.hidden, false);
+    assert.equal(recovery.hidden, true);
+    assert.deepEqual(popup.calls, ['load', 'send']);
+  });
+});
+
+test('pending Check and Retry remain revealable through resize only while the position is owned', async t => {
+  for (const action of ['check', 'retry']) for (const change of ['held', 'scroll', 'focus', 'blur', 'new capture']) {
+    await t.test(`${action} with ${change}`, async subtest => {
+      const pending = deferred();
+      subtest.after(() => pending.resolve());
+      const popup = await mountDeliveryPopup(subtest, {
+        send: message => deliveryState('UNCONFIRMED', {operationToken: message.operationToken, canCheck: true}),
+        check: async message => {
+          if (action === 'check') await pending.promise;
+          return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: message.operationToken,
+            canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+        },
+        retry: () => pending.promise,
+      });
+      popup.doc.documentElement.clientHeight = 280;
+      popup.boxes.retry = [226, 270];
+      popup.elements.get('send').focus();
+      await popup.press('send'); popup.reveal();
+      const control = popup.elements.get(action);
+      if (action === 'retry') {
+        await popup.press('check');
+        control.focus(); popup.reveal();
+      }
+      const settling = popup.press(action);
+      popup.reveal();
+      if (change === 'scroll') {
+        popup.scroll.scrollTop = 13;
+        popup.view.dispatchEvent(new Event('scroll'));
+        assert.equal(popup.doc.activeElement, control);
+      } else if (change === 'focus') popup.elements.get('read').focus();
+      else if (change === 'blur') {
+        popup.doc.focused = false;
+        popup.view.dispatchEvent(new Event('blur'));
+      } else if (change === 'new capture') await popup.press('read');
+      popup.doc.documentElement.clientHeight = 180;
+      popup.view.dispatchEvent(new Event('resize')); popup.reveal();
+      const expected = change === 'held' ? popup.boxes[action][1] + 5 - 180 : change === 'scroll' ? 13 : 0;
+      assert.equal(popup.scroll.scrollTop, expected);
+      if (change === 'held') containsAction(control, popup.elements.get('delivery-status'), 180);
+      pending.resolve(); await settling;
+      assert.deepEqual(popup.calls, action === 'check' ? ['load', 'send', 'check'] : ['load', 'send', 'check', 'retry']);
+    });
+  }
+});
+
+test('late Retry repairs a focused Check only when Check disappears', async t => {
+  for (const canCheck of [false, true]) await t.test(canCheck ? 'Check survives' : 'Check disappears', async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    let token;
+    const popup = await mountDeliveryPopup(subtest, {
+      send(message) {
+        token = message.operationToken;
+        return deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true});
+      },
+      check: () => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: token,
+        canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
+      retry: () => pending.promise,
+    }, {firefoxPermission: {async getAll() { return firefoxGrants; },
+      async request() { assert.fail('focus repair must not request permission'); }}});
+    popup.doc.documentElement.clientHeight = 600;
+    const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+    send.focus(); await popup.press('send'); popup.reveal();
+    assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
+    await popup.press('check'); popup.reveal();
+    assert.equal(popup.nextTabTarget(), retry);
+    retry.focus();
+    const settling = popup.press('retry');
+    assert.equal(popup.nextTabTarget('backward'), check);
+    check.focus(); popup.reveal();
+    assert.equal(check.getAttribute('aria-disabled'), 'true');
+    await popup.press('check');
+    pending.resolve(deliveryState('COMMITTED', {operationToken: token, received: true, canCheck}));
+    await settling; popup.reveal();
+    assert.equal(check.hidden, !canCheck);
+    assert.equal(popup.doc.activeElement, canCheck ? check : result);
+    containsAction(popup.doc.activeElement, result, 389);
+    assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+  });
 });
 
 test('Retry only becomes available after Check and settles on the next action without clipping', async t => {
@@ -906,9 +1055,11 @@ test('Firefox without the exact Chromium delivery marker retains Read with no de
   f.api.runtime = {getManifest: () => ({permissions: ['nativeMessaging'], background: {scripts: ['listing-delivery-background.mjs']}}), sendMessage: (...args) => messages.push(args)};
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
+  elements.set('read-again', {hidden: true, addEventListener() {}});
   const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
   const controller = mountPopup(doc, f.api); await flush(); assert.deepEqual(messages, []); assert.equal(elements.get('delivery').hidden, true);
-  await elements.get('read').handlers.click({isTrusted: true}); assert.equal(elements.get('preview').hidden, false); assert.deepEqual(messages, []); controller.dispose();
+  await elements.get('read').handlers.click({isTrusted: true}); assert.equal(elements.get('preview').hidden, false);
+  assert.equal(elements.get('read-again').hidden, true); assert.deepEqual(messages, []); controller.dispose();
 });
 
 test('malformed delivery state and missing capability cannot enable a send', async () => {
