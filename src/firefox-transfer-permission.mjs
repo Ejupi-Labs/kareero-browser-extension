@@ -20,7 +20,7 @@ async function requestTransferGrant(api, event) {
     if (granted === true) return readGrant(api);
     return granted === false ? false : null;
   } catch {
-    return null;
+    return readGrant(api);
   }
 }
 
@@ -72,7 +72,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     button.hidden = allowed || result === null || !supported;
     button.disabled = false;
     status.textContent = allowed ? 'Local delivery is allowed.'
-      : result === null || !supported ? 'Firefox delivery permission is unavailable. You can still read this listing.'
+      : result === null || !supported ? 'Firefox delivery permission is unavailable. Reopen this popup to check again.'
       : message || 'Local delivery is off. You can read and preview. Choose Allow local delivery to send a reviewed listing.';
     changed();
     if (hadFocus && button.hidden) {
