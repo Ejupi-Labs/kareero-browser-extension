@@ -533,8 +533,9 @@ function mockPopupTransport(t, runtime) {
 async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true} = {}) {
   const {api, controller: unused, events} = setup();
   unused.dispose();
+  let title = observation.title;
   api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a',
-    result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+    result: request.args ? {kind: 'preview', observation: {...observation, title, observedAt: request.args[1]}} : true}];
   const loaded = deferred(), calls = [];
   api.runtime = {
     getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
@@ -542,7 +543,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       calls.push(message.action);
       let result;
       if (message.action === 'load') {
-        result = deliveryState('EMPTY', {canSend: true});
+        result = responses.load?.() ?? deliveryState('EMPTY', {canSend: true});
         loaded.resolve();
       } else {
         const defaults = message.action === 'send' ? {received: true, canCheck: true, operationToken: message.operationToken}
@@ -559,6 +560,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   const frames = new Map(), elements = new Map();
   const boxes = {send: [100, 145], check: [178, 222], 'delivery-status': [148, 169], read: [48, 93]};
   const view = Object.assign(new EventTarget(), {
+    setTimeout, clearTimeout,
     requestAnimationFrame(callback) { const frame = Symbol(); frames.set(frame, callback); return frame; },
     cancelAnimationFrame(frame) { frames.delete(frame); },
     getComputedStyle() { return {outlineStyle: 'solid', outlineWidth: '2px', outlineOffset: '3px'}; },
@@ -569,8 +571,16 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     hasFocus() { return this.focused; }, getElementById: id => elements.get(id), defaultView: view,
   });
   const root = {children: [], classList: new Set()};
+  function dispatch(type, properties) {
+    const event = new Event(type, {cancelable: true});
+    for (const [name, value] of Object.entries(properties)) Object.defineProperty(event, name, {value});
+    doc.dispatchEvent(event);
+    return event;
+  }
   const makeNode = (tag, id = '') => ({
-    tag, id, textContent: '', hidden: false, attributes: new Map(), listeners: new Map(), children: [],
+    tag, id, text: '', hidden: false, attributes: new Map(), listeners: new Map(), children: [],
+    get textContent() { return this.text + this.children.map(node => node.textContent).join(''); },
+    set textContent(value) { this.text = value; this.children = []; },
     append(...children) {
       for (const child of children) { this.children.push(child); child.parentElement = this; }
     },
@@ -591,7 +601,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       return null;
     },
     addEventListener(key, callback) { this.listeners.set(key, callback); },
-    focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); },
+    focus() {
+      if (doc.activeElement === this) return;
+      doc.activeElement = this;
+      dispatch('focusin', {target: this, isTrusted: true});
+    },
     getBoundingClientRect() {
       const [top, bottom] = firefoxPermission && this.parentElement ? flowBoxes().get(this) ?? [0, 0] : boxes[id] ?? [0, 0];
       return {top: top - scroll.scrollTop, bottom: bottom - scroll.scrollTop};
@@ -630,9 +644,13 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   readPanel.append(elements.get('read'), elements.get('status'));
   const delivery = elements.get('delivery');
   const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');
-  const statusTag = markup.match(/<p\b[^>]*\bid="delivery-status"[^>]*>/)?.[0];
-  for (const [, attribute, value] of statusTag.matchAll(/([\w-]+)="([^"]*)"/g)) {
-    elements.get('delivery-status').setAttribute(attribute, value);
+  for (const [, tag, id] of markup.matchAll(/(<(?:p|button)\b[^>]*\bid="(delivery-status|send|check|retry)"[^>]*>)/g)) {
+    for (const [, attribute, value] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) elements.get(id).setAttribute(attribute, value);
+  }
+  if (markup.includes('id="delivery-message"')) {
+    const message = makeNode('span', 'delivery-message');
+    elements.set(message.id, message);
+    elements.get('delivery-status').append(message);
   }
   const readAgain = markup.match(/<button\b[^>]*\bid="read-again"[^>]*>([^<]+)<\/button>/);
   if (readAgain) {
@@ -659,9 +677,19 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     const candidates = direction === 'backward' ? order.slice(0, current).reverse() : order.slice(current + 1);
     return candidates.find(node => ['button', 'summary'].includes(node.tag) && !node.disabled && !node.closest('[hidden]'));
   };
+  const tabKey = (direction = 'forward', properties = {}) => dispatch('keydown', {
+    key: 'Tab', shiftKey: direction === 'backward', target: doc.activeElement, isTrusted: true, ...properties,
+  });
   return {
     doc, view, boxes, scroll, calls, events, controller, press, elements, root,
     nextTabTarget: sequential,
+    setTitle(value) { title = value; },
+    tabKey,
+    tab(direction = 'forward', properties) {
+      const event = tabKey(direction, properties);
+      if (!event.defaultPrevented) sequential(direction)?.focus();
+      dispatch('keyup', {key: 'Tab', isTrusted: true});
+    },
     reveal() { for (const [frame, callback] of [...frames]) if (frames.delete(frame)) callback(); },
   };
 }
@@ -702,7 +730,7 @@ test('Firefox fits settled delivery above the toolbar crop with a taller inner d
   assert.equal(popup.doc.activeElement, check);
   assert.equal(retry.hidden, false);
   containsAction(check, result, 389);
-  retry.focus(); popup.reveal();
+  popup.tab(); popup.reveal();
   containsAction(retry, result, 389);
   await popup.press('retry'); popup.reveal();
   assert.equal(popup.doc.activeElement, result);
@@ -915,7 +943,8 @@ test('pending Check and Retry remain revealable through resize only while the po
 });
 
 test('late Retry repairs a focused Check only when Check disappears', async t => {
-  for (const canCheck of [false, true]) await t.test(canCheck ? 'Check survives' : 'Check disappears', async subtest => {
+  for (const canCheck of [false, true]) for (const reentered of [false, true]) await t.test(
+    `${canCheck ? 'Check survives' : 'Check disappears'} ${reentered ? 'after re-entry' : 'without blur'}`, async subtest => {
     const pending = deferred();
     subtest.after(() => pending.resolve());
     let token;
@@ -935,10 +964,15 @@ test('late Retry repairs a focused Check only when Check disappears', async t =>
     assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
     await popup.press('check'); popup.reveal();
     assert.equal(popup.nextTabTarget(), retry);
-    retry.focus();
+    popup.tab();
     const settling = popup.press('retry');
+    if (reentered) {
+      popup.view.dispatchEvent(new Event('blur'));
+      popup.doc.activeElement = null;
+      retry.focus();
+    }
     assert.equal(popup.nextTabTarget('backward'), check);
-    check.focus(); popup.reveal();
+    popup.tab('backward'); popup.reveal();
     assert.equal(check.getAttribute('aria-disabled'), 'true');
     await popup.press('check');
     pending.resolve(deliveryState('COMMITTED', {operationToken: token, received: true, canCheck}));
@@ -948,6 +982,180 @@ test('late Retry repairs a focused Check only when Check disappears', async t =>
     containsAction(popup.doc.activeElement, result, 389);
     assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
     assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+  });
+});
+
+test('Tab away and back can own the same Send when it disappears', async t => {
+  for (const reentered of [false, true]) await t.test(reentered ? 'after blur' : 'without blur', async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    const popup = await mountDeliveryPopup(subtest, {send: async message => {
+      await pending.promise;
+      return deliveryState('COMMITTED', {operationToken: message.operationToken, received: true, canCheck: true});
+    }});
+    const [send, check, read] = ['send', 'check', 'read'].map(id => popup.elements.get(id));
+    send.focus();
+    const settling = popup.press('send');
+    if (reentered) {
+      popup.view.dispatchEvent(new Event('blur'));
+      popup.doc.activeElement = null;
+      send.focus();
+    }
+    popup.tab('backward');
+    assert.equal(popup.doc.activeElement, read);
+    popup.tab('forward', {repeat: true});
+    assert.equal(popup.doc.activeElement, send);
+    assert.equal(send.getAttribute('aria-disabled'), 'true');
+    await popup.press('send');
+    pending.resolve(); await settling; popup.reveal();
+    assert.deepEqual(popup.calls, ['load', 'send']);
+    assert.equal(send.hidden, true);
+    assert.equal(popup.doc.activeElement?.id, check.id);
+    containsAction(check, popup.elements.get('delivery-status'), 200);
+  });
+});
+
+function retryResponses(pending, canCheck = false) {
+  let operationToken;
+  return {
+    send(message) {
+      operationToken = message.operationToken;
+      return deliveryState('UNCONFIRMED', {operationToken, canCheck: true});
+    },
+    check: () => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken, canCheck: true,
+      canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
+    async retry() {
+      await pending.promise;
+      return deliveryState('COMMITTED', {operationToken, received: true, canCheck});
+    },
+  };
+}
+
+test('Retry only repairs a fresh local keyboard position after return', async t => {
+  for (const route of ['same Retry without blur', 'same Retry after blur', 'restored Retry', 'restored Check',
+    'untrusted Tab', 'expired Tab', 'canceled Tab', 'later scroll', 'later blur', 'closed']) await t.test(route, async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    const popup = await mountDeliveryPopup(subtest, retryResponses(pending), {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, async request() { assert.fail('navigation cannot request permission'); },
+    }});
+    popup.doc.documentElement.clientHeight = 600;
+    const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+    send.focus(); await popup.press('send'); popup.reveal();
+    await popup.press('check');
+    popup.tab(); popup.reveal();
+    assert.equal(popup.doc.activeElement, retry);
+    const settling = popup.press('retry'); popup.reveal();
+    const restored = route === 'restored Check' ? check : retry;
+    if (route !== 'same Retry without blur') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+      popup.doc.activeElement = null;
+      popup.doc.focused = true;
+      restored.focus();
+    }
+    if (route === 'untrusted Tab') {
+      popup.tab('forward', {isTrusted: false});
+      popup.tab('backward', {isTrusted: false});
+    } else if (['expired Tab', 'canceled Tab'].includes(route)) {
+      popup.tab();
+      const event = popup.tabKey('backward');
+      if (route === 'expired Tab') await new Promise(resolve => setTimeout(resolve, 0));
+      else event.preventDefault();
+      retry.focus();
+    } else if (!route.startsWith('restored')) {
+      popup.tab();
+      assert.equal(popup.doc.activeElement?.textContent, 'Pair with the desktop');
+      popup.tab('backward');
+      assert.equal(popup.doc.activeElement, retry);
+    }
+    if (route === 'later scroll') {
+      popup.scroll.scrollTop = 13;
+      popup.view.dispatchEvent(new Event('scroll'));
+    } else if (route === 'later blur') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    } else if (route === 'closed') popup.view.dispatchEvent(new Event('pagehide'));
+    if (route.startsWith('restored')) {
+      popup.doc.documentElement.clientHeight = 150;
+      popup.view.dispatchEvent(new Event('resize')); popup.reveal();
+    }
+    pending.resolve(); await settling; popup.reveal();
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+    if (route === 'closed') {
+      assert.equal(popup.doc.activeElement, retry);
+      assert.equal(retry.hidden, false);
+      return;
+    }
+    assert.match(result.textContent, /reached Kareero/);
+    assert.equal(retry.hidden, true);
+    if (route.startsWith('same Retry')) {
+      assert.equal(popup.doc.activeElement?.id, result.id);
+      containsAction(result, result, 389);
+      popup.tab();
+      assert.equal(popup.doc.activeElement?.textContent, 'Pair with the desktop');
+    } else {
+      assert.equal(popup.doc.activeElement?.id, restored.id);
+      assert.equal(popup.scroll.scrollTop, route === 'later scroll' ? 13 : 0);
+    }
+  });
+});
+
+test('a queued shrink still reveals a surviving Check when Retry settles first', async t => {
+  for (const order of ['settlement first', 'frame first', 'coalesced resize', 'deliberate scroll', 'later blur']) await t.test(order, async subtest => {
+    const pending = deferred();
+    subtest.after(() => pending.resolve());
+    const popup = await mountDeliveryPopup(subtest, retryResponses(pending, true));
+    popup.doc.documentElement.clientHeight = 300;
+    popup.boxes.check = [200, 244];
+    popup.boxes.retry = [224, 268];
+    const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+    send.focus(); await popup.press('send'); popup.reveal();
+    await popup.press('check'); popup.reveal();
+    popup.tab();
+    assert.equal(popup.doc.activeElement, retry);
+    const settling = popup.press('retry');
+    popup.tab('backward');
+    if (order !== 'coalesced resize') popup.reveal();
+    popup.doc.documentElement.clientHeight = 180;
+    popup.view.dispatchEvent(new Event('resize'));
+    if (order === 'frame first') popup.reveal();
+    pending.resolve(); await settling;
+    if (order === 'deliberate scroll') {
+      popup.scroll.scrollTop = 13;
+      popup.view.dispatchEvent(new Event('scroll'));
+    } else if (order === 'later blur') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    }
+    popup.reveal();
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(popup.scroll.scrollTop, order === 'deliberate scroll' ? 13 : order === 'later blur' ? 0 : 69);
+    if (order.endsWith('first') || order === 'coalesced resize') containsAction(check, result, 180);
+  });
+});
+
+test('paired popup descriptions resolve to the changing result separately from its name', async t => {
+  for (const mode of ['Chromium', 'Firefox']) await t.test(mode, async subtest => {
+    const firefoxPermission = mode === 'Firefox' ? {async getAll() { return firefoxGrants; },
+      async request() { assert.fail('result rendering cannot request permission'); }} : null;
+    const popup = await mountDeliveryPopup(subtest, {check: message => deliveryState('COMMITTED', {
+      operationToken: message.operationToken, received: true, canCheck: true, currentSlot: {state: 'EMPTY', checkedAt},
+    })}, {firefoxPermission});
+    const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
+    const descriptions = () => [send, check, retry, result].map(node => popup.doc.getElementById(node.getAttribute('aria-describedby')));
+    assert.equal(result.getAttribute('aria-label'), 'Delivery result');
+    for (const message of descriptions()) assert.equal(message?.id, 'delivery-message');
+    assert.equal(result.hidden, true);
+    send.focus(); await popup.press('send');
+    assert.equal(result.hidden, false);
+    for (const message of descriptions()) assert.equal(message.textContent, 'This send reached Kareero on this device.');
+    await popup.press('check');
+    for (const message of descriptions()) assert.equal(message.textContent,
+      'This send reached Kareero on this device. No listing was waiting at the last check.');
+    assert.equal(result.getAttribute('aria-label'), 'Delivery result');
+    assert.deepEqual(popup.calls, ['load', 'send', 'check']);
   });
 });
 
@@ -981,27 +1189,47 @@ test('Retry only becomes available after Check and settles on the next action wi
   assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
 });
 
-test('previous-check recovery preserves the reviewed preview and focused Send control', async t => {
-  const f = setup(), elements = new Map(), messages = [];
-  let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
-  f.api.runtime = {
-    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
-    sendMessage: (message, callback) => {
-      messages.push(message.action);
-      if (message.action === 'load') { callback(deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true})); loaded(); }
-      else if (message.action === 'check') callback(deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}}));
-      else callback(deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true}));
-    },
-  };
-  f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
-  const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
-  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
-  mockPopupTransport(t, f.api.runtime);
-  const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.check(); await controller.read();
-  elements.get('send').focus(); await controller.send();
-  assert.equal(doc.activeElement, elements.get('send')); assert.equal(elements.get('send').hidden, false); assert.equal(elements.get('send').attributes['aria-disabled'], 'true');
-  assert.equal(elements.get('preview').hidden, false); assert.equal(elements.get('title').textContent, observation.title); assert.equal(elements.get('check').hidden, false);
-  assert.deepEqual(messages, ['load','check','send']); controller.dispose();
+test('a previous-check refusal repairs disabled Send only for the same reviewed capture', async t => {
+  for (const readAgain of [false, true]) await t.test(readAgain ? 'later Read' : 'same capture', async subtest => {
+    const pending = deferred(), checks = [];
+    subtest.after(() => pending.resolve());
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('BUSY_REFUSED', {operationToken: previousOperation, canCheck: true, canSend: true}),
+      async send() {
+        await pending.promise;
+        return deliveryState('PREVIOUS_CHECK_REQUIRED', {operationToken: previousOperation, received: true, canCheck: true});
+      },
+      check(message) {
+        checks.push(message.operationToken);
+        return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, received: true, canCheck: true});
+      },
+    });
+    const [send, check, read, result, preview, title] = ['send', 'check', 'read', 'delivery-status', 'preview', 'title'].map(id => popup.elements.get(id));
+    send.focus();
+    const settling = popup.press('send'); popup.reveal();
+    assert.equal(popup.doc.activeElement, send);
+    assert.equal(send.getAttribute('aria-disabled'), 'true');
+    if (readAgain) {
+      read.focus();
+      popup.setTitle('Another synthetic reviewed listing');
+      await popup.press('read');
+    }
+    pending.resolve(); await settling; popup.reveal();
+    assert.equal(preview.hidden, false);
+    assert.equal(title.textContent, readAgain ? 'Another synthetic reviewed listing' : observation.title);
+    assert.equal(send.hidden, false);
+    assert.equal(send.getAttribute('aria-disabled'), 'true');
+    assert.equal(check.hidden, false);
+    assert.equal(check.getAttribute('aria-disabled'), 'false');
+    assert.equal(popup.doc.activeElement?.id, readAgain ? read.id : check.id);
+    if (readAgain) assert.equal(popup.scroll.scrollTop, 0);
+    else containsAction(check, result, 200);
+    await popup.press('send');
+    assert.match(result.textContent, /Check the previous send/);
+    await popup.press('check');
+    assert.deepEqual(checks, [previousOperation]);
+    assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+  });
 });
 
 test('a late predecessor refusal preserves the focused Check control and preview', async t => {
@@ -1020,7 +1248,7 @@ test('a late predecessor refusal preserves the focused Check control and preview
   };
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
   const doc = {activeElement: null, getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
-  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'delivery-message', 'send', 'check', 'retry']) elements.set(id, {textContent:'',hidden:false,attributes:{},handlers:{},setAttribute(k,v) {this.attributes[k]=v;},addEventListener(k,fn) {this.handlers[k]=fn;},focus() {doc.activeElement=this;}});
   mockPopupTransport(t, f.api.runtime);
   const controller = mountPopup(doc, f.api); await loadedPromise; await flush(); await controller.read(); await controller.send();
   elements.get('check').focus(); const pendingCheck = controller.check(); await flush();
@@ -1038,7 +1266,7 @@ test('Chromium popup loads metadata only and accepts delivery only from a truste
     sendMessage: (message, callback) => { messages.push(message); if (message.action === 'load') { callback(deliveryState('EMPTY', {canSend: true})); loaded(); } else callback(deliveryState('UNCONFIRMED', {canCheck: true, operationToken: message.operationToken})); },
   };
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
-  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'delivery-message', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
   const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
   mockPopupTransport(t, f.api.runtime);
   const controller = mountPopup(doc, f.api);
@@ -1054,7 +1282,7 @@ test('Firefox without the exact Chromium delivery marker retains Read with no de
   const f = setup(), elements = new Map(), messages = [];
   f.api.runtime = {getManifest: () => ({permissions: ['nativeMessaging'], background: {scripts: ['listing-delivery-background.mjs']}}), sendMessage: (...args) => messages.push(args)};
   f.api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a', result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
-  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'delivery-message', 'send', 'check', 'retry']) elements.set(id, {textContent: '', hidden: false, attributes: {}, handlers: {}, setAttribute(k,v) {this.attributes[k]=v;}, addEventListener(k,fn) {this.handlers[k]=fn;}});
   elements.set('read-again', {hidden: true, addEventListener() {}});
   const doc = {getElementById: id => elements.get(id), defaultView: {addEventListener() {}}};
   const controller = mountPopup(doc, f.api); await flush(); assert.deepEqual(messages, []); assert.equal(elements.get('delivery').hidden, true);

@@ -312,7 +312,9 @@ function revealDeliveryResult(doc, focus, status) {
 function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
   const win = doc.defaultView;
   const actions = Object.values(controls);
+  const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
+  let resizeQueued = false, tab = null, tabExpiry = null;
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
     if (scrollTop !== position) { scrollTop = position; interaction++; }
@@ -325,12 +327,16 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
   };
   const clear = () => {
     current = null;
+    resizeQueued = false;
     if (frame !== null) { win.cancelAnimationFrame(frame); frame = null; }
   };
-  const schedule = position => {
-    if (!owns(position) || !win.requestAnimationFrame || frame !== null) return;
+  const schedule = (position, resized = false) => {
+    if (!owns(position) || !win.requestAnimationFrame) return;
+    resizeQueued ||= resized;
+    if (frame !== null) return;
     frame = win.requestAnimationFrame(() => {
       frame = null;
+      resizeQueued = false;
       if (current !== position || !owns(position)) return;
       const target = position.element;
       if (target.hidden || target.closest?.('[hidden]')) return;
@@ -338,17 +344,38 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
       scrollTop = doc.scrollingElement?.scrollTop;
     });
   };
-  const focusChanged = () => {
+  const forgetTab = () => {
+    tab = null;
+    if (tabExpiry !== null) { win.clearTimeout(tabExpiry); tabExpiry = null; }
+  };
+  const keyDown = event => {
+    forgetTab();
+    if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
+    tab = {event, from: doc.activeElement};
+    // Native sequential focus can follow key dispatch, but a later task must
+    // not use this key to explain an unrelated focus restoration.
+    tabExpiry = win.setTimeout(forgetTab, 0);
+  };
+  const keyUp = event => { if (event.key === 'Tab') forgetTab(); };
+  const focusChanged = event => {
+    const target = doc.activeElement;
+    const navigated = tab && !tab.event.defaultPrevented && event.isTrusted &&
+      event.target === target && target !== tab.from && doc.hasFocus?.();
+    forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
     clear();
-    if (actions.includes(doc.activeElement) || doc.activeElement === status) {
-      current = snapshot(doc.activeElement);
+    if (navigated && actions.includes(target)) {
+      current = snapshot(target);
       schedule(current);
     }
   };
-  const resize = () => schedule(current);
-  const blur = () => { interaction++; clear(); };
+  const resize = () => schedule(current, true);
+  const blur = () => { interaction++; forgetTab(); clear(); };
+  doc.addEventListener?.('keydown', keyDown, true);
+  doc.addEventListener?.('keyup', keyUp, true);
+  doc.addEventListener?.('pointerdown', forgetTab, true);
   doc.addEventListener?.('focusin', focusChanged);
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', readScroll, {passive: true});
@@ -365,19 +392,21 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
     beforeRender(position) {
       let focus = null;
       if (owns(position)) focus = position;
-      else if (position && current?.element !== position.element && actions.includes(current?.element) && owns(current)) focus = current;
+      else if (position && actions.includes(current?.element) && owns(current)) focus = current;
+      const revealAfterResize = focus !== null && focus === current && resizeQueued;
+      forgetTab();
       clear();
-      return focus;
+      return focus && {focus, revealAfterResize};
     },
-    settle(position, focus, sectionHidden) {
+    settle(position, {focus, revealAfterResize}, sectionHidden) {
       let target = focus.element;
-      if (sectionHidden || target.hidden) {
-        target = sectionHidden ? read : actions.find(control =>
-          !control.hidden && control.getAttribute?.('aria-disabled') !== 'true') ?? (status.textContent ? status : read);
+      if (sectionHidden || !usable(target)) {
+        target = sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
         target.focus({preventScroll: true});
       } else if (focus !== position) {
-        // A control reached during the wait survived. Leave its position alone.
+        // Keep the new keyboard position and any resize it already owned.
         current = focus;
+        if (revealAfterResize) schedule(current, true);
         return;
       }
       scrollTop = doc.scrollingElement?.scrollTop;
@@ -388,7 +417,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
       schedule(current);
     },
     dispose() {
+      forgetTab();
       clear();
+      doc.removeEventListener?.('keydown', keyDown, true);
+      doc.removeEventListener?.('keyup', keyUp, true);
+      doc.removeEventListener?.('pointerdown', forgetTab, true);
       doc.removeEventListener?.('focusin', focusChanged);
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', readScroll);
@@ -400,6 +433,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus) {
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
+  const deliveryMessage = doc.getElementById('delivery-message');
   const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
@@ -412,7 +446,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const consent = firefoxConsent?.(doc, api, () => controller?.refresh());
   const deliveryClient = enabled || consent
     ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api, !!consent)) : null;
-  const hasDeliveryControls = deliverySection && deliveryStatus && Object.values(deliveryButtons).every(Boolean);
+  const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   const presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status) : null;
   const view = {deliveryStarted: presentation?.started, dispose() {
@@ -434,7 +468,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (!hasDeliveryControls) return;
     deliverySection.hidden = !delivery.visible || !!consent && !consent.allowed();
-    deliveryStatus.textContent = delivery.message;
+    deliveryStatus.hidden = !delivery.message;
+    deliveryMessage.textContent = delivery.message;
     for (const [name, control] of Object.entries(deliveryButtons)) {
       control.hidden = !delivery[name];
       control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
