@@ -33,6 +33,7 @@ export function mountFirefoxConsent(doc, api, changed) {
   button.hidden = true;
   button.textContent = 'Allow local delivery';
   button.className = 'secondary';
+  button.setAttribute('aria-describedby', 'local-delivery-status');
   const details = doc.createElement('details');
   const summary = doc.createElement('summary');
   summary.textContent = 'Pair with the desktop';
@@ -40,24 +41,29 @@ export function mountFirefoxConsent(doc, api, changed) {
   setup.textContent = 'Use the Firefox pairing command from the matching Kareero desktop build under this OS account. The host can receive only from the Kareero Listing Inbox add-on. Pairing alone sends nothing.';
   details.append(summary, setup);
   const status = doc.createElement('p');
+  status.id = 'local-delivery-status';
   status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.setAttribute('aria-atomic', 'true');
   region.append(explainer, details, button, status);
   doc.getElementById('delivery').before(region);
   let allowed = false, revision = 0, disposed = false;
   const supported = typeof api.permissions?.getAll === 'function' && typeof api.permissions?.request === 'function';
   const settle = (result, ticket, message = '') => {
     if (disposed || ticket !== revision) return;
-    const hadFocus = doc.activeElement === button;
+    const hadFocus = doc.activeElement === button && doc.hasFocus?.() !== false;
     allowed = result === true;
     button.hidden = allowed || result === null || !supported;
     button.disabled = false;
     status.textContent = allowed ? 'Local delivery is allowed. Choose Send when your preview is ready.'
       : result === null || !supported ? 'Firefox delivery permission is unavailable. You can still read this listing.'
-      : message || 'You can read and preview without local delivery.';
+      : message || 'Local delivery is off. You can read and preview. Choose Allow local delivery to send a reviewed listing.';
     changed();
     if (hadFocus && button.hidden) {
       const send = doc.getElementById('send');
-      (send && !send.hidden && !send.closest('[hidden]') ? send : doc.getElementById('read')).focus();
+      const canSend = allowed && send && !send.hidden && !send.closest('[hidden]') &&
+        !send.disabled && send.getAttribute('aria-disabled') !== 'true';
+      (canSend ? send : doc.getElementById('read')).focus();
     }
   };
   const refresh = () => {
@@ -71,7 +77,7 @@ export function mountFirefoxConsent(doc, api, changed) {
     const ticket = ++revision;
     const result = allowFirefoxTransfer(api, event);
     button.disabled = true;
-    void result.then(value => settle(value, ticket, 'Local delivery was not enabled. Your preview stays available.'));
+    void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
   });
   api.permissions?.onAdded?.addListener(refresh);
   api.permissions?.onRemoved?.addListener(refresh);

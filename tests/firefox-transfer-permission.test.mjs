@@ -45,8 +45,10 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   const nodes = [];
   const node = tag => {
     const listeners = new Map();
+    const attributes = new Map();
     const element = {
-      tag, addEventListener: (key, fn) => listeners.set(key, fn), append() {}, before() {}, setAttribute() {},
+      tag, addEventListener: (key, fn) => listeners.set(key, fn), append() {}, before() {},
+      setAttribute: (key, value) => attributes.set(key, value), getAttribute: key => attributes.get(key),
       activate() { listeners.get('click')?.({isTrusted: true}); }, focus() { doc.activeElement = element; },
       closest: () => null,
     };
@@ -54,7 +56,8 @@ test('permission setup, refusal and revocation keep the local preview usable', a
     return element;
   };
   const controls = new Map(['read','send','delivery'].map(id => [id, node(id)]));
-  const doc = {getElementById: id => controls.get(id), createElement: node, activeElement: null};
+  const doc = {getElementById: id => controls.get(id), createElement: node, activeElement: null,
+    focused: true, hasFocus() { return this.focused; }};
   let effective = {}, accept = false, requests = 0;
   const permissions = {
     getAll: async () => effective, onAdded: event(), onRemoved: event(),
@@ -74,6 +77,9 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   setup.activate();
   await flush();
   assert.match(status.textContent, /preview stays available/i);
+  assert.match(status.textContent, /local delivery is off/i);
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
   assert.equal(doc.activeElement, setup);
   accept = true;
   setup.activate();
@@ -88,4 +94,29 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   assert.equal(setup.hidden, false);
   assert.equal(requests, 2);
   consent.dispose();
+
+  const reopened = mountFirefoxConsent(doc, {permissions}, () => {});
+  const reopenedStatus = nodes.at(-1), reopenedAllow = nodes.filter(n => n.tag === 'button').at(-1);
+  await flush();
+  assert.match(reopenedStatus.textContent, /local delivery is off/i);
+  assert.match(reopenedStatus.textContent, /allow local delivery/i);
+  assert.equal(requests, 2);
+  reopenedAllow.focus();
+  doc.focused = false;
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(reopened.allowed(), true);
+  assert.equal(doc.activeElement, reopenedAllow, 'a stale active element does not establish popup focus');
+
+  effective = {permissions:[],data_collection:[]};
+  permissions.onRemoved.emit();
+  await flush();
+  doc.focused = true;
+  reopenedAllow.focus();
+  controls.get('send').setAttribute('aria-disabled', 'true');
+  reopenedAllow.activate();
+  await flush();
+  assert.equal(doc.activeElement, controls.get('read'), 'a visible but ineligible Send is not a grant fallback');
+  assert.equal(requests, 4);
+  reopened.dispose();
 });

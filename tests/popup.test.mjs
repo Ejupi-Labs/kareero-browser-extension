@@ -528,6 +528,181 @@ function mockPopupTransport(t, runtime) {
   };
 }
 
+async function mountDeliveryPopup(t, responses = {}) {
+  const {api, controller: unused, events} = setup();
+  unused.dispose();
+  api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a',
+    result: request.args ? {kind: 'preview', observation: {...observation, observedAt: request.args[1]}} : true}];
+  const loaded = deferred(), calls = [];
+  api.runtime = {
+    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
+    async sendMessage(message, reply) {
+      calls.push(message.action);
+      if (message.action === 'load') {
+        reply(deliveryState('EMPTY', {canSend: true}));
+        loaded.resolve();
+      } else {
+        const defaults = message.action === 'send' ? {received: true, canCheck: true, operationToken: message.operationToken}
+          : {received: true, canCheck: true, operationToken: message.operationToken, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}};
+        reply(await (responses[message.action]?.(message) ?? deliveryState(
+          message.action === 'send' ? 'COMMITTED' : 'RECORDED_FOR_THIS_SEND', defaults)));
+      }
+    },
+  };
+  mockPopupTransport(t, api.runtime);
+  const frames = new Map(), elements = new Map();
+  const boxes = {send: [100, 145], check: [178, 222], 'delivery-status': [148, 169], read: [48, 93]};
+  const view = Object.assign(new EventTarget(), {
+    requestAnimationFrame(callback) { const frame = Symbol(); frames.set(frame, callback); return frame; },
+    cancelAnimationFrame(frame) { frames.delete(frame); },
+    getComputedStyle() { return {outlineStyle: 'solid', outlineWidth: '2px', outlineOffset: '3px'}; },
+  });
+  const scroll = {scrollTop: 0};
+  const doc = Object.assign(new EventTarget(), {
+    activeElement: null, documentElement: {clientHeight: 200}, scrollingElement: scroll, focused: true,
+    hasFocus() { return this.focused; }, getElementById: id => elements.get(id), defaultView: view,
+  });
+  for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) {
+    elements.set(id, {
+      textContent: '', hidden: false, attributes: new Map(), listeners: new Map(),
+      setAttribute(key, value) { this.attributes.set(key, value); },
+      getAttribute(key) { return this.attributes.get(key); },
+      addEventListener(key, callback) { this.listeners.set(key, callback); },
+      focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); },
+      getBoundingClientRect() { const [top, bottom] = boxes[id] ?? [0, 0]; return {top: top - scroll.scrollTop, bottom: bottom - scroll.scrollTop}; },
+    });
+  }
+  const controller = mountPopup(doc, api);
+  t.after(() => controller.dispose());
+  await loaded.promise;
+  await flush();
+  await controller.read();
+  const press = id => elements.get(id).listeners.get('click')({isTrusted: true});
+  return {
+    doc, view, boxes, scroll, calls, events, controller, press, elements,
+    reveal() { for (const [frame, callback] of [...frames]) if (frames.delete(frame)) callback(); },
+  };
+}
+
+test('a keyboard Send reveals the focused Check and its whole outline and outcome', async t => {
+  const popup = await mountDeliveryPopup(t);
+  popup.elements.get('send').focus();
+  await popup.press('send');
+  popup.reveal();
+  assert.equal(popup.doc.activeElement, popup.elements.get('check'));
+  assert.match(popup.elements.get('delivery-status').textContent, /reached Kareero/);
+  assert.equal(popup.scroll.scrollTop, 27);
+  assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+test('a wrapped Check result and a smaller viewport reveal only the clipped portion', async t => {
+  const pending = deferred();
+  const popup = await mountDeliveryPopup(t, {check: message => pending.promise.then(() =>
+    deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, operationToken: message.operationToken,
+      currentSlot: {state: 'MATCHING_CURRENT', checkedAt}}))});
+  popup.scroll.scrollTop = 42;
+  popup.elements.get('send').focus();
+  await popup.press('send'); popup.reveal();
+  assert.equal(popup.scroll.scrollTop, 42);
+  const check = popup.press('check');
+  await flush();
+  popup.boxes.check = [211, 255];
+  popup.boxes['delivery-status'] = [148, 203];
+  pending.resolve(); await check; popup.reveal();
+  assert.equal(popup.doc.activeElement, popup.elements.get('check'));
+  assert.equal(popup.scroll.scrollTop, 60);
+  popup.doc.documentElement.clientHeight = 160;
+  popup.view.dispatchEvent(new Event('resize')); popup.reveal();
+  assert.equal(popup.scroll.scrollTop, 100);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
+test('settlement respects an independent focus move, scroll with retained focus, and blur', async t => {
+  for (const mode of ['focus', 'scroll', 'blur']) await t.test(mode, async subtest => {
+    const pending = deferred();
+    const reply = message => pending.promise.then(() => deliveryState('RECORDED_FOR_THIS_SEND', {
+      received: true, canCheck: true, operationToken: message.operationToken, currentSlot: {state: 'MATCHING_CURRENT', checkedAt},
+    }));
+    const popup = await mountDeliveryPopup(subtest, mode === 'scroll' ? {check: reply} : {send: reply});
+    const send = popup.elements.get('send');
+    send.focus();
+    let action, initiator = send;
+    if (mode === 'scroll') {
+      await popup.press('send'); popup.reveal();
+      initiator = popup.elements.get('check');
+      action = popup.press('check');
+      await popup.press('check');
+    } else {
+      action = popup.press('send');
+      await popup.press('send');
+    }
+    if (mode === 'focus') popup.elements.get('read').focus();
+    if (mode === 'scroll') {
+      popup.scroll.scrollTop = 15;
+      popup.view.dispatchEvent(new Event('scroll'));
+      assert.equal(popup.doc.activeElement, initiator);
+    }
+    if (mode === 'blur') {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    }
+    pending.resolve(); await action; popup.reveal();
+    assert.equal(popup.doc.activeElement, mode === 'focus' ? popup.elements.get('read') : initiator);
+    assert.equal(popup.scroll.scrollTop, mode === 'scroll' ? 15 : 0);
+    assert.match(popup.elements.get('delivery-status').textContent, /reached Kareero/);
+    assert.deepEqual(popup.calls, mode === 'scroll' ? ['load', 'send', 'check'] : ['load', 'send']);
+  });
+});
+
+test('a settlement can name the result while closure cancels its deferred reveal', async t => {
+  const popup = await mountDeliveryPopup(t, {send: message => deliveryState('COMMITTED', {
+    received: true, operationToken: message.operationToken,
+  })});
+  const outcome = popup.elements.get('delivery-status');
+  popup.boxes['delivery-status'] = [172, 216];
+  popup.elements.get('send').focus();
+  await popup.press('send');
+  assert.equal(popup.doc.activeElement, outcome);
+  popup.reveal();
+  assert.equal(popup.scroll.scrollTop, 21);
+  popup.doc.documentElement.clientHeight = 160;
+  popup.view.dispatchEvent(new Event('resize'));
+  popup.view.dispatchEvent(new Event('pagehide'));
+  popup.reveal();
+  assert.equal(popup.scroll.scrollTop, 21);
+  assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+test('Retry only becomes available after Check and settles on the next action without clipping', async t => {
+  let token;
+  const popup = await mountDeliveryPopup(t, {
+    send(message) {
+      token = message.operationToken;
+      return deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true});
+    },
+    check() {
+      return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: token, canCheck: true,
+        canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+    },
+    retry(message) {
+      assert.equal(message.retryToken, retryToken);
+      return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: token, received: true, canCheck: true});
+    },
+  });
+  popup.boxes.retry = [178, 222];
+  popup.elements.get('send').focus();
+  await popup.press('send'); popup.reveal();
+  assert.equal(popup.elements.get('retry').hidden, true);
+  await popup.press('check'); popup.reveal();
+  assert.equal(popup.elements.get('retry').hidden, false);
+  popup.elements.get('retry').focus();
+  popup.boxes.check = [211, 255];
+  await popup.press('retry'); popup.reveal();
+  assert.equal(popup.doc.activeElement, popup.elements.get('check'));
+  assert.equal(popup.scroll.scrollTop, 60);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+});
+
 test('previous-check recovery preserves the reviewed preview and focused Send control', async t => {
   const f = setup(), elements = new Map(), messages = [];
   let loaded; const loadedPromise = new Promise(resolve => { loaded = resolve; });
