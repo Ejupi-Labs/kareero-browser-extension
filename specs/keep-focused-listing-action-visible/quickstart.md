@@ -1,0 +1,40 @@
+# Verification guide · Keep the focused listing action visible
+
+Use only a reviewed candidate and a separately authorized installed exercise. Keep the candidate's actual user interface, permission handling and transport intact. Use the supported synthetic loopback listing from the [repository guide](../../README.md#kareero-listing-preview). Use a fresh ordinary-user profile and a compatible packaged Harness and receiver. Keep security settings and ordinary browser behavior. Clear or avoid pre-existing pairing only within disposable scopes you own. Never repeat a Send on uncertainty.
+
+## Source and package checks
+
+From the repository root, use the existing Node.js and PowerShell 7 check environment. Reuse the repository's [Chromium and Firefox package instructions](../../README.md#build-and-load-the-chromium-and-firefox-test-packages), [Safari build checks](../../README.md#safari-build-verification) and [repository check workflow](../../.github/workflows/checks.yml).
+
+```sh
+node --test tests/popup.test.mjs tests/firefox-transfer-permission.test.mjs tests/listing-delivery.test.mjs
+node --test tests/*.test.mjs
+node --test companion/tests/*.test.mjs
+python3 -B -m unittest discover -s companion/tests -p 'test_*.py'
+node --test tests/safari/source.test.mjs
+python3 -B tests/safari/bundle_shape.py
+```
+
+Build into new output directories. Record exact package variants and artifact digests. Check permissions and package contents for paired Firefox, ordinary Firefox, Chromium Listing Preview and affected Chrome browser session resources. Compare the deterministic Safari resource archive against the reviewed workflow pin. Bind applicable native Safari build or layout evidence separately. The source tests exercise view rules and command boundaries. The toolbar measurements below exercise actual layout and focus.
+
+## Installed scenario matrix
+
+Perform ordinary input through the real toolbar and browser prompt. Observe actual focus with an eligible read-only method that leaves it in place. Record the settled state before any corrective key or scroll. Preserve fixture and profile isolation across cases. Use separate clean permission cases so that a prior grant, denial or dismissal does not determine the next result.
+
+| Case | Observe and compare | Criteria |
+| --- | --- | --- |
+| **Confirmed Send and Check** | On the 1280 × 1024 reference display, reproduce the 600-pixel actual toolbar height. Begin with a reviewed synthetic listing and a usable Send. Activate Send once using Return. Record visible confirmation, new focus and full bounds of Check and its indicator. Activate Check using Space. When Check remains available, its identity and focus persist, receipt and occupancy remain distinct, and the complete button and indicator fit with the actionable outcome before another key. | SC-001, SC-002, SC-004 |
+| **Smaller viewport and long content** | Repeat the relevant transitions at a smaller available actual popup height and record the measured height. Include a long preview, a wrapped result and cases starting at the top and already scrolled. In a mounted case, shrink the viewport with the same action still focused and test reflow both when it remains visible and when it is clipped. Compare the minimum required reveal with the unchanged scroll position when it already fits, and verify that deferred reveal is discarded if the user moved away. Verify that only the document scrolls, Page Down can still reach longer content and keyboard traversal has no trap. The earlier smaller-display calibration ended before Send, so a smaller settled case needs its own evidence. | SC-001, SC-002 |
+| **Fallback, retry and late reply** | In mounted cases, keep focus stable while an action is pending and reject duplicate activation. On a disappearing action, verify enabled Check, a permitted Retry, Read for a fresh capture or a named result with a useful next Tab target. Verify confirmed receipt, same-attempt uncertainty, occupied status and an eligible Retry only after the existing positive check. Delay a reply while the user moves to another control or scrolls to read. Recheck after a newer render, document change, focus leaving the popup and close. Confirm no stale focus, scroll or status is applied. Use stock installed states for geometry and keyboard fallback wherever reachable. Label synthetic replies separately from stock transport. | SC-001, SC-002, SC-004 |
+| **Native consent and return** | Reach Allow local delivery by keyboard. Record which native buttons and actions Firefox actually exposes during grant, denial and dismissal and the actual effective grant and focus after return. Record whether the popup stays open. If Allow still owns popup focus when hidden after grant, verify enabled Send for the live preview or Read. If focus moved into browser chrome or page content, verify it stays there and use ordinary keyboard re-entry or toolbar reopening. If denied or dismissed, check that delivery stays off, the current preview stays readable where retained, and permission can be requested only by another trusted Allow action. Separately record any pointer input or missing native keyboard path. | SC-003, SC-004 |
+| **Invalidation and side effects** | Use Escape, reopen normally, and switch tabs or replace the active supported document. Verify that invalidated capture cannot Send and a fresh eligible Read is required. If a stale original Send remains reachable, use the existing controlled stale-preview test with the reviewed capture and confirm refusal before SUBMIT. Use the deterministic broker and permission seams to assert zero SUBMIT and permission requests from view events and zero SUBMIT from Check. A permitted Retry requires its own trusted action and original attempt. | SC-002, SC-003, SC-004 |
+| **Affected packages** | On paired Chromium, reproduce the Send and Check settle geometry and retain the same transaction semantics. Verify preview-only ordinary Firefox and Safari can Read without exposing delivery. Observe Safari layout on the affected shared resource candidate where applicable. Check the separate Chrome browser-session layout when the stylesheet changes and verify the read-only Companion package. | SC-005 |
+
+## Evidence and completion
+
+- Record the exact Extension and Harness source and package identities, installed receiver identity available to the test, browser build, OS, isolation, effective grants, test case and cleanup. Bind results to the tested candidate and CI results. Record viewport dimensions and actual document scroll before activation, at settlement and after a deliberate scroll where applicable.
+- Record focused role and computed name, whether focus stayed or moved, and the button, entire focus indicator, actionable outcome and available popup rectangles in one coordinate system. A semantic `visible` flag alone does not establish geometry. Capture the updated actionable status before extra input. Check status semantics and actual keyboard or assistive output where eligible. Record actual spoken announcements separately from programmatic status.
+- Record the observed permission requests, trusted activations, popup or broker operations, independently witnessed transport attempts where possible, and admitted commands and receipts as distinct measurements. A trusted click or matching receipt cannot establish the exact native attempt count. A prior confirmed receipt followed by Check does not establish a lost reply. Record the last confirmed state and leave exact counts or interaction and transport claims incomplete when the observation method cannot establish them.
+- Retain sanitized result records with the review. Mark each criterion passed, failed or incomplete with evidence. Call a case inapplicable only with supporting evidence and a reason. Keep private profiles, raw diagnostics and runner paths out of contributions. Remove only owned registration, packages and fixtures, close the isolated profile normally and record the observed cleanup.
+
+[Specification](spec.md) · [Plan](plan.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
