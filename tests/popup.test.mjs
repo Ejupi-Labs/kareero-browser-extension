@@ -622,11 +622,17 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     const height = node => {
       if (node.hidden) return 0;
       if (node.id === 'preview') return boxes.previewHeight ?? 600;
-      if (node.tag === 'details') return node.open ? 210 : 23;
-      if (node.tag === 'summary') return 23;
+      if (node.tag === 'details') return node.open ? 210 : 44;
+      if (node.tag === 'summary') return 44;
       if (node.tag === 'button') return 44;
+      // The reviewed header places Read next to the mark. Use the reference
+      // role, employer, source and two destination lines at the default scale.
+      if (node.id === 'read-panel') return node.getAttribute('data-preview') === 'true' ? 44 : 154;
+      if (node.id === 'identity') return 73;
+      if (node.id === 'destination') return 55;
+      if (node.id === 'local-delivery-disclosure' || node.id === 'local-delivery-status')
+        return Math.ceil(node.textContent.length / 48) * 20.25;
       if (node.tag === 'p') return node.textContent ? Math.ceil(node.textContent.length / 42) * 23 : 0;
-      if (node.id === 'read-panel') return 154;
       return node.children.reduce((sum, child) => sum + height(child), 0);
     };
     function measure(node, start) {
@@ -635,7 +641,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       if (!extent || ['preview', 'read-panel'].includes(node.id)) return;
       for (const child of node.children) { measure(child, start); start += height(child); }
     }
-    let top = 20;
+    let top = 14;
     for (const block of root.children) { measure(block, top); top += height(block) + 10; }
     return positions;
   }
@@ -645,6 +651,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     elements.set(id, makeNode(tag, id));
   }
   const readPanel = makeNode('section', 'read-panel');
+  elements.set('read-panel', readPanel);
   readPanel.append(elements.get('read'), elements.get('status'));
   const delivery = elements.get('delivery');
   const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');

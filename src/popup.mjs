@@ -93,7 +93,7 @@ function deliveryCopy(state, checked, previous) {
 export function createController({api, view, delivery = null, timeoutMs = 8000, now = () => new Date(), makeOperationId = () => globalThis.crypto.randomUUID()}) {
   let generation = 0, disposed = false, busy = false, context = null, observation = null, capture = null, readState = 'initial';
   let client = null, deliveryReady = false, deliveryBusy = null, deliveryState = null, deliveryChecked = false, attemptCapture = null, attemptToken = null, deliverySequence = 0, priorReceipt = false;
-  let deliveryGeneration = 0;
+  let deliveryGeneration = 0, permissionRevision = 0;
   let predecessor = null;
   const issuedOperations = new Set();
   const listeners = [];
@@ -220,7 +220,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       predecessor = previousToken === null ? null : {attempt: candidate, token: previousToken, capture: current, previousAttempt, generation};
     }
     const expectedOperation = attemptToken;
-    const token = ++deliverySequence, readToken = generation;
+    const token = ++deliverySequence, readToken = generation, permissionAtStart = permissionRevision;
     deliveryBusy = kind; deliveryGeneration = readToken;
     if (kind === 'send') { if (state.received) priorReceipt = true; attemptCapture = current; deliveryState = safeDelivery(); deliveryChecked = false; }
     if (kind === 'retry') { deliveryState = {...safeDelivery(), canCheck: state.canCheck}; deliveryChecked = false; }
@@ -229,7 +229,11 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     if (kind === 'check') { deliveryState = {...state, outcome: state.received ? 'RECORDED_FOR_THIS_SEND' : 'UNCONFIRMED', currentSlot: null, canRetry: false, canSend: false, retryToken: null}; deliveryChecked = false; }
     render();
     const presentation = view.deliveryStarted?.(kind);
-    const pending = Promise.resolve().then(() => kind === 'check' ? client.check(expectedOperation) : kind === 'retry' ? client.retry(current, state.retryToken) : client.send(current, expectedOperation)).catch(() => null);
+    const pending = Promise.resolve().then(() => {
+      if (kind === 'check') return client.check(expectedOperation);
+      if (kind === 'retry' && permissionAtStart !== permissionRevision) return null;
+      return kind === 'retry' ? client.retry(current, state.retryToken) : client.send(current, expectedOperation);
+    }).catch(() => null);
     const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
       && next?.operationToken === predecessor.token
       && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW'].includes(next.outcome);
@@ -264,6 +268,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
         if (stalePrevious) { attemptCapture = previousAttempt ?? current; attemptToken = previousToken; }
         if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
         deliveryState = next; deliveryChecked = kind === 'check';
+        if (permissionAtStart !== permissionRevision) forgetRetry();
         if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
           generation++; busy = false; context = null; capture = null; observation = null; readState = 'stale';
         }
@@ -294,6 +299,17 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }
     settle(result.value);
   }
+  function forgetRetry() {
+    // A receipt still belongs to its send. A one-use grant cannot outlive
+    // permission loss, even if an earlier Check returns after regrant.
+    if (!deliveryState?.canRetry) return;
+    deliveryState = safeDelivery(false, deliveryState.canCheck, deliveryState.operationToken);
+    deliveryChecked = false;
+  }
+  function refreshPermission(lost = false) {
+    if (lost) { permissionRevision++; forgetRetry(); }
+    render(null, 'permission');
+  }
   function dispose() {
     if (disposed) return;
     disposed = true; generation++; deliverySequence++; busy = false; context = null; capture = null; observation = null;
@@ -301,7 +317,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     view.dispose?.();
   }
   return {read, send: () => act('send'), check: () => act('check'), retry: () => act('retry'),
-    refreshPermission: () => render(null, 'permission'), dispose};
+    refreshPermission, dispose};
 }
 
 function outlineExtent(doc, element) {
@@ -513,6 +529,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       return doc.activeElement === target && doc.hasFocus?.() !== false ? snapshot(target) : null;
     },
     ownsPermission: owns,
+    permissionPending(position, feedback) {
+      if (!owns(position)) return;
+      current = snapshot(position.element, feedback, true);
+      schedule(current);
+    },
     ownsFocused(target) { return current?.element === target && owns(current); },
     permissionReturned(target, feedback, reveal) {
       if (reveal) {
@@ -592,9 +613,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     enabled = Array.isArray(manifest?.permissions) && manifest.permissions.includes('nativeMessaging') && manifest.background?.service_worker === 'listing-delivery-background.mjs';
   } catch { enabled = false; }
   let controller, presentation, permissionAnchor;
-  const consent = firefoxConsent?.(doc, api, () => controller?.refreshPermission(), {
+  const consent = firefoxConsent?.(doc, api, lost => controller?.refreshPermission(lost), {
     beforeChange() { permissionAnchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus); },
     started: target => presentation?.permissionStarted(target),
+    pending: (position, feedback) => presentation?.permissionPending(position, feedback),
     owns: position => presentation?.ownsPermission(position),
     ownsFocused: target => presentation?.ownsFocused(target),
     returned(target, feedback, reveal) {

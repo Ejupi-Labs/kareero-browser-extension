@@ -97,6 +97,11 @@ button.secondary:hover { filter: brightness(.92); }
   border-top: 1px solid var(--rule);
 }
 .listing-preview #destination { line-height: 1.4; }
+.listing-preview #read-panel[data-preview="true"] ~ section #allow-local-delivery {
+  background: var(--action);
+  color: var(--action-text);
+  border-color: var(--action);
+}
 .listing-preview #local-delivery-status, .listing-preview #earlier-receipt {
   margin-top: 8px;
   font-size: .9rem;
