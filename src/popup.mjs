@@ -536,13 +536,56 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   };
 }
 
+// The cue is only a reading aid. When a name needs shortening, keep the
+// unabridged value in the selectable details from the same observation.
+function mountObservation(doc, button, preview, paired) {
+  const panel = doc.getElementById('read-panel'), scope = doc.getElementById('read-scope');
+  const identity = doc.getElementById('identity'), destination = doc.getElementById('destination');
+  const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
+  const cue = Object.fromEntries(['role', 'company', 'origin', 'read-time'].map(key => [key, doc.getElementById(key)]));
+  function name(key, field, text, limit) {
+    const letters = Array.from(text);
+    doc.getElementById('full-' + field).hidden = letters.length <= limit;
+    cue[key].textContent = letters.length > limit ? letters.slice(0, limit).join('').trimEnd() + '…' : text;
+  }
+  return observation => {
+    preview.hidden = !observation;
+    if (destination) destination.hidden = !paired || !observation;
+    if (identity) {
+      identity.hidden = !observation;
+      scope.hidden = !!observation;
+      panel.setAttribute('data-preview', String(!!observation));
+      button.setAttribute('aria-describedby', observation ? 'status' : 'read-scope status');
+      if (observation) {
+        name('role', 'title', observation.title, 52);
+        name('company', 'employer', observation.employer ?? 'Employer not identified', 36);
+        cue.origin.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        cue['read-time'].setAttribute('datetime', observation.observedAt);
+        cue['read-time'].textContent = `Read ${observation.observedAt.slice(11, 19)} UTC`;
+      } else {
+        for (const element of Object.values(cue)) element.textContent = '';
+        cue['read-time'].removeAttribute?.('datetime');
+      }
+    }
+    if (!observation) {
+      for (const field of Object.values(fields)) field.textContent = '';
+      return;
+    }
+    fields.title.textContent = observation.title;
+    fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
+    fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+    fields.url.textContent = observation.source.originalUrl;
+    fields.time.textContent = `${observation.observedAt} (UTC)`;
+    fields.excerpt.textContent = observation.excerpt ?? 'Excerpt unavailable.';
+  };
+}
+
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   const deliveryMessage = doc.getElementById('delivery-message');
   const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
-  const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
   let enabled = false;
   try {
     const manifest = api.runtime?.getManifest?.();
@@ -561,6 +604,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   });
   const deliveryClient = enabled || consent
     ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api, !!consent)) : null;
+  const transferInfo = doc.getElementById('transfer-info');
+  if (transferInfo) transferInfo.hidden = !enabled || !!consent;
+  const showObservation = mountObservation(doc, button, preview, !!deliveryClient);
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
@@ -582,19 +628,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (anchor && !preservesPreview) anchor.previewTop = null;
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
-    status.textContent = message;
+    if (status.textContent !== message) status.textContent = message;
     if (observation !== displayedObservation) {
       displayedObservation = observation;
-      preview.hidden = !observation;
-      if (!observation) { for (const field of Object.values(fields)) field.textContent = ''; }
-      else {
-        fields.title.textContent = observation.title;
-        fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-        fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
-        fields.url.textContent = observation.source.originalUrl;
-        fields.time.textContent = `${observation.observedAt} (UTC)`;
-        fields.excerpt.textContent = observation.excerpt ?? 'No excerpt was available on this listing.';
-      }
+      showObservation(observation);
     }
     if (!hasDeliveryControls) return;
     deliverySection.hidden = sectionHidden;

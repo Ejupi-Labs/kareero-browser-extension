@@ -8,23 +8,33 @@
   <script type="module" src="popup.mjs"></script>
 </head>
 <body>
-  <main class="surface">
-    <header class="brand"><img src="icons/kareero-32.png" width="32" height="32" alt=""><span>Kareero</span></header>
-    <section aria-labelledby="page-title">
-      <h1 id="page-title">Listing preview</h1>
-      <button id="read" type="button" aria-describedby="status">Read this listing</button>
+  <main class="surface listing-preview">
+    <section id="read-panel" aria-labelledby="page-title">
+      <header class="brand">
+        <img src="icons/kareero-32.png" width="32" height="32" alt="">
+        <span>Kareero</span>
+        <h1 id="page-title">Listing preview</h1>
+      </header>
+      <p id="read-scope">Preview the supported Odoo listing in this tab. Reading keeps it in your browser.</p>
+      <button id="read" type="button" aria-describedby="read-scope status">Read this listing</button>
       <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
     </section>
-    <section id="preview" class="preview" aria-labelledby="title" hidden>
-      <h2 id="title"></h2>
-      <p id="employer" class="employer"></p>
+    <section id="identity" aria-labelledby="role" hidden>
+      <h2 id="role" dir="auto"></h2>
+      <p id="company" dir="auto"></p>
+      <div class="provenance"><span id="origin"></span><time id="read-time"></time></div>
+    </section>
+    <section id="preview" class="preview" aria-labelledby="details-heading" hidden>
+      <h2 id="details-heading">Listing details</h2>
       <dl>
+        <div id="full-title" hidden><dt>Role</dt><dd id="title" dir="auto"></dd></div>
+        <div id="full-employer" hidden><dt>Employer</dt><dd id="employer" dir="auto"></dd></div>
         <div><dt>Source</dt><dd id="source"></dd></div>
-        <div><dt>Listing URL</dt><dd id="url" class="url"></dd></div>
+        <div><dt>Listing URL</dt><dd id="url" class="url" dir="ltr"></dd></div>
         <div><dt>Read at</dt><dd id="time"></dd></div>
       </dl>
       <h3>Listing excerpt</h3>
-      <p id="excerpt" class="excerpt"></p>
+      <p id="excerpt" class="excerpt" dir="auto"></p>
       <p class="note">Up to 1,000 characters are shown.</p>
     </section>
     <p class="note">To copy the page address yourself, close this preview, then press ⌘L and ⌘C in Safari.</p>

@@ -8,37 +8,51 @@
   <script type="module" src="popup.mjs"></script>
 </head>
 <body>
-  <main class="surface">
-    <header class="brand">
-      <img src="icons/kareero-32.png" width="32" height="32" alt="">
-      <span>Kareero</span>
-    </header>
-    <section aria-labelledby="page-title">
-      <h1 id="page-title">Listing preview</h1>
-      <p class="intro">Preview listing details here.</p>
-      <button id="read" type="button" aria-describedby="status">Read this listing</button>
+  <main class="surface listing-preview">
+    <section id="read-panel" aria-labelledby="page-title">
+      <header class="brand">
+        <img src="icons/kareero-32.png" width="32" height="32" alt="">
+        <span>Kareero</span>
+        <h1 id="page-title">Listing preview</h1>
+      </header>
+      <p id="read-scope">Preview the supported Odoo listing in this tab. Reading keeps it in your browser.</p>
+      <button id="read" type="button" aria-describedby="read-scope status">Read this listing</button>
       <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
     </section>
-    <section id="preview" class="preview" aria-labelledby="title" hidden>
-      <h2 id="title"></h2>
-      <p id="employer" class="employer"></p>
-      <dl>
-        <div><dt>Source</dt><dd id="source"></dd></div>
-        <div><dt>Listing URL</dt><dd id="url" class="url"></dd></div>
-        <div><dt>Read at</dt><dd id="time"></dd></div>
-      </dl>
-      <h3>Listing excerpt</h3>
-      <p id="excerpt" class="excerpt"></p>
-      <p class="note">Up to 1,000 characters are shown.</p>
+    <section id="identity" aria-labelledby="role" hidden>
+      <h2 id="role" dir="auto"></h2>
+      <p id="company" dir="auto"></p>
+      <div class="provenance"><span id="origin"></span><time id="read-time"></time></div>
     </section>
+    <p id="destination" hidden>To Browser inbox on this device. No application will be sent.</p>
     <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
+      <h2 id="previous-send" hidden>Previous send</h2>
       <p id="delivery-status" class="delivery-status" role="status" aria-label="Delivery result" aria-describedby="delivery-message" aria-live="polite" aria-atomic="true" tabindex="-1" hidden><span id="delivery-message"></span></p>
+      <p id="desktop-step" hidden></p>
       <div class="delivery-actions">
         <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
         <button id="check" class="secondary" type="button" aria-describedby="delivery-message" hidden>Check review status</button>
         <button id="retry" type="button" aria-describedby="delivery-message" hidden>Retry send</button>
         <button id="read-again" class="secondary" type="button" hidden>Read this listing again</button>
       </div>
+      <p id="earlier-receipt" hidden>An earlier send reached Kareero on this device.</p>
+    </section>
+    <details id="transfer-info" hidden>
+      <summary>What goes to Kareero</summary>
+      <p>Send passes the title, employer if listed, excerpt, original URL, source, listing ID and read time to your local Browser inbox. Use the desktop pairing for this browser profile.</p>
+    </details>
+    <section id="preview" class="preview" aria-labelledby="details-heading" hidden>
+      <h2 id="details-heading">Listing details</h2>
+      <dl>
+        <div id="full-title" hidden><dt>Role</dt><dd id="title" dir="auto"></dd></div>
+        <div id="full-employer" hidden><dt>Employer</dt><dd id="employer" dir="auto"></dd></div>
+        <div><dt>Source</dt><dd id="source"></dd></div>
+        <div><dt>Listing URL</dt><dd id="url" class="url" dir="ltr"></dd></div>
+        <div><dt>Read at</dt><dd id="time"></dd></div>
+      </dl>
+      <h3>Listing excerpt</h3>
+      <p id="excerpt" class="excerpt" dir="auto"></p>
+      <p class="note">Up to 1,000 characters are shown.</p>
     </section>
   </main>
 </body>
