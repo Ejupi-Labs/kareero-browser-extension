@@ -282,7 +282,7 @@ test('only a positively refused initial Send permits a new Read and separate new
     assert.equal(f.states.at(-1).delivery.send, false); assert.equal(f.states.at(-1).delivery.check, true);
     await f.controller.check(); assert.deepEqual(checked, [operationId]);
     await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, canSend);
-    if (canSend) { assert.match(f.states.at(-1).delivery.message, /Read the listing again/); await f.controller.send(); assert.deepEqual(sent, [operationId, previousOperation]); }
+    if (canSend) { assert.doesNotMatch(f.states.at(-1).delivery.message, /Read the listing again/); await f.controller.send(); assert.deepEqual(sent, [operationId, previousOperation]); }
     else { assert.match(f.states.at(-1).delivery.message, /Check review status/); await f.controller.send(); assert.deepEqual(sent, [operationId]); }
     f.controller.dispose();
   }
@@ -530,7 +530,7 @@ function mockPopupTransport(t, runtime) {
   };
 }
 
-async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true} = {}) {
+async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true, flow = !!firefoxPermission} = {}) {
   const {api, controller: unused, events} = setup();
   unused.dispose();
   let title = observation.title, employer = observation.employer, excerpt = observation.excerpt;
@@ -572,7 +572,10 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   });
   const scroll = {scrollTop: 0};
   const doc = Object.assign(new EventTarget(), {
-    activeElement: null, documentElement: {clientHeight: 200}, scrollingElement: scroll, focused: true,
+    activeElement: null, documentElement: {
+      clientHeight: 200,
+      style: {setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; }},
+    }, scrollingElement: scroll, focused: true,
     hasFocus() { return this.focused; }, getElementById: id => elements.get(id), defaultView: view,
   });
   const root = {children: [], classList: new Set()};
@@ -613,7 +616,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       dispatch('focusin', {target: this, isTrusted: true});
     },
     getBoundingClientRect() {
-      const [top, bottom] = firefoxPermission && this.parentElement ? flowBoxes().get(this) ?? [0, 0] : boxes[id] ?? [0, 0];
+      const [top, bottom] = flow && this.parentElement ? flowBoxes().get(this) ?? [0, 0] : boxes[id] ?? [0, 0];
       return {top: top - scroll.scrollTop, bottom: bottom - scroll.scrollTop};
     },
   });
@@ -2311,3 +2314,129 @@ test('the smaller visual viewport includes the whole delivery result and its own
   popup.reveal();
   assert.equal(scroll.scrollTop, 64);
 });
+
+test('a screen edge can clip both the visual and layout viewports in a Firefox toolbar', async t => {
+  const popup = await mountDeliveryPopup(t);
+  const {boxes, doc, view, elements, scroll} = popup;
+  doc.documentElement.clientHeight = view.visualViewport.height = 600;
+  view.screen = {availTop: -480, availHeight: 480};
+  view.mozInnerScreenY = -390;
+  view.dispatchEvent(new Event('resize'));
+  assert.equal(doc.documentElement.style['--toolbar-room'], '389px');
+  boxes.check = [379, 423];
+  boxes['delivery-status'] = [292, 368];
+  elements.get('send').focus();
+  await popup.press('send');
+  popup.reveal();
+  containsAction(elements.get('check'), elements.get('delivery-status'), 389);
+  assert.equal(scroll.scrollTop, 39);
+  view.screen = {availTop: 0, availHeight: 1024};
+  view.mozInnerScreenY = 102;
+  view.dispatchEvent(new Event('resize'));
+  popup.reveal();
+  assert.equal(scroll.scrollTop, 39, 'the readable position stays put at ordinary height');
+  assert.ok(parseFloat(doc.documentElement.style['--toolbar-room']) >= 600);
+  delete view.mozInnerScreenY;
+  view.dispatchEvent(new Event('resize'));
+  assert.equal(doc.documentElement.style['--toolbar-room'], undefined);
+  assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+for (const browser of ['Firefox', 'Chromium']) {
+  const options = {flow: true, firefoxPermission: browser === 'Firefox' ? {
+    async getAll() { return firefoxGrants; },
+    async request() { assert.fail('reading or checking must not request a grant'); },
+  } : null};
+
+  test(`${browser} makes the previous Check prerequisite clear until an empty Check permits a new send`, async t => {
+    const tokens = [];
+    const popup = await mountDeliveryPopup(t, {
+      load: () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, operationToken: previousOperation, canCheck: true}),
+      check({operationToken}) {
+        tokens.push(operationToken);
+        return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken, received: true, canCheck: true, canSend: true,
+          currentSlot: {state: 'EMPTY', checkedAt}});
+      },
+    }, options);
+    const node = id => popup.elements.get(id);
+    assert.equal(node('send').hidden, true);
+    assert.equal(node('check').getAttribute('data-primary'), 'true');
+    assert.match(node('delivery-message').textContent, /Check the previous send before sending this listing/);
+    assert.equal(node('desktop-step').hidden, true);
+    assert.equal(node('previous-send').hidden, false);
+    await popup.press('check');
+    assert.equal(node('check').getAttribute('data-primary'), 'false');
+    assert.doesNotMatch(node('delivery-message').textContent, /before sending/);
+    assert.equal(node('send').hidden, false);
+    assert.deepEqual(tokens, [previousOperation]);
+    assert.deepEqual(popup.calls, ['load', 'check']);
+  });
+
+  for (const outcome of ['BUSY_REFUSED', 'NOT_DISPATCHED']) {
+    test(`${browser} retires the previous ${outcome} reading instruction when the new preview is eligible`, async t => {
+      const popup = await mountDeliveryPopup(t, {
+        load: () => deliveryState(outcome, {operationToken: previousOperation, canCheck: true, canSend: true}),
+      }, {...options, readInitially: false});
+      const node = id => popup.elements.get(id);
+      assert.match(node('delivery-message').textContent, /Read the listing again/);
+      await popup.press('read');
+      assert.equal(node('previous-send').hidden, false);
+      assert.equal(node('send').hidden, false);
+      assert.doesNotMatch(node('delivery-message').textContent, /Read the listing again/);
+      assert.match(node('delivery-message').textContent, /did not accept|didn’t reach/);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+
+  for (const action of ['send', 'check']) for (const replaced of [false, true]) {
+    test(`${browser} keeps the visible excerpt through ${action} settlement, newer Read = ${replaced}`, async t => {
+      const held = deferred();
+      t.after(() => held.resolve());
+      const popup = await mountDeliveryPopup(t, {
+        [action]: async ({operationToken}) => {
+          await held.promise;
+          return deliveryState('RECORDED_FOR_THIS_SEND', {received: true, operationToken, canCheck: true});
+        },
+      }, options);
+      popup.doc.documentElement.clientHeight = 389;
+      const node = id => popup.elements.get(id);
+      node('send').focus();
+      if (action === 'check') { await popup.press('send'); popup.reveal(); }
+      const waiting = popup.press(action); await flush();
+      if (replaced) {
+        node('read').focus();
+        popup.setListing({...observation, employer: 'Another employer', excerpt: 'The newer excerpt'});
+        await popup.press('read');
+      }
+      const preview = node('preview');
+      const excerpt = node('excerpt');
+      const writes = excerpt.writes, text = excerpt.textContent;
+      popup.scroll.scrollTop += preview.getBoundingClientRect().top + 50;
+      popup.view.dispatchEvent(new Event('scroll'));
+      assert.equal(preview.getBoundingClientRect().top, -50);
+      held.resolve(); await waiting; popup.reveal();
+      assert.equal(preview.getBoundingClientRect().top, -50);
+      assert.equal(excerpt.textContent, text);
+      assert.equal(excerpt.writes, writes);
+      assert.equal(node('retry').hidden, true);
+      assert.deepEqual(popup.calls, action === 'send' ? ['load', 'send'] : ['load', 'send', 'check']);
+    });
+  }
+
+  test(`${browser} returns to a usable control when the document changes with Retry focused`, async t => {
+    const popup = await mountDeliveryPopup(t, retryResponses(deferred()), options);
+    const node = id => popup.elements.get(id);
+    await popup.press('send'); await popup.press('check');
+    assert.equal(node('retry').hidden, false);
+    node('retry').focus();
+    popup.events.updated.emit(5, {status: 'loading'});
+    popup.reveal();
+    assert.equal(node('retry').hidden, true);
+    assert.equal(node('preview').hidden, true);
+    assert.equal(node('send').hidden, true);
+    assert.equal(node('check').hidden, false);
+    assert.ok([node('read'), node('check')].includes(popup.doc.activeElement));
+    assert.equal(popup.doc.activeElement.closest('[hidden]'), null);
+    assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+  });
+}
