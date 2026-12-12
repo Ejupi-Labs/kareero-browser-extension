@@ -27,6 +27,8 @@ button.secondary:hover { filter: brightness(.92); }
 :root:has(.listing-preview) { background: var(--surface); }
 .listing-preview {
   padding: 14px 18px 20px;
+  /* The popup document remains the only scroll owner when Firefox clips its bottom. */
+  padding-bottom: calc(20px + max(0px, 100vh - var(--toolbar-room, 100vh)));
   overflow-wrap: anywhere;
   --rule: color-mix(in srgb, var(--border) 65%, transparent);
   --control-border: color-mix(in srgb, var(--text) 30%, var(--border));

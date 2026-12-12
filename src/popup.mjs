@@ -59,18 +59,24 @@ function normalizedDelivery(value, fresh = false) {
   const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
-function deliveryCopy(state, checked) {
+function deliveryCopy(state, checked, freshPreview) {
   if (!state || state.outcome === 'EMPTY') return '';
   if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return state.received
     ? 'An earlier send reached Kareero. Check the previous send to continue.'
     : 'Check the previous send before sending this listing.';
   let text;
   if (state.received) {
-    text = 'This send reached Kareero on this device.';
+    text = freshPreview && state.canCheck && !state.canSend && !state.currentSlot && !checked
+      ? 'This send reached Kareero.' : 'This send reached Kareero on this device.';
     if (state.currentSlot?.state === 'MATCHING_CURRENT') text += ' The listing was waiting at the last check.';
     else if (state.currentSlot?.state === 'EMPTY') text += ' No listing was waiting at the last check.';
     else if (state.currentSlot?.state === 'OTHER') text += ' A listing was waiting at the last check.';
     else if (checked || state.currentSlot?.state === 'UNKNOWN') text += ' We can’t confirm whether a listing is waiting for review right now.';
+    if (freshPreview && state.canCheck && !state.canSend) {
+      text += ['MATCHING_CURRENT', 'OTHER'].includes(state.currentSlot?.state)
+        ? ' Review the Browser inbox in Kareero, then check again before sending this listing.'
+        : ' Check the previous send before sending this listing.';
+    }
   } else {
     const copy = {
       UNCONFIRMED: 'Couldn’t confirm this send. Check Kareero before trying again.',
@@ -80,9 +86,9 @@ function deliveryCopy(state, checked) {
       UNAVAILABLE: 'Kareero is unavailable or the send could not be checked. Keep this listing open and try again later.',
       INVALID_INPUT: 'This listing couldn’t be sent. Read it again before trying.',
       BUSY_REFUSED: state.canSend
-        ? 'Kareero was busy and did not accept this send. Read the listing again before starting a new send, or check this attempt.'
+        ? 'Kareero was busy and did not accept this send.' + (freshPreview ? '' : ' Read the listing again before starting a new send, or check this attempt.')
         : 'Kareero was busy and refused the retry. Check review status before trying again.',
-      NOT_DISPATCHED: 'This send didn’t reach Kareero. Read the listing again to start a new send.',
+      NOT_DISPATCHED: 'This send didn’t reach Kareero.' + (freshPreview ? '' : ' Read the listing again to start a new send.'),
       STALE_PREVIEW: 'This preview couldn’t be sent. Read the listing again before trying.'
     };
     text = copy[state.outcome] ?? 'Couldn’t confirm this send. Check Kareero before trying again.';
@@ -107,7 +113,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
     const result = deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
-      : deliveryCopy(deliveryState, deliveryChecked);
+      : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture);
     const earlierReceipt = priorReceipt && !deliveryState?.received;
     const summary = previous && deliveryState.outcome !== 'PREVIOUS_CHECK_REQUIRED' ? `Previous send: ${result}` : result;
     const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;
@@ -125,7 +131,9 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
   const paint = (state, data = null) => { if (!disposed) { readState = state; observation = data; render(); } };
   const invalidate = () => {
     if (disposed || (!busy && !observation)) return;
-    generation++; busy = false; context = null; capture = null; observation = null; paint('changed');
+    generation++; busy = false; context = null; capture = null; observation = null;
+    readState = 'changed';
+    render(null, 'document-change');
   };
   listen(api.tabs?.onActivated, info => { if ((busy || observation) && (!context || info.windowId === context.windowId && info.tabId !== context.id)) invalidate(); });
   listen(api.tabs?.onRemoved, tabId => { if (context?.id === tabId) invalidate(); });
@@ -330,10 +338,40 @@ function outlineExtent(doc, element) {
   return Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
 }
 
+// On small displays Firefox can crop a toolbar below both reported viewports.
+// Use the same visible bottom for keyboard focus and the end of the document.
+function toolbarRoom(win) {
+  const top = win.mozInnerScreenY;
+  if (!Number.isFinite(top)) return null;
+  const start = win.screen?.availTop;
+  const height = win.screen?.availHeight;
+  const room = Math.floor(start + height - top) - 1; // the panel's bottom border
+  return Number.isFinite(room) && top >= start && room > 0 ? room : null;
+}
+
+function watchToolbarRoom(doc) {
+  const win = doc.defaultView;
+  const style = doc.documentElement?.style;
+  const update = () => {
+    const room = toolbarRoom(win);
+    if (room) style?.setProperty('--toolbar-room', room + 'px');
+    else style?.removeProperty('--toolbar-room');
+  };
+  update();
+  win.addEventListener('resize', update);
+  win.visualViewport?.addEventListener('resize', update);
+  return () => {
+    win.removeEventListener?.('resize', update);
+    win.visualViewport?.removeEventListener('resize', update);
+  };
+}
+
 function viewportHeight(doc) {
   const layout = doc.documentElement?.clientHeight;
   const visual = doc.defaultView.visualViewport?.height;
-  return visual > 0 && layout > 0 ? Math.min(layout, visual) : layout;
+  const viewport = visual > 0 && layout > 0 ? Math.min(layout, visual) : layout;
+  const room = toolbarRoom(doc.defaultView);
+  return room && viewport > 0 ? Math.min(room, viewport) : viewport;
 }
 
 function focusBounds(doc, focus, status) {
@@ -504,6 +542,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
           (actions.includes(target) || target === status || target === readAgain)) {
         const reveal = owns(current);
         focus = {...snapshot(target, permissionFeedback, true), permissionLoss: true, reveal};
+      } else if (layoutChange === 'document-change' && actions.includes(target) && doc.hasFocus?.() !== false) {
+        focus = snapshot(target);
       } else if (owns(transition?.position)) focus = transition.position;
       else if ((retainAction || retainPermission || retainDisclosure) && owns(current)) focus = current;
       forgetTab();
@@ -624,6 +664,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const manifest = api.runtime?.getManifest?.();
     enabled = Array.isArray(manifest?.permissions) && manifest.permissions.includes('nativeMessaging') && manifest.background?.service_worker === 'listing-delivery-background.mjs';
   } catch { enabled = false; }
+  const stopWatchingRoom = watchToolbarRoom(doc);
   let controller, presentation, permissionAnchor;
   const consent = firefoxConsent?.(doc, api, lost => controller?.refreshPermission(lost), {
     beforeChange() { permissionAnchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus); },
@@ -647,6 +688,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
   let displayedObservation;
   const view = {deliveryStarted: presentation?.started, dispose() {
+    stopWatchingRoom();
     consent?.dispose();
     presentation?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
@@ -656,10 +698,14 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const preservesPreview = observation && observation === displayedObservation;
     let anchor = null;
     if (consent && layoutChange === 'permission') anchor = permissionAnchor;
-    else if (consent && (layoutChange === 'earlier-delivery' || layoutChange === 'delivery-load' ||
-        layoutChange === 'delivery-settlement' && doc.activeElement === consent.pair)) {
+    else if (layoutChange === 'earlier-delivery' || layoutChange === 'delivery-load' ||
+        layoutChange === 'delivery-settlement' && (!deliveryFocus || doc.activeElement === consent?.pair)) {
       anchor = capturePopupLayout(doc, preview, deliveryButtons.check, deliveryStatus);
     }
+    // During the current action leave deliberate positions among the controls alone.
+    // Only follow a surviving excerpt at the reading edge or an already visible disclosure.
+    if (layoutChange === 'delivery-settlement' && doc.activeElement !== consent?.pair &&
+        (anchor?.previewTop == null || anchor.previewTop > 0)) anchor = null;
     if (anchor && !preservesPreview) anchor.previewTop = null;
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
@@ -684,7 +730,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (desktopStep) {
       // A previous receipt can establish that the inbox was later empty.
       // It cannot direct someone to review the current, still-unsent listing.
-      desktopStep.hidden = !delivery.received || !!delivery.busy || delivery.previous && delivery.send;
+      desktopStep.hidden = !delivery.received || !!delivery.busy || delivery.previous && !!observation;
       if (!desktopStep.hidden && !desktopStep.textContent) desktopStep.textContent = 'Open Browser inbox in Kareero.';
     }
     if (destination) destination.hidden = !deliveryClient || !observation ||
@@ -696,7 +742,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       ? 'role origin read-time destination' + (delivery.sendDisabled ? ' delivery-message' : '') : 'delivery-message');
     check.setAttribute('aria-label', delivery.previous ? 'Check review status for previous send' : 'Check review status');
     check.setAttribute('aria-describedby', delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
-    const needsCheck = delivery.sendDisabled || !delivery.received && !delivery.retry && !delivery.send;
+    const needsCheck = delivery.sendDisabled || !delivery.retry && !delivery.send && (!delivery.received || delivery.previous);
     check.setAttribute('data-primary', String(!!observation && needsCheck));
     for (const [name, control] of Object.entries(deliveryButtons)) {
       control.hidden = !delivery[name];
