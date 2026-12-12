@@ -56,12 +56,14 @@ function normalizedDelivery(value, fresh = false) {
   if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
   if (!fresh) slot = null;
   const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
-  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received || canRetry);
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
-function deliveryCopy(state, checked, previous) {
+function deliveryCopy(state, checked) {
   if (!state || state.outcome === 'EMPTY') return '';
-  if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return `${state.received ? 'An earlier send reached Kareero on this device. ' : ''}Check the previous send in Kareero before sending this listing.`;
+  if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return state.received
+    ? 'An earlier send reached Kareero. Check the previous send to continue.'
+    : 'Check the previous send before sending this listing.';
   let text;
   if (state.received) {
     text = 'This send reached Kareero on this device.';
@@ -79,7 +81,7 @@ function deliveryCopy(state, checked, previous) {
       INVALID_INPUT: 'This listing couldn’t be sent. Read it again before trying.',
       BUSY_REFUSED: state.canSend
         ? 'Kareero was busy and did not accept this send. Read the listing again before starting a new send, or check this attempt.'
-        : 'Kareero was busy and did not accept this send. Check review status before trying again.',
+        : 'Kareero was busy and refused the retry. Check review status before trying again.',
       NOT_DISPATCHED: 'This send didn’t reach Kareero. Read the listing again to start a new send.',
       STALE_PREVIEW: 'This preview couldn’t be sent. Read the listing again before trying.'
     };
@@ -87,7 +89,7 @@ function deliveryCopy(state, checked, previous) {
     if (state.outcome === 'UNCONFIRMED' && state.currentSlot?.state === 'EMPTY') text += ' No listing was waiting at the last check.';
     else if (state.outcome === 'UNCONFIRMED' && state.currentSlot?.state === 'OTHER') text += ' A listing was waiting at the last check.';
   }
-  return previous ? `Previous send: ${text}` : text;
+  return text;
 }
 
 export function createController({api, view, delivery = null, timeoutMs = 8000, now = () => new Date(), makeOperationId = () => globalThis.crypto.randomUUID()}) {
@@ -101,12 +103,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
   const render = (presentation = null, layoutChange = null) => {
     if (disposed) return;
     const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
-    const previous = history && (!attemptCapture || capture !== attemptCapture);
+    const previous = history && (!attemptCapture || capture !== attemptCapture) && !(readState === 'stale' && !attemptToken);
     const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
-    let deliveryMessage = deliveryState?.outcome === 'UNAVAILABLE' && !history
+    const result = deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
-      : deliveryCopy(deliveryState, deliveryChecked, previous);
-    if (priorReceipt && !deliveryState?.received) deliveryMessage = `An earlier send reached Kareero on this device. ${deliveryMessage}`.trim();
+      : deliveryCopy(deliveryState, deliveryChecked);
+    const earlierReceipt = priorReceipt && !deliveryState?.received;
+    const summary = previous && deliveryState.outcome !== 'PREVIOUS_CHECK_REQUIRED' ? `Previous send: ${result}` : result;
+    const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;
     const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
     const sending = deliveryBusy === 'send';
     const send = !!capture && !!deliveryState?.canSend && deliveryReady && (!attemptCapture || capture !== attemptCapture) || sending || previousCheck;
@@ -114,6 +118,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
     view.render({state: readState, message: messages[readState], observation,
       delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
+        previous, result, earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
         send, check, retry, sendDisabled: previousCheck, earlierActionPending: !!deliveryBusy && deliveryGeneration !== generation,
         busy: deliveryBusy}}, presentation, layoutChange);
   };
@@ -325,6 +330,12 @@ function outlineExtent(doc, element) {
   return Math.max(0, (parseFloat(style.outlineWidth) || 0) + (parseFloat(style.outlineOffset) || 0));
 }
 
+function viewportHeight(doc) {
+  const layout = doc.documentElement?.clientHeight;
+  const visual = doc.defaultView.visualViewport?.height;
+  return visual > 0 && layout > 0 ? Math.min(layout, visual) : layout;
+}
+
 function focusBounds(doc, focus, status) {
   const rect = focus.getBoundingClientRect();
   const outline = outlineExtent(doc, focus);
@@ -332,11 +343,11 @@ function focusBounds(doc, focus, status) {
   if (!status?.textContent || status.hidden) return action;
   const feedback = status.getBoundingClientRect();
   const top = Math.min(action.top, feedback.top), bottom = Math.max(action.bottom, feedback.bottom);
-  return bottom - top <= doc.documentElement.clientHeight ? {top, bottom} : action;
+  return bottom - top <= viewportHeight(doc) ? {top, bottom} : action;
 }
 
 function revealDeliveryResult(doc, focus, status) {
-  const viewport = doc.documentElement?.clientHeight;
+  const viewport = viewportHeight(doc);
   const scroller = doc.scrollingElement;
   if (!viewport || !scroller || !focus.getBoundingClientRect) return;
   const {top, bottom} = focusBounds(doc, focus, status);
@@ -345,11 +356,11 @@ function revealDeliveryResult(doc, focus, status) {
 }
 
 function fitsViewport(doc, bounds) {
-  return bounds.bottom > bounds.top && bounds.top >= 0 && bounds.bottom <= doc.documentElement?.clientHeight;
+  return bounds.bottom > bounds.top && bounds.top >= 0 && bounds.bottom <= viewportHeight(doc);
 }
 
 function capturePopupLayout(doc, preview, check, status) {
-  const viewport = doc.documentElement?.clientHeight;
+  const viewport = viewportHeight(doc);
   if (!viewport || !doc.scrollingElement || doc.hasFocus?.() === false) return null;
   const previewBounds = !preview.hidden && preview.getBoundingClientRect?.();
   const previewTop = previewBounds && previewBounds.bottom > Math.max(0, previewBounds.top) &&
@@ -373,7 +384,7 @@ function restorePopupLayout(doc, preview, anchor) {
   let movement = anchor.previewTop === null ? 0 : preview.getBoundingClientRect().top - anchor.previewTop;
   if (anchor.control && doc.activeElement === anchor.control && !anchor.control.closest?.('[hidden]')) {
     const {top, bottom} = focusBounds(doc, anchor.control, anchor.feedback);
-    const minimum = bottom - doc.documentElement.clientHeight;
+    const minimum = bottom - viewportHeight(doc);
     if (minimum <= top && movement < minimum) movement = Math.ceil(minimum);
     else if (minimum <= top && movement > top) movement = Math.floor(top);
   }
@@ -472,6 +483,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', readScroll, {passive: true});
   win.addEventListener('resize', resize);
+  win.visualViewport?.addEventListener('resize', resize);
   return {
     started(kind) {
       readScroll();
@@ -553,15 +565,15 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', readScroll);
       win.removeEventListener?.('resize', resize);
+      win.visualViewport?.removeEventListener('resize', resize);
     },
   };
 }
 
 // The cue is only a reading aid. When a name needs shortening, keep the
 // unabridged value in the selectable details from the same observation.
-function mountObservation(doc, button, preview, paired) {
-  const panel = doc.getElementById('read-panel'), scope = doc.getElementById('read-scope');
-  const identity = doc.getElementById('identity'), destination = doc.getElementById('destination');
+function mountObservation(doc, preview) {
+  const panel = doc.getElementById('read-panel'), identity = doc.getElementById('identity');
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
   const cue = Object.fromEntries(['role', 'company', 'origin', 'read-time'].map(key => [key, doc.getElementById(key)]));
   function name(key, field, text, limit) {
@@ -571,15 +583,12 @@ function mountObservation(doc, button, preview, paired) {
   }
   return observation => {
     preview.hidden = !observation;
-    if (destination) destination.hidden = !paired || !observation;
     if (identity) {
       identity.hidden = !observation;
-      scope.hidden = !!observation;
       panel.setAttribute('data-preview', String(!!observation));
-      button.setAttribute('aria-describedby', observation ? 'status' : 'read-scope status');
       if (observation) {
-        name('role', 'title', observation.title, 52);
-        name('company', 'employer', observation.employer ?? 'Employer not identified', 36);
+        name('role', 'title', observation.title, 46);
+        name('company', 'employer', observation.employer ?? 'Employer not identified', 28);
         cue.origin.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
         cue['read-time'].setAttribute('datetime', observation.observedAt);
         cue['read-time'].textContent = `Read ${observation.observedAt.slice(11, 19)} UTC`;
@@ -603,8 +612,11 @@ function mountObservation(doc, button, preview, paired) {
 
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
+  const scope = doc.getElementById('read-scope');
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   const deliveryMessage = doc.getElementById('delivery-message');
+  const previous = doc.getElementById('previous-send'), earlier = doc.getElementById('earlier-receipt');
+  const desktopStep = doc.getElementById('desktop-step'), destination = doc.getElementById('destination');
   const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   let enabled = false;
@@ -628,7 +640,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     ? import('./listing-delivery-client.mjs').then(module => module.createDeliveryClient(api, !!consent)) : null;
   const transferInfo = doc.getElementById('transfer-info');
   if (transferInfo) transferInfo.hidden = !enabled || !!consent;
-  const showObservation = mountObservation(doc, button, preview, !!deliveryClient);
+  const showObservation = mountObservation(doc, preview);
+  const progress = {send: 'Sending this listing to Kareero…', retry: 'Retrying this send…', check: 'Checking review status…'};
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
@@ -650,15 +663,41 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (anchor && !preservesPreview) anchor.previewTop = null;
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
-    if (status.textContent !== message) status.textContent = message;
+    if (scope && state !== 'reading') {
+      scope.hidden = state !== 'initial';
+      button.setAttribute('aria-describedby', scope.hidden ? 'status' : 'read-scope status');
+    }
+    const readFeedback = state === 'stale' && !sectionHidden && !delivery.received ? '' : message;
+    if (status.textContent !== readFeedback) status.textContent = readFeedback;
     if (observation !== displayedObservation) {
       displayedObservation = observation;
       showObservation(observation);
     }
     if (!hasDeliveryControls) return;
     deliverySection.hidden = sectionHidden;
-    deliveryStatus.hidden = !delivery.message;
-    deliveryMessage.textContent = delivery.message;
+    deliverySection.setAttribute('data-previous', String(delivery.previous && !sectionHidden));
+    const result = progress[delivery.busy] ?? delivery.result;
+    deliveryStatus.hidden = !result;
+    if (previous) previous.hidden = !delivery.previous;
+    if (earlier) earlier.hidden = !delivery.earlierReceipt;
+    if (deliveryMessage.textContent !== result) deliveryMessage.textContent = result;
+    if (desktopStep) {
+      // A previous receipt can establish that the inbox was later empty.
+      // It cannot direct someone to review the current, still-unsent listing.
+      desktopStep.hidden = !delivery.received || !!delivery.busy || delivery.previous && delivery.send;
+      if (!desktopStep.hidden && !desktopStep.textContent) desktopStep.textContent = 'Open Browser inbox in Kareero.';
+    }
+    if (destination) destination.hidden = !deliveryClient || !observation ||
+      delivery.received && !delivery.previous && !sectionHidden;
+    // A fresh preview can become sendable while Check still belongs to an
+    // older operation. Keep the two descriptions tied to their own evidence.
+    const {send, check} = deliveryButtons;
+    send.setAttribute('aria-describedby', delivery.previous && !delivery.earlierActionPending
+      ? 'role origin read-time destination' + (delivery.sendDisabled ? ' delivery-message' : '') : 'delivery-message');
+    check.setAttribute('aria-label', delivery.previous ? 'Check review status for previous send' : 'Check review status');
+    check.setAttribute('aria-describedby', delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
+    const needsCheck = delivery.sendDisabled || !delivery.received && !delivery.retry && !delivery.send;
+    check.setAttribute('data-primary', String(!!observation && needsCheck));
     for (const [name, control] of Object.entries(deliveryButtons)) {
       control.hidden = !delivery[name];
       control.setAttribute('aria-disabled', String(!!delivery.busy || name === 'send' && !!delivery.sendDisabled));
@@ -668,7 +707,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (readAgain) {
       // Firefox already has Pair after the result. A stale preview needs Read first.
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
-        state === 'initial' || state === 'reading' || !!consent && state !== 'stale';
+        state === 'initial' || state === 'reading' || !!consent && state !== 'stale' ||
+        state === 'stale' && doc.activeElement === button;
+      button.hidden = state === 'stale' && !readAgain.hidden;
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
@@ -678,6 +719,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
   readAgain?.addEventListener('click', event => {
     if (!event.isTrusted || readAgain.hidden) return;
+    button.hidden = false;
     if (doc.activeElement === readAgain && doc.hasFocus?.() !== false) button.focus();
     return controller.read();
   });

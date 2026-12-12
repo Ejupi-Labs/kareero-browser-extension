@@ -75,7 +75,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     button.disabled = false;
     announce(allowed ? 'Local delivery is allowed.'
       : result === null || !supported ? 'Firefox delivery permission is unavailable. Reopen this popup to check again.'
-      : message || 'Local delivery is off. Choose Allow local delivery to send after review.');
+      : message || 'Local delivery is off. Choose Allow local delivery to enable Send.');
     changed(!allowed);
     if (hadFocus && button.hidden) {
       const send = doc.getElementById('send');

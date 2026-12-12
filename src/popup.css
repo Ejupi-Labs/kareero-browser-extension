@@ -24,10 +24,12 @@ button.secondary:hover { filter: brightness(.92); }
 [hidden] { display: none !important; }
 
 /* Keep the shared Companion surface and its controls independent. */
+:root:has(.listing-preview) { background: var(--surface); }
 .listing-preview {
   padding: 14px 18px 20px;
   overflow-wrap: anywhere;
   --rule: color-mix(in srgb, var(--border) 65%, transparent);
+  --control-border: color-mix(in srgb, var(--text) 30%, var(--border));
 }
 .listing-preview :is(h1, h2, h3, p, dl, dd) { margin: 0; }
 .listing-preview .brand {
@@ -50,7 +52,9 @@ button.secondary:hover { filter: brightness(.92); }
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
+.listing-preview button.secondary { border-color: var(--control-border); }
 .listing-preview button[aria-disabled="true"] { background: transparent; color: var(--muted); border-color: var(--border); }
+.listing-preview #delivery[data-previous="true"] #send[aria-disabled="true"] { cursor: default; }
 .listing-preview button:disabled { cursor: wait; }
 .listing-preview :is(summary, .delivery-status):focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 .listing-preview .status:not(:empty) { margin-top: 12px; }
@@ -67,7 +71,7 @@ button.secondary:hover { filter: brightness(.92); }
   max-width: 100%;
   font-size: .93rem;
   background: var(--surface);
-  border-color: var(--border);
+  border-color: var(--control-border);
   color: var(--text);
 }
 .listing-preview #read-panel[data-preview="true"] .status {
@@ -97,7 +101,10 @@ button.secondary:hover { filter: brightness(.92); }
   border-top: 1px solid var(--rule);
 }
 .listing-preview #destination { line-height: 1.4; }
-.listing-preview #read-panel[data-preview="true"] ~ section #allow-local-delivery {
+.listing-preview #destination span { display: block; font-size: .94rem; color: var(--muted); }
+.listing-preview #read-panel[data-preview="true"] ~ section #allow-local-delivery,
+.listing-preview:has(#read[hidden]) #read-again,
+.listing-preview #check[data-primary="true"]:not([aria-disabled="true"]) {
   background: var(--action);
   color: var(--action-text);
   border-color: var(--action);
@@ -108,10 +115,22 @@ button.secondary:hover { filter: brightness(.92); }
   color: var(--muted);
 }
 .listing-preview #previous-send, .listing-preview #details-heading { font-size: 1.08rem; line-height: 1.35; }
+.listing-preview #previous-send { margin-bottom: 4px; }
 .listing-preview .delivery-status { margin-top: 8px; line-height: 1.4; }
 .listing-preview #desktop-step { margin-top: 5px; font-weight: 650; }
 .listing-preview .delivery-actions { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .listing-preview .delivery-actions button { flex: 1 1 auto; width: auto; max-width: 100%; }
+/* Two independent operations share a short toolbar. Keep the destination
+   beside the current listing and reserve the rule for the previous send. */
+.listing-preview:has(#delivery[data-previous="true"]) #destination {
+  margin-top: 6px;
+  border: 0;
+  padding-top: 0;
+}
+.listing-preview:has(#delivery[data-previous="true"]) #destination span { display: none; }
+.listing-preview:has(#delivery[data-previous="true"]) #local-delivery-status { margin-top: 0; }
+.listing-preview #delivery[data-previous="true"] button { margin-top: 8px; }
+.listing-preview #delivery[data-previous="true"] #previous-send { margin-top: 10px; padding-top: 6px; }
 .listing-preview .local-delivery-disclosure, .listing-preview #transfer-info { margin-top: 12px; }
 .listing-preview details { border-top: 1px solid var(--rule); }
 .listing-preview summary { min-height: 44px; padding: 11px 0; font-size: .94rem; font-weight: 600; cursor: pointer; }

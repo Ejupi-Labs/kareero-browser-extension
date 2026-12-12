@@ -565,6 +565,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   const boxes = {send: [100, 145], check: [178, 222], 'delivery-status': [148, 169], read: [48, 93]};
   const view = Object.assign(new EventTarget(), {
     setTimeout, clearTimeout,
+    visualViewport: Object.assign(new EventTarget(), {height: 0}),
     requestAnimationFrame(callback) { const frame = Symbol(); frames.set(frame, callback); return frame; },
     cancelAnimationFrame(frame) { frames.delete(frame); },
     getComputedStyle() { return {outlineStyle: 'solid', outlineWidth: '2px', outlineOffset: '3px'}; },
@@ -598,7 +599,8 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       }
     },
     setAttribute(key, value) { this.attributes.set(key, value); },
-    getAttribute(key) { return this.attributes.get(key); },
+    removeAttribute(key) { this.attributes.delete(key); },
+    getAttribute(key) { return this.attributes.get(key) ?? null; },
     closest(selector) {
       assert.equal(selector, '[hidden]');
       for (let node = this; node; node = node.parentElement) if (node.hidden) return node;
@@ -647,7 +649,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   doc.createElement = tag => makeNode(tag);
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) {
-    const tag = ['read', 'send', 'check', 'retry'].includes(id) ? 'button' : id.includes('status') ? 'p' : 'section';
+    const tag = ['read', 'send', 'check', 'retry'].includes(id) ? 'button' : id === 'delivery-status' ? 'div' : id === 'status' ? 'p' : 'section';
     elements.set(id, makeNode(tag, id));
   }
   const readPanel = makeNode('section', 'read-panel');
@@ -660,14 +662,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   const identity = elements.get('identity');
   if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
-  for (const [, tag, id] of markup.matchAll(/(<(?:p|button)\b[^>]*\bid="(delivery-status|send|check|retry)"[^>]*>)/g)) {
+  for (const [, tag, id] of markup.matchAll(/(<(?:div|button)\b[^>]*\bid="(delivery-status|send|check|retry)"[^>]*>)/g)) {
     for (const [, attribute, value] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) elements.get(id).setAttribute(attribute, value);
   }
-  if (markup.includes('id="delivery-message"')) {
-    const message = makeNode('span', 'delivery-message');
-    elements.set(message.id, message);
-    elements.get('delivery-status').append(message);
-  }
+  elements.get('previous-send').textContent = 'Previous send';
+  elements.get('delivery-status').append(...['previous-send', 'delivery-message', 'desktop-step'].map(id => elements.get(id)));
   const readAgain = markup.match(/<button\b[^>]*\bid="read-again"[^>]*>([^<]+)<\/button>/);
   if (readAgain) {
     const recovery = makeNode('button', 'read-again');
@@ -896,6 +895,9 @@ test('a first stale Send offers a fresh Read after the named result in both pair
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
     assert.match(result.textContent, /Read the listing again/);
     assert.doesNotMatch(result.textContent, /reached Kareero/);
+    assert.equal(popup.elements.get('previous-send').hidden, true, 'the first stale capture has no predecessor');
+    assert.equal(popup.elements.get('status').textContent, '', 'keep stale guidance in the named result');
+    assert.equal(read.hidden, true, 'one fresh Read follows the result');
     const recovery = popup.nextTabTarget();
     assert.equal(recovery?.textContent, 'Read this listing again');
     if (firefoxPermission) {
@@ -908,6 +910,7 @@ test('a first stale Send offers a fresh Read after the named result in both pair
     assert.equal(preview.hidden, true);
     await popup.press(recovery.id); popup.reveal();
     assert.equal(popup.doc.activeElement, read);
+    assert.equal(read.hidden, false);
     assert.equal(preview.hidden, false);
     assert.equal(send.hidden, false);
     assert.equal(recovery.hidden, true);
@@ -1156,8 +1159,8 @@ test('a queued shrink still reveals a surviving Check when Retry settles first',
 });
 
 test('a surviving owned Check reveals the wrap of an occupied Retry result', async t => {
-  for (const [mode, height, expected] of [['no resize', 325, 10], ['frame first', 270, 65],
-    ['settlement first', 270, 65], ['already fits', 389, 0], ['intentional scroll', 270, 54]]) {
+  for (const [mode, height] of [['no resize', 325], ['frame first', 270],
+    ['settlement first', 270], ['already fits', 389], ['intentional scroll', 270]]) {
     await t.test(mode, async subtest => {
       const pending = deferred();
       subtest.after(() => pending.resolve());
@@ -1178,12 +1181,15 @@ test('a surviving owned Check reveals the wrap of an occupied Retry result', asy
       check.focus = () => assert.fail('keep the surviving control focused without refocusing');
       let scrolling = popup.scroll.scrollTop, writes = 0;
       Object.defineProperty(popup.scroll, 'scrollTop', {get: () => scrolling, set(value) { scrolling = value; writes++; }});
+      const minimumScroll = () => Math.max(0, Math.ceil(check.getBoundingClientRect().bottom + scrolling + 5 - height));
       if (height !== initialHeight) {
         popup.doc.documentElement.clientHeight = height;
         popup.view.dispatchEvent(new Event('resize'));
         if (mode === 'frame first') {
+          const pendingScroll = minimumScroll();
+          assert.ok(pendingScroll > 0);
           popup.reveal();
-          assert.equal(popup.scroll.scrollTop, 42);
+          assert.equal(popup.scroll.scrollTop, pendingScroll);
         }
       }
       if (mode === 'intentional scroll') {
@@ -1196,6 +1202,7 @@ test('a surviving owned Check reveals the wrap of an occupied Retry result', asy
       assert.equal(popup.doc.activeElement, check);
       assert.match(result.textContent, /A listing was waiting in Kareero/);
       assert.ok(result.getBoundingClientRect().bottom - result.getBoundingClientRect().top > before);
+      const expected = mode === 'intentional scroll' ? 54 : minimumScroll();
       assert.equal(popup.scroll.scrollTop, expected);
       assert.equal(writes, mode === 'frame first' ? 2 : mode === 'intentional scroll' || mode === 'already fits' ? 0 : 1);
       if (mode !== 'intentional scroll') containsAction(check, result, height);
@@ -1875,6 +1882,7 @@ test('same-capture predecessor refusal keeps the superseded Check and its guidan
   assert.equal(check.getAttribute('aria-disabled'), 'false');
   assert.equal(send.getAttribute('aria-disabled'), 'true');
   assert.match(result.textContent, /Check the previous send/);
+  assert.equal(check.getAttribute('data-primary'), 'true');
   containsAction(check, result, height);
   pendingCheck.resolve();
   await checking;
@@ -2163,10 +2171,33 @@ test('Read puts one current identity before the delivery decision and clears it 
   assert.equal(node('read-time').getAttribute('datetime'), popup.reads[1]);
   popup.events.updated.emit(5, {status: 'loading'});
   assert.equal(node('identity').hidden, true);
+  assert.equal(node('read-time').getAttribute('datetime'), null);
   assert.equal(node('destination').hidden, true);
   assert.equal(node('send').hidden, true);
   assert.match(node('status').textContent, /read it again/i);
   assert.deepEqual(popup.calls, ['load']);
+});
+
+test('the shortened cue never alters the full observation or the reviewed payload', async t => {
+  const title = '<em>' + '𝕎'.repeat(98), employer = 'M'.repeat(200), excerpt = '<b>Inert text</b>';
+  const popup = await mountDeliveryPopup(t, {send({capture, operationToken}) {
+    assert.equal(capture.observation.title, title);
+    assert.equal(capture.observation.employer, employer);
+    assert.equal(capture.observation.excerpt, excerpt);
+    return deliveryState('COMMITTED', {operationToken, received: true, canCheck: true});
+  }}, {readInitially: false});
+  popup.setListing({title, employer, excerpt});
+  await popup.press('read');
+  for (const [field, cue, value] of [['title', 'role', title], ['employer', 'company', employer]]) {
+    const short = popup.elements.get(cue).textContent;
+    assert.ok(short.endsWith('…') && value.startsWith(short.slice(0, -1)));
+    assert.doesNotMatch(short, /[\ud800-\udfff]…$/u);
+    assert.equal(popup.elements.get('full-' + field).hidden, false);
+    assert.equal(popup.elements.get(field).textContent, value);
+  }
+  await popup.press('send');
+  assert.deepEqual(popup.calls, ['load', 'send']);
+  assert.equal(popup.elements.get('desktop-step').hidden, false);
 });
 
 test('permission loss invalidates both an available Retry and a delayed pre-removal grant', async t => {
@@ -2231,7 +2262,12 @@ test('the current read, the only checkable attempt and an earlier receipt have d
     assert.equal(node('send').hidden, true);
     await popup.press('check');
     assert.equal(node('send').hidden, !committed);
+    if (committed) {
+      assert.equal(node('send').getAttribute('aria-describedby'), 'role origin read-time destination');
+      assert.ok(node('delivery').children.indexOf(node('send')) < node('delivery').children.indexOf(node('delivery-status')));
+    }
     assert.equal(node('retry').hidden, true);
+    assert.equal(node('check').getAttribute('aria-describedby'), 'previous-send delivery-message');
     assert.equal(node('previous-send').hidden, false);
     assert.equal(node('read-time').getAttribute('datetime'), popup.reads[0]);
     assert.deepEqual(tokens, [previousOperation]);
@@ -2243,7 +2279,7 @@ test('the smaller visual viewport includes the whole delivery result and its own
   const popup = await mountDeliveryPopup(t);
   const {boxes, doc, view, elements, scroll} = popup;
   doc.documentElement.clientHeight = 600;
-  view.visualViewport = Object.assign(new EventTarget(), {height: 389});
+  view.visualViewport.height = 389;
   boxes.check = [379, 423];
   boxes['delivery-status'] = [292, 368];
   elements.get('send').focus();
@@ -2258,10 +2294,20 @@ test('the smaller visual viewport includes the whole delivery result and its own
   popup.controller.refreshPermission();
   assert.equal(result.writes, writes, 'an unchanged receipt should not announce again');
   assert.equal(elements.get('status').writes, readWrites, 'keep read feedback stable');
+  popup.tab('backward');
+  popup.tab();
+  popup.reveal();
+  view.visualViewport.height = 369;
+  view.visualViewport.dispatchEvent(new Event('resize'));
+  popup.reveal();
+  assert.equal(scroll.scrollTop, 59);
+  containsAction(elements.get('check'), elements.get('delivery-status'), 369);
   scroll.scrollTop = 64;
   view.dispatchEvent(new Event('scroll'));
   popup.controller.dispose();
   view.dispatchEvent(new Event('resize'));
+  view.visualViewport.height = 320;
+  view.visualViewport.dispatchEvent(new Event('resize'));
   popup.reveal();
   assert.equal(scroll.scrollTop, 64);
 });

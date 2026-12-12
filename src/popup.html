@@ -24,13 +24,15 @@
       <p id="company" dir="auto"></p>
       <div class="provenance"><span id="origin"></span><time id="read-time"></time></div>
     </section>
-    <p id="destination" hidden>To Browser inbox on this device. No application will be sent.</p>
+    <p id="destination" hidden>To <strong>Browser inbox</strong> on this device. <span>No application will be sent.</span></p>
     <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
-      <h2 id="previous-send" hidden>Previous send</h2>
-      <p id="delivery-status" class="delivery-status" role="status" aria-label="Delivery result" aria-describedby="delivery-message" aria-live="polite" aria-atomic="true" tabindex="-1" hidden><span id="delivery-message"></span></p>
-      <p id="desktop-step" hidden></p>
+      <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
+      <div id="delivery-status" class="delivery-status" role="status" aria-label="Delivery result" aria-describedby="delivery-message" aria-live="polite" aria-atomic="true" tabindex="-1" hidden>
+        <h2 id="previous-send" hidden>Previous send</h2>
+        <p id="delivery-message"></p>
+        <p id="desktop-step" hidden></p>
+      </div>
       <div class="delivery-actions">
-        <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
         <button id="check" class="secondary" type="button" aria-describedby="delivery-message" hidden>Check review status</button>
         <button id="retry" type="button" aria-describedby="delivery-message" hidden>Retry send</button>
         <button id="read-again" class="secondary" type="button" hidden>Read this listing again</button>
