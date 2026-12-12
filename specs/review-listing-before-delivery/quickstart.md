@@ -1,0 +1,82 @@
+# Verification guide · Review a listing before local delivery
+
+Use an isolated ordinary browser profile, an owned synthetic listing and the exact reviewed build. Keep the installed UI, permissions and transport intact. Use fresh independent cases for consent, receipt, lost reply and Retry. Pin both the Extension and Harness sources, package hashes, add-on identity, browser build, OS, registered receiver and disposable app data. Compare baseline and candidate using the same content and display settings.
+
+## Source and packaging
+
+From the repository root with the [check workflow’s tools](../../.github/workflows/checks.yml), run the focused and complete suites.
+
+```sh
+node --test tests/listing.test.mjs tests/popup.test.mjs tests/firefox-transfer-permission.test.mjs tests/listing-delivery.test.mjs tests/package.test.mjs
+node --test tests/*.test.mjs
+node --test companion/tests/*.test.mjs
+python3 -B -m unittest discover -s companion/tests -p 'test_*.py'
+node --test tests/safari/source.test.mjs
+python3 -B tests/safari/bundle_shape.py
+```
+
+Build all [preview packages](../../README.md#build-and-load-the-chromium-and-firefox-test-packages) in new output locations. For example, in PowerShell 7 run the following.
+
+```powershell
+$output = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory (Join-Path $output 'preview')
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory (Join-Path $output 'paired') -FirefoxDelivery
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory (Join-Path $output 'session') -BrowserSession
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory (Join-Path $output 'companion') -Companion
+python3 -B tools/package_safari.py archive (Join-Path $output 'safari-resources.zip')
+```
+
+Compare archive members, source bytes, identifiers, permissions, notices and SHA-256 values. Check the Safari resource digest against the workflow and perform [Apple Silicon build verification](../../README.md#safari-build-verification) on the matching platform. Run applicable repository CI and security checks. Check each [package variant](plan.md#package-impact) on its intended surface. Record missing platform evidence separately.
+
+## Controlled reference
+
+Serve only the [supported local Odoo listing](../../README.md#kareero-listing-preview) on loopback. Use a static synthetic document matching the [reader](../../src/listing.mjs). Include one Odoo generator, one canonical Open Graph URL, one JobPosting under the recruitment wrapper and one visible heading matching its title metadata. Use **Research Associate, Materials** at **Linden Field Lab**, a description with three paragraphs in the following block and the expected trailing structure. Include a distinctive final sentence. Compare the normalized excerpt with the captured text, accounting for the reader’s bound.
+
+Vary one condition at a time. Remove employer metadata, remove the excerpt, use a 200-character role and employer, include inert markup-like text and a long unbroken word in an over-limit excerpt, then read a new observation with the same title but different employer, read time or text. Use the exact supported address throughout successful cases. Use an unsupported address, a changed document at the same URL and missing evidence as separate negative controls.
+
+## Visual and interaction checks
+
+Record the actual popup content viewport, text scale, theme, scroll position, focus owner, computed names, roles, descriptions and state. Capture settled frames before any corrective key or scroll. Compare the original and candidate opening, read, consent, delivery and recovery states. In one coordinate system record the document viewport, actual painted extension section and any clipping by the browser or display. Use their intersection as the visible area. A reported 600 px document with only 389 px painted is the constrained case. Compare every edge of the current identity cue, focused target, offset indicator and actionable outcome with that area for the applicable checks. Inspect the rendered result for clipping and overlap. Record the first visible role position relative to the popup top.
+
+In paired Firefox use actual 352 × 600 and 352 × 389 content viewports in light and dark themes. A naturally shorter initial popup can size to its contents. Measure the capped long listing at both heights. Exercise keyboard and pointer separately. Repeat with larger text, targeting 200% through supported controls, recording actual scale and any resulting viewport change. Compare text and focus contrast with the [design thresholds](spec.md#interaction-and-visual-design), check action heights and test forced colors where supported. Separate controlled timing cases from installed results, including when a native permission change closes the popup. A mounted layout test can isolate a size or timing condition. It cannot establish an installed result.
+
+| Case | Expected observation |
+| --- | --- |
+| **SC-001 · First read** | Verify no page content read on open. Read by keyboard. Before scrolling, the reference role starts above the midpoint and the role, employer, source, read time and applicable Allow or Send fit together. Before Read verify field names only. Afterward compare the exact values available before transfer. Tab to that action and verify its complete ring without losing that cue. Inspect all six values, then test the variants. Recognize missing information, wrap long text and reach the final available excerpt character. On failure show a useful next action and no stale Send. |
+| **SC-002 · Consent** | Enter **Allow local delivery** by keyboard before and after a valid Read. Observe grant, denial and dismissal separately. Record actual native input, popup survival, effective permissions and browser or popup focus. If Allow disappears while it owns focus, reach enabled Send or Read. Otherwise return through ordinary browser navigation. Confirm off-state guidance on the first usable return after denial or dismissal. In controlled cases remove permission after an eligible Retry grant. Restore permission separately and confirm zero automatic submissions and no revived Retry. Repeat with a delayed pre-removal Check replying after regrant. Only a fresh explicit eligible Check may enable Retry again. Exercise pending readback, rejection and unavailable permission separately. |
+| **SC-003 · Reading and focus** | Tab and Shift+Tab through the controls, open pairing help and inspect details with Page Down and normal scrolling. Check wrapped outcomes, focused Retry, named fallback and its next Tab target, viewport shrink, already visible targets and already scrolled views. Use a known speaking control first. Record actual spoken updates and attribution through each change, including late replies. Verify no duplicate live reading of the identity or unchanged result. |
+| **SC-003 · Later input** | Delay a result. Move focus only, then in separate cases select surviving text, scroll while the original control retains focus, open pairing help, blur, replace the document and close with Escape. Compare selection endpoints and text, focus and on-screen reading position after settlement. Check the same cases with permission refresh and late previous-attempt results. |
+| **SC-004 · Delivery** | Use Return on Send once. Before Space on Check verify receipt, visible local destination and the independent first checkpoint below. After Check compare occupancy separately. Open the desktop normally and verify the single unassigned listing after restart. |
+| **SC-005 · Attribution** | Use [three observations](plan.md#three-simultaneous-observations). Test A represented only by an earlier receipt flag, B uncertain and C newly read with the same title. Verify the visible C role, source and read time while only B owns Check. Resolve B, respecting replacement eligibility for C. Distinguish a refused first Send, local withholding and a refused Retry. Exercise late correlated Send, bound predecessor refusal and superseded or timed-out Check independently. No old result can replace the newer preview, confer Retry or take its focus. Include already waiting, different waiting, unavailable and stale-tab cases. |
+| **SC-006 · Other surfaces** | Use paired Chromium for actual Send, Check, Retry and focus. Confirm ordinary Firefox and Safari can Read without any delivery or Firefox pairing UI. Verify Safari manual copying guidance and both Chrome Companion variants against their baseline. |
+
+## Independent delivery evidence
+
+Use the [installed admission procedure](../keep-focused-listing-action-visible/quickstart.md#independent-installed-admission-readback). Observe actual gestures, permission requests, receiver launch, attempted messages, admitted exchanges, operation and receipt separately. A matching stored row cannot establish the number of attempted messages. Preserve all [installed focus cases](../keep-focused-listing-action-visible/quickstart.md#installed-scenario-matrix) including Retry and fallback at both heights.
+
+1. **Confirmed.** Start empty. After Send the complete admitted set contains exactly one Firefox SUBMIT. Verify origin, committed exchange, operation, payload digest, receipt and one unassigned item. After Check add only one STATUS for the same operation and origin, with no new SUBMIT or GRANT. Confirm unchanged receipt and item after desktop restart.
+2. **Lost reply.** In a separate paired case independently confirm a commit before loss of the original reply. Observe the visible unconfirmed state. Close and reopen normally. Verify no restored preview, occupancy or Retry. Check the same operation, recover the original receipt and verify one item, zero additional submissions. A Check after visible confirmation covers only the confirmed case.
+3. **Eligible original Retry.** Use the independent case below at both painted heights. Never repeat Send to establish a count.
+4. **No unintended effects.** Opening, Read, pairing guidance, permission changes, focus, layout, selection, scroll and re-entry cause zero submissions. Check submits nothing. Only trusted Allow requests Firefox permission. Verify counts at the controller and broker boundaries as well as in the installed observations.
+
+### Eligible original Retry
+
+1. In a separate disposable pair, prepare a saved goal and one owned waiting listing through a separate supported sender. Retain that baseline’s operation, exchange and receipt. Use a fresh paired browser profile against the same disposable inbox and another reviewed observation for the original Send. Keep its popup active throughout. Verify the receiver admitted the original SUBMIT with its operation and digest, the incumbent stayed waiting and the new operation has neither commit nor receipt. A never-seen operation and a local refusal are ineligible controls.
+2. Through ordinary desktop Link, have the authorized operator assign only that incumbent to the intended goal without disturbing the original popup or capture. Verify the incumbent receipt survives, its assignment is exact and the waiting slot is empty. Preserve the native records. If the setup cannot preserve the active capture, leave this installed case incomplete.
+3. Activate Check on the still-open original attempt. Verify the same origin, operation and digest, a new STATUS, an empty slot, no commit and a fresh GRANT bound to the operation. Record the full focused Retry and wrapped result inside the visible area. A new Check supersedes that grant.
+4. Activate Retry once. Observe the attempted message separately. Compare the complete exchange set before and after, including the incumbent. Require all four results below for installed success.
+
+| Dimension | Positive evidence |
+| --- | --- |
+| Admission and grant use | The exact GRANT exchange becomes SUBMIT once under the original origin and operation. The operation’s current grant clears. No new operation or unrelated submission occurs. |
+| Commit | That operation and digest now name the converted exchange as the committed exchange. |
+| Receipt and item | The operation’s own receipt joins to exactly one new unassigned listing with the reviewed payload. The incumbent keeps its distinct receipt and assignment. |
+| Toolbar | The person sees confirmation for this attempt, the local destination and the complete next focus and outcome before further input. |
+
+Extend the existing read-only comparison to the operation’s `retry_exchange` field and the two distinct listing identities. In separate negative cases, let another item occupy the slot after grant, lose the reply after a commit, expire the grant, supersede Check or close the popup. Record dimensions independently even when the grant was consumed without a commit or a commit has no visible confirmation. Use passive Check on uncertainty. Never treat a missing receipt as proof of no admitted exchange.
+
+## Reporting
+
+Report each criterion as passed, failed or incomplete with the exact tested revision, packages, CI, sanitized comparisons and limitations. A visible clip fails the observation. Missing installed evidence, speech or exact attribution stays incomplete. Distinguish controlled replies from real transport. Close normally and remove only owned test registrations, profiles and fixtures. Record cleanup and keep raw diagnostics and private identifiers out of contributions.
+
+[Specification](spec.md) · [Plan](plan.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
