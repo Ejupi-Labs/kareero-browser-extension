@@ -533,9 +533,13 @@ function mockPopupTransport(t, runtime) {
 async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true} = {}) {
   const {api, controller: unused, events} = setup();
   unused.dispose();
-  let title = observation.title;
-  api.scripting.executeScript = async request => [{frameId: 0, documentId: 'document-a',
-    result: request.args ? {kind: 'preview', observation: {...observation, title, observedAt: request.args[1]}} : true}];
+  let title = observation.title, employer = observation.employer, excerpt = observation.excerpt;
+  const reads = [];
+  api.scripting.executeScript = async request => {
+    if (request.args) reads.push(request.args[1]);
+    return [{frameId: 0, documentId: 'document-a', result: request.args
+      ? {kind: 'preview', observation: {...observation, title, employer, excerpt, observedAt: request.args[1]}} : true}];
+  };
   const loaded = deferred(), calls = [];
   api.runtime = {
     getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
@@ -580,7 +584,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   const makeNode = (tag, id = '') => ({
     tag, id, text: '', hidden: false, attributes: new Map(), listeners: new Map(), children: [],
     get textContent() { return this.text + this.children.map(node => node.textContent).join(''); },
-    set textContent(value) { this.text = value; this.children = []; },
+    set textContent(value) { this.writes = (this.writes ?? 0) + 1; this.text = value; this.children = []; },
     append(...children) {
       for (const child of children) { this.children.push(child); child.parentElement = this; }
     },
@@ -644,6 +648,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   readPanel.append(elements.get('read'), elements.get('status'));
   const delivery = elements.get('delivery');
   const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');
+  for (const [, tag, id] of markup.matchAll(/<([a-z0-9]+)\b[^>]*\bid="([\w-]+)"[^>]*>/g)) {
+    if (!elements.has(id)) elements.set(id, makeNode(tag, id));
+  }
+  const identity = elements.get('identity');
+  if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
   for (const [, tag, id] of markup.matchAll(/(<(?:p|button)\b[^>]*\bid="(delivery-status|send|check|retry)"[^>]*>)/g)) {
     for (const [, attribute, value] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) elements.get(id).setAttribute(attribute, value);
   }
@@ -660,7 +669,8 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     elements.set(recovery.id, recovery);
   }
   for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|check|retry|read-again)"/g)) delivery.append(elements.get(id));
-  for (const child of [readPanel, elements.get('preview'), delivery]) {
+  const blocks = [readPanel, identity, elements.get('destination'), elements.get('preview'), delivery].filter(Boolean);
+  for (const child of blocks.sort((a, b) => markup.indexOf('id="' + a.id + '"') - markup.indexOf('id="' + b.id + '"'))) {
     root.children.push(child);
     child.parentElement = root;
   }
@@ -681,9 +691,10 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     key: 'Tab', shiftKey: direction === 'backward', target: doc.activeElement, isTrusted: true, ...properties,
   });
   return {
-    doc, view, boxes, scroll, calls, events, controller, press, elements, root,
+    doc, view, boxes, scroll, calls, reads, events, controller, press, elements, root,
     nextTabTarget: sequential,
     setTitle(value) { title = value; },
+    setListing(value) { ({title, employer, excerpt} = value); },
     tabKey,
     tab(direction = 'forward', properties) {
       const event = tabKey(direction, properties);
@@ -2111,4 +2122,139 @@ test('malformed delivery state and missing capability cannot enable a send', asy
   const d = deliveryFixture({load: async () => deliveryState('COMMITTED', {received: false, canSend: true})});
   const f = setup({delivery: d.client}); await flush(); await f.controller.read(); assert.equal(f.states.at(-1).delivery.send, false);
   await f.controller.send(); assert.equal(d.calls.some(([name]) => name === 'send'), false); f.controller.dispose();
+});
+
+test('Read puts one current identity before the delivery decision and clears it on change', async t => {
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false});
+  const node = key => popup.elements.get(key);
+  assert.deepEqual(popup.reads, []);
+  assert.equal(node('identity').hidden, true);
+  assert.equal(node('destination').hidden, true);
+  assert.equal(node('read-scope').hidden, false);
+  const title = 'Research Associate, Materials';
+  const employer = 'Linden Field Lab';
+  const excerpt = 'Inspect <code>text</code> ' + 'M'.repeat(950);
+  popup.setListing({title, employer, excerpt});
+  await popup.press('read');
+  assert.equal(popup.reads.length, 1);
+  assert.equal(node('identity').hidden, false);
+  assert.equal(node('role').textContent, title);
+  assert.equal(node('company').textContent, employer);
+  assert.match(node('origin').textContent, /Odoo.*1/);
+  assert.match(node('read-time').textContent, /UTC/);
+  assert.equal(node('read-time').getAttribute('datetime'), popup.reads[0]);
+  assert.equal(node('excerpt').textContent, excerpt);
+  assert.equal(node('destination').hidden, false);
+  const order = popup.root.children.map(n => n.id);
+  assert.ok(order.indexOf('identity') < order.indexOf('delivery'));
+  assert.ok(order.indexOf('delivery') < order.indexOf('preview'));
+  popup.setListing({title, employer: null, excerpt: null});
+  await popup.press('read');
+  assert.equal(node('role').textContent, title);
+  assert.match(node('company').textContent, /Employer not identified/);
+  assert.match(node('excerpt').textContent, /No excerpt|Excerpt unavailable/);
+  assert.equal(node('read-time').getAttribute('datetime'), popup.reads[1]);
+  popup.events.updated.emit(5, {status: 'loading'});
+  assert.equal(node('identity').hidden, true);
+  assert.equal(node('destination').hidden, true);
+  assert.equal(node('send').hidden, true);
+  assert.match(node('status').textContent, /read it again/i);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('permission loss invalidates both an available Retry and a delayed pre-removal grant', async t => {
+  for (const delayed of [false, true]) await t.test(delayed ? 'Check in flight' : 'Retry available', async subtest => {
+    let grants = firefoxGrants, original;
+    const onRemoved = event(), onAdded = event(), pending = deferred();
+    const permissions = {getAll: async () => grants, onRemoved, onAdded, request: () => assert.fail('implicit request')};
+    const popup = await mountDeliveryPopup(subtest, {
+      send({operationToken}) {
+        original = operationToken;
+        return deliveryState('OCCUPIED_DIFFERENT', {canCheck: true, operationToken});
+      },
+      async check({operationToken}) {
+        assert.equal(operationToken, original);
+        if (delayed) await pending.promise;
+        return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken, canCheck: true, canRetry: true,
+          retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+      },
+    }, {firefoxPermission: permissions});
+    const {elements, press, calls} = popup;
+    await press('send');
+    const checking = press('check');
+    if (delayed) await flush();
+    else { await checking; assert.equal(elements.get('retry').hidden, false); }
+    grants = {permissions: [], data_collection: []};
+    onRemoved.emit();
+    await flush();
+    grants = firefoxGrants;
+    onAdded.emit();
+    await flush();
+    pending.resolve();
+    await checking;
+    assert.equal(elements.get('retry').hidden, true);
+    assert.equal(elements.get('check').hidden, false);
+    await press('retry');
+    assert.deepEqual(calls, ['load', 'send', 'check']);
+    await press('check');
+    assert.equal(elements.get('retry').hidden, false);
+    assert.deepEqual(calls, ['load', 'send', 'check', 'check']);
+  });
+});
+
+test('the current read, the only checkable attempt and an earlier receipt have distinct owners', async t => {
+  for (const committed of [false, true]) await t.test(committed ? 'confirmed and empty' : 'uncommitted and empty', async subtest => {
+    const tokens = [];
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true, priorReceived: true}),
+      check({operationToken}) {
+        tokens.push(operationToken);
+        return deliveryState(committed ? 'RECORDED_FOR_THIS_SEND' : 'VERIFIED_EMPTY_NOT_COMMITTED', {
+          operationToken, received: committed, priorReceived: true, canCheck: true, canSend: committed,
+          currentSlot: {state: 'EMPTY', checkedAt}, canRetry: !committed, retryToken: committed ? null : retryToken,
+        });
+      },
+    });
+    const node = id => popup.elements.get(id);
+    assert.equal(node('role').textContent, observation.title);
+    assert.equal(node('read-time').getAttribute('datetime'), popup.reads[0]);
+    assert.equal(node('previous-send').hidden, false);
+    assert.equal(node('earlier-receipt').hidden, false);
+    assert.match(node('check').getAttribute('aria-label'), /Check review status.*previous send/i);
+    assert.equal(node('send').hidden, true);
+    await popup.press('check');
+    assert.equal(node('send').hidden, !committed);
+    assert.equal(node('retry').hidden, true);
+    assert.equal(node('previous-send').hidden, false);
+    assert.equal(node('read-time').getAttribute('datetime'), popup.reads[0]);
+    assert.deepEqual(tokens, [previousOperation]);
+    assert.deepEqual(popup.calls, ['load', 'check']);
+  });
+});
+
+test('the smaller visual viewport includes the whole delivery result and its owned focus', async t => {
+  const popup = await mountDeliveryPopup(t);
+  const {boxes, doc, view, elements, scroll} = popup;
+  doc.documentElement.clientHeight = 600;
+  view.visualViewport = Object.assign(new EventTarget(), {height: 389});
+  boxes.check = [379, 423];
+  boxes['delivery-status'] = [292, 368];
+  elements.get('send').focus();
+  await popup.press('send');
+  popup.reveal();
+  assert.equal(scroll.scrollTop, 39);
+  containsAction(elements.get('check'), elements.get('delivery-status'), 389);
+  assert.match(elements.get('desktop-step').textContent, /Browser inbox/);
+  const result = elements.get('delivery-message');
+  const writes = result.writes;
+  const readWrites = elements.get('status').writes;
+  popup.controller.refreshPermission();
+  assert.equal(result.writes, writes, 'an unchanged receipt should not announce again');
+  assert.equal(elements.get('status').writes, readWrites, 'keep read feedback stable');
+  scroll.scrollTop = 64;
+  view.dispatchEvent(new Event('scroll'));
+  popup.controller.dispose();
+  view.dispatchEvent(new Event('resize'));
+  popup.reveal();
+  assert.equal(scroll.scrollTop, 64);
 });

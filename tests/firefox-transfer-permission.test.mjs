@@ -66,6 +66,12 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   };
   const consent = mountFirefoxConsent(doc, {permissions}, () => {});
   const setup = nodes.find(n => n.tag === 'button'), status = nodes.find(n => n.id === 'local-delivery-status');
+  const disclosure = nodes.find(n => n.id === 'local-delivery-disclosure');
+  for (const scope of ['native messaging', 'browsing activity', 'website content', 'profile', 'title', 'employer',
+    'excerpt', 'URL', 'source', 'listing ID', 'read time', 'Browser inbox']) {
+    assert.ok(disclosure.textContent.toLowerCase().includes(scope.toLowerCase()), 'missing disclosure of ' + scope);
+  }
+  assert.match(setup.getAttribute('aria-describedby'), /local-delivery-disclosure/);
   await flush();
   assert.equal(requests, 0);
   assert.equal(consent.allowed(), false);

@@ -1199,3 +1199,70 @@ test('a positive bound-window focus sample blocks blur during promotion even if 
     controller.dispose();
   }
 });
+
+test('only a confirmed empty replacement or a fresh refusal allows a new reviewed send', async t => {
+  for (const committed of [false, true]) await t.test(committed ? 'receipt and empty' : 'uncommitted grant', async subtest => {
+    const second = id(60), third = id(61), grant = id(80);
+    const surface = await popupSurface((sent, calls) => {
+      if (sent.operationId === operationId) return firstReceipt(sent, calls);
+      if (sent.operationId === third) return answer(sent, 'COMMITTED', {
+        commitReceiptId: id(92), committedExchangeId: sent.exchangeId,
+      });
+      if (sent.kind === 'SUBMIT') return undefined;
+      return committed ? answer(sent, 'RECORDED_FOR_THIS_SEND', {
+        commitReceiptId: id(91), committedExchangeId: calls[2].exchangeId, currentSlot: freshEmpty(),
+      }) : answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', {currentSlot: freshEmpty(), retryExchangeId: grant});
+    }, [operationId, second, third]);
+    subtest.after(() => surface.controller.dispose());
+    const {controller, calls, setObservedAt, view} = surface;
+    await startReplacement(surface);
+    await controller.send();
+    setObservedAt('2026-12-01T10:00:45Z');
+    await controller.read();
+    assert.equal(view().observation.title, observation.title);
+    assert.equal(view().delivery.send, false);
+    assert.match(view().delivery.message, /An earlier send reached Kareero/);
+    await controller.check();
+    assert.equal(calls[3].operationId, second);
+    assert.equal(calls[3].payloadSha256, calls[2].payloadSha256);
+    assert.equal(view().delivery.retry, false);
+    assert.equal(view().delivery.send, committed);
+    await controller.retry();
+    await controller.send();
+    assert.deepEqual(calls.map(x => [x.operationId, x.kind]), [
+      [operationId, 'SUBMIT'], [operationId, 'STATUS'], [second, 'SUBMIT'], [second, 'STATUS'],
+      ...(committed ? [[third, 'SUBMIT']] : []),
+    ]);
+    if (committed) assert.notEqual(calls[4].payloadSha256, calls[2].payloadSha256);
+  });
+});
+
+test('Retry after contention separates grant use, occupied result and later receipt readback', async t => {
+  for (const lost of [false, true]) await t.test(lost ? 'commit with lost reply' : 'occupied again', async subtest => {
+    const grant = id(80);
+    const surface = await popupSurface((sent, calls) => {
+      if (calls.length === 1) return answer(sent, 'OCCUPIED_DIFFERENT');
+      if (calls.length === 2) return answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', {currentSlot: freshEmpty(), retryExchangeId: grant});
+      if (calls.length === 3 && lost) return undefined;
+      if (calls.length === 4 && lost) return answer(sent, 'RECORDED_FOR_THIS_SEND', {
+        commitReceiptId: receiptId, committedExchangeId: grant, currentSlot: {...freshEmpty(), state: 'MATCHING_CURRENT'},
+      });
+      return answer(sent, 'OCCUPIED_DIFFERENT', sent.kind === 'STATUS' ? {currentSlot: {...freshEmpty(), state: 'OTHER'}} : {});
+    });
+    subtest.after(() => surface.controller.dispose());
+    const {controller, calls, view} = surface;
+    await controller.read();
+    await controller.send();
+    await controller.check();
+    await controller.retry();
+    assert.deepEqual(calls[2], {...calls[0], exchangeId: grant});
+    assert.equal(view().delivery.retry, false);
+    assert.doesNotMatch(view().delivery.message, /reached Kareero/);
+    await controller.retry();
+    await controller.check();
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].kind, 'STATUS');
+    assert.equal(calls[3].operationId, operationId);
+    assert.equal(/reached Kareero/.test(view().delivery.message), lost);
+  });
+});

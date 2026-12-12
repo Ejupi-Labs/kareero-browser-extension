@@ -53,3 +53,16 @@ test('the opt-in delivery sample attests a visible document with the exact retur
   assert.deepEqual(run({}, FIXTURE_URL, { requireVisible: true, visibilityState: 'hidden' }), {kind: 'unverifiable'});
   assert.deepEqual(run({}, FIXTURE_URL, { visibilityState: 'hidden' }), original);
 });
+
+test('lookalike jobs preserve exact text for review without converting the observation into markup', () => {
+  const title = 'Laboratory coordinator';
+  const description = '<a href="/change">See listing</a> ' + 'X'.repeat(965);
+  const first = run({title, employer: 'Linden Field Lab', description}).observation;
+  const later = run({title, employer: null, description: ''}).observation;
+  assert.equal(first.title, later.title);
+  assert.equal(first.source.originalUrl, later.source.originalUrl);
+  assert.equal(first.excerpt, description);
+  assert.equal(first.employer, 'Linden Field Lab');
+  assert.equal(later.employer, null);
+  assert.equal(later.excerpt, null);
+});

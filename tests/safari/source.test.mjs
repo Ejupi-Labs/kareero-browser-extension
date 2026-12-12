@@ -114,3 +114,20 @@ for (const [name, options, expectedState] of [
     p.controller.dispose();
   });
 }
+
+test('the preview-only toolbar shows the same identity before manual copy guidance', async () => {
+  assert.match(html, /class="surface listing-preview"/);
+  assert.match(html, /id="read-scope"[^>]*>[^<]*Odoo[^<]*browser/i);
+  assert.doesNotMatch(html, /id="(?:destination|desktop-step|allow-local-delivery|previous-send)"/);
+  const p = popup();
+  assert.equal(p.elements.get('identity').hidden, true);
+  await p.click(true);
+  assert.equal(p.elements.get('identity').hidden, false);
+  assert.equal(p.elements.get('role').textContent, 'Synthetic Safari listing');
+  assert.match(p.elements.get('company').textContent, /not identified/);
+  assert.match(p.elements.get('origin').textContent, /Odoo/);
+  assert.match(p.elements.get('read-time').textContent, /UTC/);
+  assert.equal(p.native(), 0);
+  assert.ok(html.indexOf('id="identity"') < html.indexOf('⌘L and ⌘C'));
+  p.controller.dispose();
+});

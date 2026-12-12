@@ -192,3 +192,20 @@ test('stable browser session identity is validated and leaves every other ZIP me
     }
   } finally { rmSync(checked, { recursive: true, force: true }); }
 });
+
+test('the listing toolbar owns its layout, separate from both Chrome Companion popups', () => {
+  const html = readFileSync(new URL('popup.html', source), 'utf8');
+  const css = readFileSync(new URL('popup.css', source), 'utf8');
+  const session = readFileSync(new URL('browser-session.html', source), 'utf8');
+  assert.match(html, /<main class="surface listing-preview">/);
+  assert.match(html, /id="read-scope"[^>]*>[^<]*Odoo[^<]*browser/i);
+  assert.doesNotMatch(session, /listing-preview/);
+  assert.match(css, /\.listing-preview\b/);
+  assert.doesNotMatch(css, /position:\s*(?:sticky|fixed)|overflow-y:\s*(?:auto|scroll)/);
+  const ids = [...html.matchAll(/\bid="([\w-]+)"/g)].map(([, id]) => id);
+  assert.equal(ids.length, new Set(ids).size);
+  for (const id of ['identity', 'role', 'company', 'origin', 'read-time', 'destination', 'delivery', 'preview'])
+    assert.ok(ids.includes(id), id);
+  assert.ok(ids.indexOf('identity') < ids.indexOf('delivery'));
+  assert.ok(ids.indexOf('delivery') < ids.indexOf('preview'));
+});
