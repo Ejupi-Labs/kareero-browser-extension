@@ -665,7 +665,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   const identity = elements.get('identity');
   if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
-  for (const [, tag, id] of markup.matchAll(/(<(?:div|button)\b[^>]*\bid="(delivery-status|send|check|retry)"[^>]*>)/g)) {
+  for (const [, tag, id] of markup.matchAll(/(<(?:div|button|p)\b[^>]*\bid="(read|status|delivery-status|send|check|retry)"[^>]*>)/g)) {
     for (const [, attribute, value] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) elements.get(id).setAttribute(attribute, value);
   }
   elements.get('previous-send').textContent = 'Previous send';
@@ -1982,6 +1982,74 @@ test('a correlated earlier refusal preserves the selected text node in a newer p
   assert.deepEqual(popup.calls, ['load', 'send', 'check']);
 });
 
+test('only the live region announces Read progress, including across unrelated updates', async t => {
+  for (const path of ['../src/popup.html', '../safari/popup.html']) {
+    const html = readFileSync(new URL(path, import.meta.url), 'utf8');
+    assert.match(html, /id="read"[^>]*aria-describedby="read-scope"[^>]*>Read this listing</);
+    assert.match(html, /id="status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+  }
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false});
+  const read = popup.elements.get('read'), status = popup.elements.get('status');
+  const messages = [];
+  const text = Object.getOwnPropertyDescriptor(status, 'textContent');
+  Object.defineProperty(status, 'textContent', {...text, set(value) {
+    assert.doesNotMatch(read.getAttribute('aria-describedby') ?? '', /\bstatus\b/);
+    messages.push(value);
+    text.set.call(this, value);
+  }});
+  read.focus();
+  const reading = popup.press('read');
+  assert.equal(read.getAttribute('aria-describedby'), 'read-scope');
+  await popup.press('read');
+  popup.controller.refreshPermission();
+  await reading;
+  popup.controller.refreshPermission();
+  assert.equal(read.getAttribute('aria-describedby'), null);
+  assert.deepEqual(messages, ['Reading this listing…', 'Listing ready to review.']);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('the compact Read header keeps its owned focus visible without taking a later reading position', async t => {
+  for (const change of ['settle', 'resize', 'fits', 'focus', 'scroll', 'selection', 'blur', 'dispose', 'replacement']) {
+    await t.test(change, async subtest => {
+      const popup = await mountDeliveryPopup(subtest, {}, {readInitially: false});
+      const {doc, view, scroll, elements} = popup;
+      const read = elements.get('read');
+      const send = elements.get('send');
+      doc.documentElement.clientHeight = 228;
+      read.focus();
+      const initial = read.getBoundingClientRect();
+      read.getBoundingClientRect = () => elements.get('preview').hidden ? initial :
+        {top: 14 - scroll.scrollTop, bottom: 58 - scroll.scrollTop};
+      read.focus = () => assert.fail('retained focus needs no refocus');
+      await popup.press('read');
+      if (change === 'resize') popup.reveal();
+      doc.documentElement.clientHeight = 600;
+      scroll.scrollTop = change === 'fits' ? 0 : 82;
+      view.dispatchEvent(new Event('resize'));
+      if (change === 'focus') send.focus();
+      if (change === 'scroll') {
+        scroll.scrollTop = 97;
+        view.dispatchEvent(new Event('scroll'));
+      }
+      if (change === 'selection') doc.getSelection = () => ({isCollapsed: false});
+      if (change === 'blur') view.dispatchEvent(new Event('blur'));
+      if (change === 'dispose') popup.controller.dispose();
+      if (change === 'replacement') popup.events.updated.emit(5, {status: 'loading'});
+      popup.reveal();
+      popup.reveal();
+      assert.equal(doc.activeElement, change === 'focus' ? send : read);
+      if (['settle', 'resize'].includes(change)) {
+        assert.equal(scroll.scrollTop, 9, 'only reveal the missing part of the outline');
+        assert.equal(read.getBoundingClientRect().top, 5);
+        assert.equal(popup.nextTabTarget(), send);
+      } else assert.equal(scroll.scrollTop, change === 'fits' ? 0 : change === 'scroll' ? 97 : 82);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
 test('paired popup descriptions resolve to the changing result separately from its name', async t => {
   for (const mode of ['Chromium', 'Firefox']) await t.test(mode, async subtest => {
     const firefoxPermission = mode === 'Firefox' ? {async getAll() { return firefoxGrants; },
@@ -1992,7 +2060,8 @@ test('paired popup descriptions resolve to the changing result separately from i
     const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
     const descriptions = () => [send, check, retry, result].map(node => popup.doc.getElementById(node.getAttribute('aria-describedby')));
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
-    for (const message of descriptions()) assert.equal(message?.id, 'delivery-message');
+    assert.equal(send.getAttribute('aria-describedby'), 'role company origin read-time destination');
+    for (const message of descriptions().slice(1)) assert.equal(message?.id, 'delivery-message');
     assert.equal(result.hidden, true);
     send.focus(); await popup.press('send');
     assert.equal(result.hidden, false);
@@ -2262,12 +2331,17 @@ test('the current read, the only checkable attempt and an earlier receipt have d
     assert.equal(node('previous-send').hidden, false);
     assert.equal(node('earlier-receipt').hidden, false);
     assert.match(node('check').getAttribute('aria-label'), /Check review status.*previous send/i);
+    assert.match(node('delivery-message').textContent, /confirm the previous send.*[Cc]heck.*before sending this listing/);
+    assert.equal(node('check').getAttribute('data-primary'), 'true');
     assert.equal(node('send').hidden, true);
     await popup.press('check');
     assert.equal(node('send').hidden, !committed);
     if (committed) {
-      assert.equal(node('send').getAttribute('aria-describedby'), 'role origin read-time destination');
+      assert.equal(node('send').getAttribute('aria-describedby'), 'role company origin read-time destination');
       assert.ok(node('delivery').children.indexOf(node('send')) < node('delivery').children.indexOf(node('delivery-status')));
+    } else {
+      assert.match(node('delivery-message').textContent, /not recorded.*last check.*can’t retry.*this preview/i);
+      assert.doesNotMatch(node('delivery-message').textContent, /before sending/);
     }
     assert.equal(node('retry').hidden, true);
     assert.equal(node('check').getAttribute('aria-describedby'), 'previous-send delivery-message');
