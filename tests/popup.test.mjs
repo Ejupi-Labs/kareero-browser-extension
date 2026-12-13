@@ -1300,6 +1300,28 @@ test('the named result yields its queued reveal to a later press or text range',
   }
 });
 
+test('a passive render during Retry cannot erase a later interaction', async t => {
+  for (const change of ['none', 'press', 'selection cleared', 'keyboard return']) await t.test(change, async subtest => {
+    const {popup, reply, result, check, removals, arrivals} = await retryHandoff(subtest);
+    const settling = popup.press('retry'); await flush(); popup.reveal();
+    popup.controller.refreshPermission();
+    if (change === 'press') popup.doc.dispatchEvent(new Event('pointerdown'));
+    if (change === 'selection cleared') {
+      popup.doc.getSelection = () => ({isCollapsed: false});
+      popup.doc.dispatchEvent(new Event('selectionchange'));
+      popup.doc.getSelection = () => ({isCollapsed: true});
+    }
+    if (change === 'keyboard return') { popup.tab(); popup.tab('backward'); }
+    arrivals.length = 0;
+    reply.resolve(result('UNCONFIRMED')); await settling; popup.reveal();
+    const ownsResult = change === 'none' || change === 'keyboard return';
+    assert.equal(removals.length, Number(ownsResult));
+    assert.equal(arrivals.length, Number(ownsResult));
+    assert.equal(popup.doc.activeElement === check, ownsResult);
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+  });
+});
+
 test('Retry only repairs a fresh local keyboard position after return', async t => {
   for (const route of ['same Retry without blur', 'same Retry after blur', 'restored Retry', 'restored Check',
     'untrusted Tab', 'expired Tab', 'canceled Tab', 'later scroll', 'later blur', 'closed']) await t.test(route, async subtest => {
