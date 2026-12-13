@@ -1259,6 +1259,7 @@ test('a newer capture keeps the older pending Send out of its keyboard order', a
   read.focus();
   popup.setTitle('New synthetic source');
   await popup.press('read');
+  assert.equal(send.getAttribute('aria-describedby'), 'previous-send delivery-message');
   popup.tab();
   const newerPosition = popup.doc.activeElement;
   assert.equal(newerPosition.textContent, 'Pair with the desktop', `focus stayed on ${newerPosition.id || newerPosition.tag}`);
@@ -2134,6 +2135,7 @@ test('a previous-check refusal repairs disabled Send only for the same reviewed 
     assert.equal(title.textContent, readAgain ? 'Another synthetic reviewed listing' : observation.title);
     assert.equal(send.hidden, false);
     assert.equal(send.getAttribute('aria-disabled'), 'true');
+    assert.equal(send.getAttribute('aria-describedby'), 'role company origin read-time destination delivery-message');
     assert.equal(check.hidden, false);
     assert.equal(check.getAttribute('aria-disabled'), 'false');
     assert.equal(popup.doc.activeElement?.id, readAgain ? read.id : check.id);

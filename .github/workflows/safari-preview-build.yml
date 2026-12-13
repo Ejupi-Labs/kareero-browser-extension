@@ -38,7 +38,7 @@ jobs:
           node --test tests/safari/source.test.mjs
           python3 -B tests/safari/bundle_shape.py
           python3 -B tools/package_safari.py archive "$RUNNER_TEMP/safari-resources.zip"
-          echo "ed2a4fb0767609336307750a4e0075f7b7abe612d7f293608b44ae552e17ab36  $RUNNER_TEMP/safari-resources.zip" | shasum -a 256 -c -
+          echo "cae7965f9d72e210485f1792a64dd7fb7aa09688954c3bacba28fe8b3341f680  $RUNNER_TEMP/safari-resources.zip" | shasum -a 256 -c -
       - name: Compile and inspect the native bundle
         run: |
           python3 -B - <<'PY'

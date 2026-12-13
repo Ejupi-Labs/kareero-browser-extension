@@ -79,10 +79,13 @@ function deliveryCopy(state, checked, freshPreview) {
     }
   } else {
     const copy = {
-      UNCONFIRMED: 'Couldn’t confirm this send. Check Kareero before trying again.',
+      UNCONFIRMED: freshPreview && state.canCheck
+        ? 'Couldn’t confirm the previous send. Check its status before sending this listing.'
+        : 'Couldn’t confirm this send. Check Kareero before trying again.',
       IDENTICAL_ALREADY_WAITING: 'A matching listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
       OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
-      VERIFIED_EMPTY_NOT_COMMITTED: 'This send was not recorded and no listing was waiting at the last check.',
+      VERIFIED_EMPTY_NOT_COMMITTED: 'This send was not recorded and no listing was waiting at the last check.' +
+        (freshPreview ? ' You can’t retry the previous send with this preview.' : ''),
       UNAVAILABLE: 'Kareero is unavailable or the send could not be checked. Keep this listing open and try again later.',
       INVALID_INPUT: 'This listing couldn’t be sent. Read it again before trying.',
       BUSY_REFUSED: state.canSend
@@ -397,6 +400,54 @@ function fitsViewport(doc, bounds) {
   return bounds.bottom > bounds.top && bounds.top >= 0 && bounds.bottom <= viewportHeight(doc);
 }
 
+// Reading moves the same button into a compact header. The toolbar can grow
+// after that paint, shifting its scroll position even while Read keeps focus.
+function followRead(doc, button, status) {
+  const win = doc.defaultView, scroller = doc.scrollingElement;
+  const owns = () => doc.activeElement === button && doc.hasFocus?.() !== false &&
+    doc.getSelection?.()?.isCollapsed !== false;
+  if (!scroller || !win.requestAnimationFrame || !owns()) return null;
+  const listeners = new AbortController();
+  const {signal} = listeners;
+  let frame = null, settled = false, feedback = null;
+  let height = viewportHeight(doc), top = scroller.scrollTop;
+  function cancel() {
+    listeners.abort();
+    if (frame !== null) win.cancelAnimationFrame(frame);
+    frame = null;
+  }
+  function reveal() {
+    if (signal.aborted || frame !== null) return;
+    frame = win.requestAnimationFrame(() => {
+      frame = null;
+      if (!owns() || button.hidden || scroller.scrollTop !== top) return cancel();
+      const bounds = button.getBoundingClientRect();
+      if (bounds.bottom > bounds.top) revealDeliveryResult(doc, button, feedback);
+      top = scroller.scrollTop;
+    });
+  }
+  function moved() {
+    if (settled && viewportHeight(doc) !== height) {
+      height = viewportHeight(doc);
+      top = scroller.scrollTop;
+      reveal();
+    } else if (scroller.scrollTop !== top) cancel();
+  }
+  for (const type of ['keydown', 'pointerdown', 'focusin', 'wheel', 'touchmove']) {
+    doc.addEventListener(type, cancel, {capture: true, passive: true, signal});
+  }
+  win.addEventListener('blur', cancel, {signal});
+  win.addEventListener('scroll', moved, {passive: true, signal});
+  win.addEventListener('resize', moved, {signal});
+  win.visualViewport?.addEventListener('resize', moved, {signal});
+  return {cancel, settle(preview) {
+    if (signal.aborted || !owns() || scroller.scrollTop !== top) return cancel();
+    settled = true;
+    feedback = preview ? null : status;
+    reveal();
+  }};
+}
+
 function capturePopupLayout(doc, preview, check, status) {
   const viewport = viewportHeight(doc);
   if (!viewport || !doc.scrollingElement || doc.hasFocus?.() === false) return null;
@@ -686,12 +737,23 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
-  let displayedObservation;
+  let displayedObservation, readPosition, lastReadState;
   const view = {deliveryStarted: presentation?.started, dispose() {
+    readPosition?.cancel();
     stopWatchingRoom();
     consent?.dispose();
     presentation?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
+    if (lastReadState !== state && state === 'reading') {
+      readPosition?.cancel();
+      readPosition = followRead(doc, button, status);
+    } else if (lastReadState === 'reading' && state !== 'reading' && state !== 'changed') {
+      readPosition?.settle(!!observation);
+    } else if (state !== 'reading') {
+      readPosition?.cancel();
+      readPosition = null;
+    }
+    lastReadState = state;
     const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
     const permissionHidesDelivery = layoutChange === 'permission' && sectionHidden && !deliverySection?.hidden;
     const deliveryFocus = presentation?.beforeRender(transition, layoutChange, permissionHidesDelivery ? consent?.feedback : null, readAgain);
@@ -711,7 +773,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     button.setAttribute('aria-disabled', String(state === 'reading'));
     if (scope && state !== 'reading') {
       scope.hidden = state !== 'initial';
-      button.setAttribute('aria-describedby', scope.hidden ? 'status' : 'read-scope status');
+      // The live region owns progress and the outcome. A changing button
+      // description would announce the same feedback a second time.
+      if (scope.hidden) button.removeAttribute?.('aria-describedby');
     }
     const readFeedback = state === 'stale' && !sectionHidden && !delivery.received ? '' : message;
     if (status.textContent !== readFeedback) status.textContent = readFeedback;
@@ -738,8 +802,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     // A fresh preview can become sendable while Check still belongs to an
     // older operation. Keep the two descriptions tied to their own evidence.
     const {send, check} = deliveryButtons;
-    send.setAttribute('aria-describedby', delivery.previous && !delivery.earlierActionPending
-      ? 'role origin read-time destination' + (delivery.sendDisabled ? ' delivery-message' : '') : 'delivery-message');
+    send.setAttribute('aria-describedby', observation && delivery.send && !delivery.earlierActionPending
+      ? 'role company origin read-time destination' + (delivery.sendDisabled ? ' delivery-message' : '')
+      : delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
     check.setAttribute('aria-label', delivery.previous ? 'Check review status for previous send' : 'Check review status');
     check.setAttribute('aria-describedby', delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
     const needsCheck = delivery.sendDisabled || !delivery.retry && !delivery.send && (!delivery.received || delivery.previous);
