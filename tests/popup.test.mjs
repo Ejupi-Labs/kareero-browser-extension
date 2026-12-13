@@ -2195,10 +2195,62 @@ test('paired popup descriptions resolve to the changing result separately from i
     assert.equal(result.hidden, false);
     for (const message of descriptions()) assert.equal(message.textContent, 'This send reached Kareero on this device.');
     await popup.press('check');
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(check.getAttribute('aria-describedby'), null);
+    popup.elements.get('read').focus();
     for (const message of descriptions()) assert.equal(message.textContent,
       'This send reached Kareero on this device. No listing was waiting at the last check.');
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
     assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+  });
+});
+
+test('one live result owns Check progress and settlement while the invoking button stays focused', async t => {
+  for (const previous of [false, true]) await t.test(previous ? 'previous send' : 'current send', async subtest => {
+    const reply = deferred();
+    let operation;
+    const popup = await mountDeliveryPopup(subtest, {
+      ...(previous && {load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true})}),
+      check({operationToken}) { operation = operationToken; return reply.promise; },
+    });
+    const node = id => popup.elements.get(id);
+    const check = node('check'), status = node('delivery-status'), message = node('delivery-message');
+    if (!previous) { node('send').focus(); await popup.press('send'); }
+    check.focus();
+    const context = previous ? 'previous-send ' : '';
+    assert.equal(check.getAttribute('aria-describedby'), context + 'delivery-message');
+    const announcements = [];
+    let text = message.textContent;
+    Object.defineProperty(message, 'textContent', {
+      get: () => text,
+      set(value) {
+        text = value;
+        announcements.push([text, check.getAttribute('aria-describedby'), popup.doc.activeElement === check]);
+      },
+    });
+    const pending = popup.press('check');
+    await flush();
+    assert.equal(status.hidden, false);
+    assert.equal(status.getAttribute('aria-label'), 'Delivery result');
+    assert.equal(status.getAttribute('aria-describedby'), 'delivery-message');
+    assert.equal(check.getAttribute('aria-disabled'), 'true');
+    assert.deepEqual(announcements, [['Checking review status…', previous ? 'previous-send' : null, true]]);
+    reply.resolve(deliveryState('RECORDED_FOR_THIS_SEND', {
+      operationToken: operation, received: true, canCheck: true, currentSlot: {state: 'MATCHING_CURRENT', checkedAt},
+    }));
+    await pending;
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(announcements.length, 2);
+    assert.match(text, /reached Kareero.*waiting at the last check/);
+    assert.deepEqual(announcements[1], [text, previous ? 'previous-send' : null, true]);
+    assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
+    assert.equal(check.getAttribute('aria-label'), previous ? 'Check review status for previous send' : 'Check review status');
+    node('read').focus();
+    assert.equal(check.getAttribute('aria-describedby'), context + 'delivery-message');
+    check.focus();
+    assert.equal(check.getAttribute('aria-describedby'), context + 'delivery-message');
+    assert.equal(announcements.length, 2);
+    assert.deepEqual(popup.calls, previous ? ['load', 'check'] : ['load', 'send', 'check']);
   });
 });
 
