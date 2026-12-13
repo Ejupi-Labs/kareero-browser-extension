@@ -2310,7 +2310,7 @@ test('stationary Firefox Check speaks only the current terminal result and descr
     const pending = popup.press('check');
     await flush();
     assert.equal(result.textContent, 'Checking review status…');
-    assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
+    assert.equal(check.getAttribute('aria-describedby'), null);
     assert.equal(result.parentElement.getAttribute('aria-live'), null);
     assert.deepEqual(spoken, []);
     finish(state); await pending; popup.reveal();
@@ -2320,7 +2320,7 @@ test('stationary Firefox Check speaks only the current terminal result and descr
     assert.deepEqual(spoken, [(previous ? 'Previous send. ' : '') + text]);
     assert.deepEqual(moves, []);
     assert.equal(popup.doc.activeElement, check);
-    assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
+    assert.equal(check.getAttribute('aria-describedby'), null);
     assert.equal(result.parentElement.getAttribute('role'), null);
     assert.equal(result.parentElement.getAttribute('aria-live'), null);
     const writes = result.writes;
@@ -2330,6 +2330,24 @@ test('stationary Firefox Check speaks only the current terminal result and descr
     assert.equal(spoken.length, 1);
     assert.deepEqual(popup.calls, previous ? ['load', 'check'] : ['load', 'send', 'check']);
   });
+});
+
+test('a passive render during the previous Check cannot speak a shortened description', async t => {
+  const {popup, check, result, spoken, get, finish} = await startFirefoxCheck(t, true);
+  const pending = popup.press('check'); await flush();
+  assert.equal(check.getAttribute('aria-label'), 'Check review status for previous send');
+  assert.equal(get('previous-send').hidden, false);
+  assert.equal(check.getAttribute('aria-describedby'), null);
+  popup.controller.refreshPermission(false); await flush(); popup.reveal();
+  assert.equal(check.getAttribute('aria-describedby'), null);
+  finish('UNCONFIRMED'); await pending;
+  assert.deepEqual(spoken, ['Previous send. ' + result.textContent]);
+  popup.controller.refreshPermission(false); await flush(); popup.reveal();
+  assert.equal(check.getAttribute('aria-describedby'), null);
+  get('read').focus(); check.focus();
+  assert.equal(check.getAttribute('aria-describedby'), 'previous-send delivery-message');
+  assert.equal(spoken.length, 1);
+  assert.deepEqual(popup.calls, ['load', 'check']);
 });
 
 test('a fast Check and a later deliberate Check each give one current result', async t => {
