@@ -701,6 +701,38 @@ function mountObservation(doc, preview) {
   };
 }
 
+// A changing description on the focused action is a second speech path
+// alongside the live result. Keep its stable context during the update,
+// then make the full result available on the next visit to that action.
+function deliveryDescriptions(doc) {
+  let deferred = null;
+  function restore() {
+    if (!deferred || deferred.control === doc.activeElement) return;
+    deferred.control.setAttribute('aria-describedby', deferred.ids);
+    deferred = null;
+  }
+  doc.addEventListener?.('focusin', restore);
+  doc.addEventListener?.('focusout', restore);
+  return {
+    describe(control, ids, updating) {
+      restore();
+      const focused = doc.activeElement === control;
+      if (focused && (updating || deferred?.control === control) && ids.includes('delivery-message')) {
+        deferred = {control, ids};
+        ids = ids.split(' ').filter(id => id !== 'delivery-message').join(' ');
+      } else if (deferred?.control === control) deferred = null;
+      if (control.getAttribute?.('aria-describedby') === ids) return;
+      if (ids) control.setAttribute('aria-describedby', ids);
+      else control.removeAttribute?.('aria-describedby');
+    },
+    dispose() {
+      deferred = null;
+      doc.removeEventListener?.('focusin', restore);
+      doc.removeEventListener?.('focusout', restore);
+    },
+  };
+}
+
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const scope = doc.getElementById('read-scope');
@@ -738,11 +770,13 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
   let displayedObservation, readPosition, lastReadState;
+  const descriptions = hasDeliveryControls ? deliveryDescriptions(doc) : null;
   const view = {deliveryStarted: presentation?.started, dispose() {
     readPosition?.cancel();
     stopWatchingRoom();
     consent?.dispose();
     presentation?.dispose();
+    descriptions?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
     const preservesPreview = observation && observation === displayedObservation;
     // Starting a new action renders without a layout change. Any reply that
@@ -793,7 +827,15 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     deliveryStatus.hidden = !result;
     if (previous) previous.hidden = !delivery.previous;
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
-    if (deliveryMessage.textContent !== result) deliveryMessage.textContent = result;
+    const updating = deliveryMessage.textContent !== result;
+    const {send, check, retry} = deliveryButtons;
+    const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
+    const cue = 'role company origin read-time destination';
+    descriptions.describe(send, observation && delivery.send && !delivery.earlierActionPending
+      ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history, updating);
+    descriptions.describe(check, history, updating);
+    descriptions.describe(retry, 'delivery-message', updating);
+    if (updating) deliveryMessage.textContent = result;
     if (desktopStep) {
       // A previous receipt can establish that the inbox was later empty.
       // It cannot direct someone to review the current, still-unsent listing.
@@ -804,12 +846,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       delivery.received && !delivery.previous && !sectionHidden;
     // A fresh preview can become sendable while Check still belongs to an
     // older operation. Keep the two descriptions tied to their own evidence.
-    const {send, check} = deliveryButtons;
-    send.setAttribute('aria-describedby', observation && delivery.send && !delivery.earlierActionPending
-      ? 'role company origin read-time destination' + (delivery.sendDisabled ? ' delivery-message' : '')
-      : delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
     check.setAttribute('aria-label', delivery.previous ? 'Check review status for previous send' : 'Check review status');
-    check.setAttribute('aria-describedby', delivery.previous ? 'previous-send delivery-message' : 'delivery-message');
     const needsCheck = delivery.sendDisabled || !delivery.retry && !delivery.send && (!delivery.received || delivery.previous);
     check.setAttribute('data-primary', String(!!observation && needsCheck));
     for (const [name, control] of Object.entries(deliveryButtons)) {
