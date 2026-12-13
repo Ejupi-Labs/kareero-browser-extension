@@ -2130,25 +2130,49 @@ test('a hidden Firefox action leaves a polite result after deliberate scrolling'
   assert.deepEqual(popup.calls, ['load', 'send']);
 });
 
-test('Chromium announces a confirmed Send once as focus reaches Check', async t => {
-  const popup = await mountDeliveryPopup(t);
-  const node = id => popup.elements.get(id);
-  const check = node('check'), message = node('delivery-message'), received = [];
-  popup.doc.addEventListener('focusin', event => {
-    if (event.target === check) received.push([check.getAttribute('aria-describedby'), message.textContent]);
+test('an incoming Check describes the full Send outcome even when progress is interrupted', async t => {
+  for (const timing of ['immediate', 'delayed']) await t.test(timing, async subtest => {
+    const wait = deferred();
+    const popup = await mountDeliveryPopup(subtest, {
+      send({operationToken}) {
+        const receipt = deliveryState('COMMITTED', {operationToken, received: true, canCheck: true});
+        return timing === 'immediate' ? receipt : wait.promise.then(() => receipt);
+      },
+    });
+    const node = id => popup.elements.get(id);
+    const check = node('check'), message = node('delivery-message'), received = [];
+    const outcome = 'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.';
+    const changes = [];
+    let text = message.textContent;
+    Object.defineProperty(message, 'textContent', {
+      get: () => text,
+      set(value) {
+        text = value;
+        changes.push([value, message.parentElement.getAttribute('aria-live')]);
+      },
+    });
+    popup.doc.addEventListener('focusin', event => {
+      if (event.target === check) received.push([check.getAttribute('aria-describedby'), message.textContent]);
+    });
+    node('send').focus();
+    const pending = popup.press('send');
+    if (timing === 'delayed') {
+      await flush();
+      assert.equal(popup.doc.activeElement, node('send'));
+      assert.deepEqual(received, []);
+      wait.resolve();
+    }
+    await pending;
+    assert.equal(popup.doc.activeElement, check);
+    assert.deepEqual(received, [['delivery-message', outcome]]);
+    assert.deepEqual(changes, [['Sending this listing to Kareero…', 'polite'], [outcome, null]]);
+    assert.equal(message.parentElement.getAttribute('role'), null);
+    node('read').focus();
+    check.focus();
+    assert.deepEqual(received, [['delivery-message', outcome], ['delivery-message', outcome]]);
+    assert.equal(changes.length, 2);
+    assert.deepEqual(popup.calls, ['load', 'send']);
   });
-  node('send').focus();
-  await popup.press('send');
-  const outcome = 'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.';
-  assert.equal(popup.doc.activeElement, check);
-  assert.deepEqual(received, [[null, outcome]]);
-  assert.equal(message.parentElement.getAttribute('aria-live'), 'polite');
-  const writes = message.writes;
-  node('read').focus();
-  check.focus();
-  assert.deepEqual(received, [[null, outcome], ['delivery-message', outcome]]);
-  assert.equal(message.writes, writes);
-  assert.deepEqual(popup.calls, ['load', 'send']);
 });
 
 test('the live region alone announces Read progress, including across unrelated updates', async t => {
@@ -2359,7 +2383,7 @@ test('paired popup descriptions resolve to the changing result separately from i
     assert.equal(result.hidden, true);
     send.focus(); await popup.press('send');
     assert.equal(result.hidden, false);
-    assert.equal(check.getAttribute('aria-describedby'), firefoxPermission ? 'delivery-message' : null);
+    assert.equal(check.getAttribute('aria-describedby'), 'delivery-message');
     popup.elements.get('read').focus();
     for (const message of descriptions()) assert.equal(message.textContent,
       'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.');
@@ -2467,7 +2491,8 @@ test('Retry only becomes available after Check and settles on the next action wi
   assert.equal(popup.elements.get('delivery-message').textContent, 'Retrying this send…');
   await pendingRetry; popup.reveal();
   assert.equal(popup.doc.activeElement, popup.elements.get('check'));
-  assert.equal(popup.elements.get('check').getAttribute('aria-describedby'), null);
+  assert.equal(popup.elements.get('check').getAttribute('aria-describedby'), 'delivery-message');
+  assert.equal(popup.elements.get('delivery-announcement').getAttribute('aria-live'), null);
   popup.elements.get('read').focus();
   assert.equal(popup.elements.get('check').getAttribute('aria-describedby'), 'delivery-message');
   assert.equal(retry.getAttribute('aria-describedby'), 'delivery-message');
