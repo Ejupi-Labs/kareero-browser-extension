@@ -27,6 +27,12 @@ Use the current delivery presentation and original action position. On an owned 
 
 Keep ordinary behavior for other packages, incoming focus, safe replacements and the named fallback. Leaving and returning to Check, another read, earlier-attempt settlement, changed permission, lost ownership, backgrounding and disposal cannot revive a retired announcement. Never change current-slot or operation evidence, cache a grant across broker lifetimes, trigger a delivery action or request new permissions for feedback.
 
+### When only the result can take focus
+
+Keep the existing group, position and focus decision. In paired Firefox a description pointing to the group's own visible child can repeat the entire child on arrival. Use one accessible name built from the group's own **Delivery result** name, the **Previous send** heading only while it applies, and the visible message. Avoid exposing that message again as a description or announcing it via another route. Prepare the relation before focus. Do not copy the paragraph or encode stale state in the label. Remove any obsolete qualification on the next render.
+
+Preserve unrelated presentations, including Chromium, Read recovery, permission UI, incoming Check, stationary Check and later reading. Test the actual first stale Send separately from accepted defensive reply shapes. Never alter broker projection or make a delivery in order to exercise a fallback.
+
 ## State and authority
 
 Preserve the [client](../../src/listing-delivery-client.mjs), [broker](../../src/listing-delivery-background.mjs), [Firefox background](../../src/firefox-listing-background.mjs) and [v1 messages](../../src/listing-delivery-protocol.mjs). Render the existing evidence and eligibility. A visual state never authorizes an action.

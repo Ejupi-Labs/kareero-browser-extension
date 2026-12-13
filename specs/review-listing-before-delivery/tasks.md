@@ -19,6 +19,7 @@
   - [ ] Reproduce the [already visible Check](quickstart.md#return-to-an-already-visible-check) in `tests/popup.test.mjs` and a delivery-free Firefox comparison. Verify one result through focus and description events, the action and Tab sequence, disposal and departure. Keep the existing Check and Retry authority controls in `tests/listing-delivery.test.mjs`. Apply the reviewed change to presentation in `src/popup.mjs` and reconcile the Safari resource digest. FR-004, FR-005, FR-007, SC-003, SC-005, SC-006.
 - [ ] T007 [US1] Protect each [package boundary](plan.md#package-impact) in `tests/package.test.mjs` and `tests/safari/source.test.mjs`. Check restricted styles, preview-only behavior, manual copy guidance and permission parity. FR-008, SC-006.
 - [ ] T007a [US3] Reproduce [Check after desktop use](quickstart.md#check-after-desktop-use) in `tests/popup.test.mjs` before changing the renderer. Cover current and earlier sends, competing speech, lost ownership, fallback, transfer and re-entry. Keep broker loss and expiry distinct in `tests/listing-delivery.test.mjs`. FR-005, SC-003, SC-005.
+- [ ] T007b [US3] Reproduce the [named Firefox result](quickstart.md#named-firefox-result) in `tests/popup.test.mjs` with real speech controls. Distinguish stale first Send and synthetic defensive cases. Check previous attribution and later input. FR-005, SC-003.
 
 ## Implement the reviewed presentation
 
@@ -26,6 +27,7 @@
 - [ ] T009 [US2] Position consent and disclosure in `src/firefox-transfer-permission.mjs` and coordinate them with the delivery controls in `src/popup.mjs`. Preserve trusted request timing and permission feedback. Invalidate Retry eligibility and stale grant replies across permission loss and regrant. FR-003, FR-004, FR-006, SC-002, SC-003.
 - [ ] T010 [US3] Present current and previous results in `src/popup.mjs` using the [state table](plan.md#state-and-authority). Keep B’s Check separate from A’s prior receipt and C’s current cue and replacement eligibility. Retain operation identity, fallback and reveal ownership, selection, scroll and single announcements under delayed events. Keep the existing broker, persistence and protocol. FR-004, FR-005, FR-006, FR-007, SC-003, SC-004, SC-005.
 - [ ] T010a [US3] Apply [stationary Check feedback](plan.md#when-check-stays-in-place) in `src/popup.mjs` after T007a. Verify terminal speech in a real toolbar with the reader on the frame and on the control. Repeat affected T011–T014 comparisons. FR-005, SC-003, SC-005.
+- [ ] T010b [US3] Apply [the name of the result group](plan.md#when-only-the-result-can-take-focus) in `src/popup.mjs` after T007b. Verify computed relations and spoken content, then repeat applicable package and installed checks. FR-005, SC-003.
 
 ## Verify the combined candidate
 
