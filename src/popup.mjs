@@ -739,7 +739,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   const deliveryMessage = doc.getElementById('delivery-message');
   const previous = doc.getElementById('previous-send'), earlier = doc.getElementById('earlier-receipt');
-  const desktopStep = doc.getElementById('desktop-step'), destination = doc.getElementById('destination');
+  const destination = doc.getElementById('destination');
   const readAgain = doc.getElementById('read-again');
   const deliveryButtons = Object.fromEntries(['send', 'check', 'retry'].map(key => [key, doc.getElementById(key)]));
   let enabled = false;
@@ -823,7 +823,12 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (!hasDeliveryControls) return;
     deliverySection.hidden = sectionHidden;
     deliverySection.setAttribute('data-previous', String(delivery.previous && !sectionHidden));
-    const result = progress[delivery.busy] ?? delivery.result;
+    // Showing a sibling inside a live region can announce the receipt twice.
+    // Keep this send and its next step in one update. An earlier receipt
+    // cannot tell someone to review a newer, unsent listing.
+    const openInbox = delivery.received && !delivery.busy && !(delivery.previous && observation);
+    const result = progress[delivery.busy] ?? (openInbox
+      ? delivery.result + '\nOpen Browser inbox in Kareero.' : delivery.result);
     deliveryStatus.hidden = !result;
     if (previous) previous.hidden = !delivery.previous;
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
@@ -836,12 +841,6 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     descriptions.describe(check, history, updating);
     descriptions.describe(retry, 'delivery-message', updating);
     if (updating) deliveryMessage.textContent = result;
-    if (desktopStep) {
-      // A previous receipt can establish that the inbox was later empty.
-      // It cannot direct someone to review the current, still-unsent listing.
-      desktopStep.hidden = !delivery.received || !!delivery.busy || delivery.previous && !!observation;
-      if (!desktopStep.hidden && !desktopStep.textContent) desktopStep.textContent = 'Open Browser inbox in Kareero.';
-    }
     if (destination) destination.hidden = !deliveryClient || !observation ||
       delivery.received && !delivery.previous && !sectionHidden;
     // A fresh preview can become sendable while Check still belongs to an
