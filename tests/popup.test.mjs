@@ -667,11 +667,12 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   const identity = elements.get('identity');
   if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
-  for (const [, tag, id] of markup.matchAll(/(<(?:div|button|p)\b[^>]*\bid="(read|status|delivery-status|send|check|retry)"[^>]*>)/g)) {
+  for (const [, tag, id] of markup.matchAll(/(<(?:div|button|p)\b[^>]*\bid="(read|status|delivery-status|delivery-message|send|check|retry)"[^>]*>)/g)) {
     for (const [, attribute, value] of tag.matchAll(/([\w-]+)="([^"]*)"/g)) elements.get(id).setAttribute(attribute, value);
   }
   elements.get('previous-send').textContent = 'Previous send';
-  elements.get('delivery-status').append(...['previous-send', 'delivery-message', 'desktop-step'].map(id => elements.get(id)));
+  elements.get('delivery-status').append(...['previous-send', 'delivery-message', 'desktop-step']
+    .map(id => elements.get(id)).filter(Boolean));
   const readAgain = markup.match(/<button\b[^>]*\bid="read-again"[^>]*>([^<]+)<\/button>/);
   if (readAgain) {
     const recovery = makeNode('button', 'read-again');
@@ -870,7 +871,8 @@ test('a settlement can name the result while closure cancels its deferred reveal
   await popup.press('send');
   assert.equal(popup.doc.activeElement, outcome);
   assert.equal(outcome.getAttribute('aria-label'), 'Delivery result');
-  assert.equal(outcome.getAttribute('role'), 'status');
+  assert.equal(outcome.getAttribute('role'), 'group');
+  assert.equal(outcome.getAttribute('aria-describedby'), 'delivery-message');
   assert.equal(popup.nextTabTarget()?.textContent, 'Read this listing again');
   popup.reveal();
   assert.equal(popup.scroll.scrollTop, 21);
@@ -2193,13 +2195,14 @@ test('paired popup descriptions resolve to the changing result separately from i
     assert.equal(result.hidden, true);
     send.focus(); await popup.press('send');
     assert.equal(result.hidden, false);
-    for (const message of descriptions()) assert.equal(message.textContent, 'This send reached Kareero on this device.');
+    for (const message of descriptions()) assert.equal(message.textContent,
+      'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.');
     await popup.press('check');
     assert.equal(popup.doc.activeElement, check);
     assert.equal(check.getAttribute('aria-describedby'), null);
     popup.elements.get('read').focus();
     for (const message of descriptions()) assert.equal(message.textContent,
-      'This send reached Kareero on this device. No listing was waiting at the last check.');
+      'This send reached Kareero on this device. No listing was waiting at the last check.\nOpen Browser inbox in Kareero.');
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
     assert.deepEqual(popup.calls, ['load', 'send', 'check']);
   });
@@ -2233,6 +2236,12 @@ test('one live result owns Check progress and settlement while the invoking butt
     assert.equal(status.hidden, false);
     assert.equal(status.getAttribute('aria-label'), 'Delivery result');
     assert.equal(status.getAttribute('aria-describedby'), 'delivery-message');
+    assert.equal(status.getAttribute('role'), 'group');
+    assert.equal(status.getAttribute('aria-live'), null);
+    assert.equal(message.getAttribute('role'), 'status');
+    assert.equal(message.getAttribute('aria-live'), 'polite');
+    assert.equal(message.getAttribute('aria-atomic'), 'true');
+    assert.equal(message.children.length, 0);
     assert.equal(check.getAttribute('aria-disabled'), 'true');
     assert.deepEqual(announcements, [['Checking review status…', previous ? 'previous-send' : null, true]]);
     reply.resolve(deliveryState('RECORDED_FOR_THIS_SEND', {
@@ -2242,6 +2251,8 @@ test('one live result owns Check progress and settlement while the invoking butt
     assert.equal(popup.doc.activeElement, check);
     assert.equal(announcements.length, 2);
     assert.match(text, /reached Kareero.*waiting at the last check/);
+    if (previous) assert.doesNotMatch(text, /Open Browser inbox/);
+    else assert.match(text, /\nOpen Browser inbox in Kareero\.$/);
     assert.deepEqual(announcements[1], [text, previous ? 'previous-send' : null, true]);
     assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
     assert.equal(check.getAttribute('aria-label'), previous ? 'Check review status for previous send' : 'Check review status');
@@ -2457,7 +2468,7 @@ test('the shortened cue never alters the full observation or the reviewed payloa
   }
   await popup.press('send');
   assert.deepEqual(popup.calls, ['load', 'send']);
-  assert.equal(popup.elements.get('desktop-step').hidden, false);
+  assert.match(popup.elements.get('delivery-message').textContent, /\nOpen Browser inbox in Kareero\.$/);
 });
 
 test('permission loss invalidates both an available Retry and a delayed pre-removal grant', async t => {
@@ -2552,7 +2563,7 @@ test('the smaller visual viewport includes the whole delivery result and its own
   popup.reveal();
   assert.equal(scroll.scrollTop, 39);
   containsAction(elements.get('check'), elements.get('delivery-status'), 389);
-  assert.match(elements.get('desktop-step').textContent, /Browser inbox/);
+  assert.match(elements.get('delivery-message').textContent, /\nOpen Browser inbox in Kareero\.$/);
   const result = elements.get('delivery-message');
   const writes = result.writes;
   const readWrites = elements.get('status').writes;
@@ -2624,7 +2635,7 @@ for (const browser of ['Firefox', 'Chromium']) {
     assert.equal(node('send').hidden, true);
     assert.equal(node('check').getAttribute('data-primary'), 'true');
     assert.match(node('delivery-message').textContent, /Check the previous send before sending this listing/);
-    assert.equal(node('desktop-step').hidden, true);
+    assert.doesNotMatch(node('delivery-message').textContent, /Open Browser inbox/);
     assert.equal(node('previous-send').hidden, false);
     await popup.press('check');
     assert.equal(node('check').getAttribute('data-primary'), 'false');
