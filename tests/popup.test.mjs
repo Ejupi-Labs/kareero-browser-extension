@@ -530,7 +530,7 @@ function mockPopupTransport(t, runtime) {
   };
 }
 
-async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, readInitially = true, flow = !!firefoxPermission} = {}) {
+async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, firefoxPreview = false, readInitially = true, flow = !!firefoxPermission} = {}) {
   const {api, controller: unused, events} = setup();
   unused.dispose();
   let title = observation.title, employer = observation.employer, excerpt = observation.excerpt;
@@ -542,7 +542,9 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   };
   const loaded = deferred(), calls = [];
   api.runtime = {
-    getManifest: () => ({permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}}),
+    id: firefoxPreview ? 'listing-preview@kareero.org' : firefoxPermission ? 'listing-inbox@kareero.org' : 'chromium',
+    getManifest: () => firefoxPreview ? {permissions: ['activeTab', 'scripting']}
+      : {permissions: ['nativeMessaging'], background: {service_worker: 'listing-delivery-background.mjs'}},
     async sendMessage(message, reply) {
       calls.push(message.action);
       let result;
@@ -688,7 +690,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   const controller = mountPopup(doc, api, firefoxPermission ? mountFirefoxConsent : null);
   t.after(() => controller.dispose());
-  await loaded.promise;
+  if (!firefoxPreview) await loaded.promise;
   await flush();
   if (readInitially) await controller.read();
   const press = id => elements.get(id).listeners.get('click')({isTrusted: true});
@@ -873,6 +875,8 @@ test('a settlement can name the result while closure cancels its deferred reveal
   assert.equal(outcome.getAttribute('aria-label'), 'Delivery result');
   assert.equal(outcome.getAttribute('role'), 'group');
   assert.equal(outcome.getAttribute('aria-describedby'), 'delivery-message');
+  assert.equal(popup.elements.get('delivery-message').getAttribute('aria-live'), null);
+  assert.equal(popup.elements.get('delivery-message').getAttribute('role'), null);
   assert.equal(popup.nextTabTarget()?.textContent, 'Read this listing again');
   popup.reveal();
   assert.equal(popup.scroll.scrollTop, 21);
@@ -1987,7 +1991,103 @@ test('a correlated earlier refusal preserves the selected text node in a newer p
   assert.deepEqual(popup.calls, ['load', 'send', 'check']);
 });
 
-test('only the live region announces Read progress, including across unrelated updates', async t => {
+test('Firefox describes Read with the visible plain result in both packages', async t => {
+  for (const paired of [false, true]) await t.test(paired ? 'paired' : 'preview', async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {}, {
+      readInitially: false, firefoxPreview: !paired,
+      firefoxPermission: paired ? {async getAll() { return firefoxGrants; },
+        async request() { assert.fail('Read cannot ask for access'); }} : null,
+    });
+    const read = popup.elements.get('read'), status = popup.elements.get('status');
+    assert.equal(read.getAttribute('aria-describedby'), 'read-scope');
+    read.focus();
+    const waiting = popup.press('read');
+    assert.equal(status.textContent, 'Reading this listing…');
+    assert.equal(read.getAttribute('aria-describedby'), 'status');
+    assert.equal(status.getAttribute('role'), null);
+    assert.equal(status.getAttribute('aria-live'), null);
+    await waiting;
+    assert.equal(popup.doc.activeElement, read);
+    assert.equal(status.textContent, 'Listing ready to review.');
+    assert.equal(read.getAttribute('aria-describedby'), 'status');
+    assert.equal(status.writes, 2);
+    assert.deepEqual(popup.calls, paired ? ['load'] : []);
+  });
+});
+
+test('Firefox describes the original Check without repeating or losing its attribution', async t => {
+  for (const previous of [false, true]) await t.test(previous ? 'previous send' : 'current send', async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {
+      ...(previous && {load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true})}),
+    }, {firefoxPermission: {async getAll() { return firefoxGrants; },
+      async request() { assert.fail('Check cannot ask for access'); }}});
+    const node = id => popup.elements.get(id);
+    if (!previous) { node('send').focus(); await popup.press('send'); }
+    const check = node('check'), result = node('delivery-message');
+    check.focus();
+    const context = previous ? 'previous-send delivery-message' : 'delivery-message';
+    const pending = popup.press('check');
+    assert.equal(check.getAttribute('aria-describedby'), context);
+    assert.equal(result.getAttribute('role'), null);
+    assert.equal(result.getAttribute('aria-live'), null);
+    assert.equal(result.textContent, 'Checking review status…');
+    await pending;
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(check.getAttribute('aria-describedby'), context);
+    assert.match(result.textContent, /waiting at the last check/);
+    assert.equal(result.textContent.includes('Open Browser inbox'), !previous);
+    const writes = result.writes;
+    node('read').focus();
+    check.focus();
+    assert.equal(check.getAttribute('aria-describedby'), context);
+    assert.equal(result.writes, writes);
+    assert.deepEqual(popup.calls, previous ? ['load', 'check'] : ['load', 'send', 'check']);
+  });
+});
+
+test('leaving a Firefox Check before its reply keeps later focus and ordinary polite feedback', async t => {
+  const wait = deferred();
+  const popup = await mountDeliveryPopup(t, {check: message => wait.promise.then(() =>
+    deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: message.operationToken, received: true, canCheck: true}))},
+  {firefoxPermission: {async getAll() { return firefoxGrants; },
+    async request() { assert.fail('Check cannot ask for access'); }}});
+  const node = id => popup.elements.get(id);
+  node('send').focus(); await popup.press('send');
+  const pending = popup.press('check');
+  await flush();
+  node('read').focus();
+  const description = node('read').getAttribute('aria-describedby');
+  wait.resolve(); await pending;
+  assert.equal(popup.doc.activeElement, node('read'));
+  assert.equal(node('read').getAttribute('aria-describedby'), description);
+  assert.equal(node('delivery-message').getAttribute('aria-live'), 'polite');
+  assert.match(node('delivery-message').textContent, /reached Kareero/);
+  assert.equal(node('check').getAttribute('aria-describedby'), 'delivery-message');
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
+test('Chromium announces a confirmed Send once as focus reaches Check', async t => {
+  const popup = await mountDeliveryPopup(t);
+  const node = id => popup.elements.get(id);
+  const check = node('check'), message = node('delivery-message'), received = [];
+  popup.doc.addEventListener('focusin', event => {
+    if (event.target === check) received.push([check.getAttribute('aria-describedby'), message.textContent]);
+  });
+  node('send').focus();
+  await popup.press('send');
+  const outcome = 'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.';
+  assert.equal(popup.doc.activeElement, check);
+  assert.deepEqual(received, [[null, outcome]]);
+  assert.equal(message.getAttribute('aria-live'), 'polite');
+  const writes = message.writes;
+  node('read').focus();
+  check.focus();
+  assert.deepEqual(received, [[null, outcome], ['delivery-message', outcome]]);
+  assert.equal(message.writes, writes);
+  assert.deepEqual(popup.calls, ['load', 'send']);
+});
+
+test('the live region alone announces Read progress, including across unrelated updates', async t => {
   for (const path of ['../src/popup.html', '../safari/popup.html']) {
     const html = readFileSync(new URL(path, import.meta.url), 'utf8');
     assert.match(html, /id="read"[^>]*aria-describedby="read-scope"[^>]*>Read this listing</);
@@ -2195,11 +2295,14 @@ test('paired popup descriptions resolve to the changing result separately from i
     assert.equal(result.hidden, true);
     send.focus(); await popup.press('send');
     assert.equal(result.hidden, false);
+    assert.equal(check.getAttribute('aria-describedby'), firefoxPermission ? 'delivery-message' : null);
+    popup.elements.get('read').focus();
     for (const message of descriptions()) assert.equal(message.textContent,
       'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.');
+    check.focus();
     await popup.press('check');
     assert.equal(popup.doc.activeElement, check);
-    assert.equal(check.getAttribute('aria-describedby'), null);
+    assert.equal(check.getAttribute('aria-describedby'), firefoxPermission ? 'delivery-message' : null);
     popup.elements.get('read').focus();
     for (const message of descriptions()) assert.equal(message.textContent,
       'This send reached Kareero on this device. No listing was waiting at the last check.\nOpen Browser inbox in Kareero.');
@@ -2219,6 +2322,7 @@ test('one live result owns Check progress and settlement while the invoking butt
     const node = id => popup.elements.get(id);
     const check = node('check'), status = node('delivery-status'), message = node('delivery-message');
     if (!previous) { node('send').focus(); await popup.press('send'); }
+    node('read').focus();
     check.focus();
     const context = previous ? 'previous-send ' : '';
     assert.equal(check.getAttribute('aria-describedby'), context + 'delivery-message');
@@ -2296,6 +2400,8 @@ test('Retry only becomes available after Check and settles on the next action wi
   assert.equal(popup.elements.get('delivery-message').textContent, 'Retrying this send…');
   await pendingRetry; popup.reveal();
   assert.equal(popup.doc.activeElement, popup.elements.get('check'));
+  assert.equal(popup.elements.get('check').getAttribute('aria-describedby'), null);
+  popup.elements.get('read').focus();
   assert.equal(popup.elements.get('check').getAttribute('aria-describedby'), 'delivery-message');
   assert.equal(retry.getAttribute('aria-describedby'), 'delivery-message');
   assert.equal(popup.scroll.scrollTop, 60);
