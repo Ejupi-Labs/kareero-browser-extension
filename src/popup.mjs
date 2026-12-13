@@ -601,7 +601,14 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       clear();
       return focus;
     },
-    settle(transition, focus, sectionHidden, layoutChange) {
+    replacement(focus, sectionHidden) {
+      if (!focus || focus.permissionLoss || doc.hasFocus?.() === false) return;
+      const target = focus.element;
+      if (doc.activeElement !== target && doc.activeElement !== doc.body) return;
+      if (target === read || target === allow || target === pair || (!sectionHidden && usable(target))) return;
+      return sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
+    },
+    settle(transition, focus, next, layoutChange) {
       const target = focus.element;
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
       if (focus.permissionLoss) {
@@ -612,15 +619,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         return;
       }
       current = focus;
-      const unavailable = target !== read && target !== allow && target !== pair && (sectionHidden || !usable(target));
-      if (unavailable) {
-        const next = sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
+      if (next) {
         // A timeout may be followed by a late settlement for this action.
         current = moveFocus(next);
         if (transition) transition.position = current;
       }
       // Even if focus survives, the new result can wrap after a resize frame ran.
-      if (transition || focus.permission || unavailable || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
+      if (transition || focus.permission || next || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
     layoutScrollSettled() {
@@ -701,6 +706,30 @@ function mountObservation(doc, preview) {
   };
 }
 
+function showFeedback(element, text, described) {
+  if (element.textContent === text) return;
+  // Firefox ignores a live paragraph in the toolbar even as a description.
+  // Leave the visible text plain when focus itself will convey the update.
+  if (described) {
+    for (const name of ['role', 'aria-live', 'aria-atomic']) element.removeAttribute?.(name);
+  } else if (element.getAttribute?.('role') !== 'status') {
+    element.setAttribute?.('role', 'status');
+    element.setAttribute?.('aria-live', 'polite');
+    element.setAttribute?.('aria-atomic', 'true');
+  }
+  element.textContent = text;
+}
+
+function setDescription(control, ids) {
+  if ((control.getAttribute?.('aria-describedby') ?? '') === ids) return;
+  if (ids) control.setAttribute('aria-describedby', ids);
+  else control.removeAttribute?.('aria-describedby');
+}
+
+function withoutResult(ids) {
+  return ids.split(' ').filter(id => id !== 'delivery-message').join(' ');
+}
+
 // A changing description on the focused action is a second speech path
 // alongside the live result. Keep its stable context during the update,
 // then make the full result available on the next visit to that action.
@@ -719,11 +748,19 @@ function deliveryDescriptions(doc) {
       const focused = doc.activeElement === control;
       if (focused && (updating || deferred?.control === control) && ids.includes('delivery-message')) {
         deferred = {control, ids};
-        ids = ids.split(' ').filter(id => id !== 'delivery-message').join(' ');
+        ids = withoutResult(ids);
       } else if (deferred?.control === control) deferred = null;
-      if (control.getAttribute?.('aria-describedby') === ids) return;
-      if (ids) control.setAttribute('aria-describedby', ids);
-      else control.removeAttribute?.('aria-describedby');
+      setDescription(control, ids);
+    },
+    // The incoming control can speak a live result again as it takes focus.
+    // Wait until after the old focusout to defer this control’s description.
+    handoff(control, move) {
+      const ids = control?.getAttribute?.('aria-describedby');
+      if (!ids?.includes('delivery-message')) return move();
+      setDescription(control, withoutResult(ids));
+      move();
+      if (doc.activeElement === control) deferred = {control, ids};
+      else setDescription(control, ids);
     },
     dispose() {
       deferred = null;
@@ -736,6 +773,7 @@ function deliveryDescriptions(doc) {
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const scope = doc.getElementById('read-scope');
+  const firefoxFeedback = ['listing-preview@kareero.org', 'listing-inbox@kareero.org'].includes(api.runtime?.id);
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   const deliveryMessage = doc.getElementById('delivery-message');
   const previous = doc.getElementById('previous-send'), earlier = doc.getElementById('earlier-receipt');
@@ -808,14 +846,13 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (anchor && !preservesPreview) anchor.previewTop = null;
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
-    if (scope && state !== 'reading') {
-      scope.hidden = state !== 'initial';
-      // The live region owns progress and the outcome. A changing button
-      // description would announce the same feedback a second time.
-      if (scope.hidden) button.removeAttribute?.('aria-describedby');
-    }
+    if (scope && state !== 'reading') scope.hidden = state !== 'initial';
     const readFeedback = state === 'stale' && !sectionHidden && !delivery.received ? '' : message;
-    if (status.textContent !== readFeedback) status.textContent = readFeedback;
+    const describeRead = firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
+    if (scope && status.textContent !== readFeedback) {
+      setDescription(button, describeRead ? 'status' : scope.hidden ? '' : 'read-scope');
+    }
+    showFeedback(status, readFeedback, describeRead);
     if (observation !== displayedObservation) {
       displayedObservation = observation;
       showObservation(observation);
@@ -834,13 +871,6 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
     const updating = deliveryMessage.textContent !== result;
     const {send, check, retry} = deliveryButtons;
-    const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
-    const cue = 'role company origin read-time destination';
-    descriptions.describe(send, observation && delivery.send && !delivery.earlierActionPending
-      ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history, updating);
-    descriptions.describe(check, history, updating);
-    descriptions.describe(retry, 'delivery-message', updating);
-    if (updating) deliveryMessage.textContent = result;
     if (destination) destination.hidden = !deliveryClient || !observation ||
       delivery.received && !delivery.previous && !sectionHidden;
     // A fresh preview can become sendable while Check still belongs to an
@@ -854,6 +884,20 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
+    const next = presentation?.replacement(deliveryFocus, sectionHidden);
+    const owner = next ?? (doc.hasFocus?.() !== false ? doc.activeElement : null);
+    const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
+    const cue = 'role company origin read-time destination';
+    const describeSend = firefoxFeedback && owner === send && delivery.busy === 'send';
+    const sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
+      ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history;
+    const described = !sectionHidden && (owner === deliveryStatus || firefoxFeedback &&
+      (owner === check || owner === retry || owner === send && sendContext.includes('delivery-message')));
+    const liveUpdate = updating && !described;
+    descriptions.describe(send, sendContext, liveUpdate);
+    descriptions.describe(check, history, liveUpdate);
+    descriptions.describe(retry, 'delivery-message', liveUpdate);
+    showFeedback(deliveryMessage, result, described);
     if (readAgain) {
       // Firefox already has Pair after the result. A stale preview needs Read first.
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
@@ -863,7 +907,11 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
-    if (deliveryFocus) presentation.settle(transition, deliveryFocus, sectionHidden, layoutChange);
+    if (deliveryFocus) {
+      const settle = () => presentation.settle(transition, deliveryFocus, next, layoutChange);
+      if (liveUpdate && next) descriptions.handoff(next, settle);
+      else settle();
+    }
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
