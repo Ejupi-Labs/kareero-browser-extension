@@ -2053,9 +2053,36 @@ test('the compact Read header keeps its owned focus visible without taking a lat
   }
 });
 
+const replyOrders = ['before read', 'after read', 'after resize', 'after paint'];
+
+async function growWhileReading(popup, finish) {
+  const {doc, scroll, view, elements} = popup;
+  const read = elements.get('read');
+  doc.documentElement.clientHeight = 228;
+  await finish('before read');
+  scroll.scrollTop = 0;
+  read.focus();
+  read.getBoundingClientRect = () => elements.get('preview').hidden ? {top: 110, bottom: 154} :
+    {top: 14 - scroll.scrollTop, bottom: 58 - scroll.scrollTop};
+  await popup.press('read');
+  const writes = elements.get('status').writes;
+  await finish('after read');
+  doc.documentElement.clientHeight = 600;
+  scroll.scrollTop = 82;
+  view.dispatchEvent(new Event('resize'));
+  await finish('after resize');
+  popup.reveal();
+  await finish('after paint');
+  popup.reveal();
+  assert.equal(scroll.scrollTop, 9);
+  assert.equal(doc.activeElement, read);
+  assert.equal(read.getBoundingClientRect().top, 5);
+  assert.equal(elements.get('status').writes, writes);
+}
+
 test('passive delivery and permission replies preserve only the current Read reveal', async t => {
   for (const reply of ['Chromium delivery', 'Firefox delivery', 'Firefox permission']) {
-    for (const order of ['before read', 'after read', 'after resize', 'after paint']) {
+    for (const order of replyOrders) {
       await t.test(reply + ' ' + order, async subtest => {
         const waiting = deferred();
         const permission = reply === 'Firefox permission';
@@ -2070,36 +2097,61 @@ test('passive delivery and permission replies preserve only the current Read rev
           waiting.resolve(permission ? firefoxGrants : deliveryState('EMPTY', {canSend: true}));
           await flush(); await flush();
         };
-        const {doc, scroll, view, elements} = popup;
-        const read = elements.get('read');
-        doc.documentElement.clientHeight = 228;
-        await finish('before read');
-        read.focus();
-        read.getBoundingClientRect = () => elements.get('preview').hidden ? {top: 110, bottom: 154} :
-          {top: 14 - scroll.scrollTop, bottom: 58 - scroll.scrollTop};
-        await popup.press('read');
-        const writes = elements.get('status').writes;
-        await finish('after read');
-        doc.documentElement.clientHeight = 600;
-        scroll.scrollTop = 82;
-        view.dispatchEvent(new Event('resize'));
-        await finish('after resize');
-        popup.reveal();
-        await finish('after paint');
-        popup.reveal();
-        assert.equal(scroll.scrollTop, 9);
-        assert.equal(doc.activeElement, read);
-        assert.equal(read.getBoundingClientRect().top, 5);
-        assert.equal(elements.get('send').hidden, false);
-        assert.equal(elements.get('status').writes, writes);
+        await growWhileReading(popup, finish);
+        assert.equal(popup.elements.get('send').hidden, false);
         assert.deepEqual(popup.calls, ['load']);
       });
     }
   }
 });
 
+test('a reply for an earlier listing leaves the new Read in view as the toolbar grows', async t => {
+  for (const platform of ['Chromium', 'Firefox']) for (const action of ['send', 'check', 'retry']) {
+    for (const order of replyOrders) await t.test(`${platform} ${action} ${order}`, async subtest => {
+      const waiting = deferred();
+      subtest.after(() => waiting.resolve());
+      let token;
+      const receipt = () => deliveryState('COMMITTED', {operationToken: token, received: true, canCheck: true});
+      const popup = await mountDeliveryPopup(subtest, {
+        async send(message) {
+          token = message.operationToken;
+          if (action === 'send') { await waiting.promise; return receipt(); }
+          return deliveryState('UNCONFIRMED', {operationToken: token, canCheck: true});
+        },
+        async check() {
+          if (action === 'check') await waiting.promise;
+          return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: token, canCheck: true,
+            canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+        },
+        async retry() { await waiting.promise; return receipt(); },
+      }, {flow: false, firefoxPermission: platform === 'Firefox' ? {
+        getAll: async () => firefoxGrants, request: () => assert.fail('no permission changes'),
+      } : null});
+      const calls = ['load'];
+      for (const step of ['send', 'check', 'retry']) {
+        popup.elements.get(step).focus();
+        calls.push(step);
+        if (step === action) break;
+        await popup.press(step);
+        popup.reveal();
+      }
+      const pending = popup.press(action);
+      await flush();
+      assert.deepEqual(popup.calls, calls);
+      popup.setTitle('A later synthetic listing');
+      await growWhileReading(popup, async stage => {
+        if (stage === order) { waiting.resolve(); await pending; }
+      });
+      assert.equal(popup.elements.get('role').textContent, 'A later synthetic listing');
+      assert.equal(popup.elements.get('previous-send').hidden, false);
+      assert.equal(popup.elements.get('retry').hidden, true, 'an old grant cannot apply to the new Read');
+      assert.deepEqual(popup.calls, calls);
+    });
+  }
+});
+
 test('refreshing the same preview cannot revive a cancelled Read reveal', async t => {
-  for (const change of ['focus and back', 'wheel', 'scroll', 'selection', 'blur', 'changed document', 'dispose']) {
+  for (const change of ['focus and back', 'wheel', 'pointerdown', 'keydown', 'touchmove', 'send', 'scroll', 'selection', 'blur', 'changed document', 'dispose']) {
     await t.test(change, async subtest => {
       const popup = await mountDeliveryPopup(subtest, {}, {readInitially: false});
       const {doc, scroll, view, elements} = popup;
@@ -2110,7 +2162,8 @@ test('refreshing the same preview cannot revive a cancelled Read reveal', async 
       scroll.scrollTop = 120;
       view.dispatchEvent(new Event('resize'));
       if (change === 'focus and back') { elements.get('send').focus(); read.focus(); }
-      if (change === 'wheel') doc.dispatchEvent(new Event('wheel'));
+      if (['wheel', 'pointerdown', 'keydown', 'touchmove'].includes(change)) doc.dispatchEvent(new Event(change));
+      if (change === 'send') await popup.press('send');
       if (change === 'scroll') { scroll.scrollTop = 136; view.dispatchEvent(new Event('scroll')); }
       if (change === 'selection') doc.getSelection = () => ({isCollapsed: false});
       if (change === 'blur') view.dispatchEvent(new Event('blur'));
@@ -2120,7 +2173,7 @@ test('refreshing the same preview cannot revive a cancelled Read reveal', async 
       popup.reveal();
       assert.equal(scroll.scrollTop, change === 'scroll' ? 136 : 120);
       assert.equal(doc.activeElement, read);
-      assert.deepEqual(popup.calls, ['load']);
+      assert.deepEqual(popup.calls, change === 'send' ? ['load', 'send'] : ['load']);
     });
   }
 });
