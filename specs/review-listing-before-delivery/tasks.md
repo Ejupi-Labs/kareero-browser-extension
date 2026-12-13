@@ -15,6 +15,7 @@
 - [ ] T006 [US1] [US2] [US3] Add mounted presentation cases in `tests/popup.test.mjs` for reference and constrained viewports, permission and status reflow, focused Retry, named fallback and next Tab, repeated feedback, later focus, selected text, independent scroll and disposal. Preserve existing focus assertions. FR-004, FR-005, SC-003.
   - [ ] Reproduce and correct two spoken outcomes from one Check with the [spoken receipt comparison](quickstart.md#spoken-receipt-comparison). FR-005, FR-006, FR-007.
   - [ ] Reproduce a silent Firefox Read and Check and a doubled Chromium Send. Test both Firefox packages, stationary Check, incoming Check, named fallback, Retry, loss of focus, previous send and returning by keyboard. Apply the [feedback decision](plan.md) only to presentation. Repeat the [installed announcement comparison](quickstart.md#installed-announcement-comparison) on the candidate.
+  - [ ] Reproduce an incoming Check that announces only its name on Chromium. Compare fast and delayed transfers against stationary updates and deliberate departure in both engines. Confirm the full result is present when focus arrives and no second live result competes.
 - [ ] T007 [US1] Protect each [package boundary](plan.md#package-impact) in `tests/package.test.mjs` and `tests/safari/source.test.mjs`. Check restricted styles, preview-only behavior, manual copy guidance and permission parity. FR-008, SC-006.
 
 ## Implement the reviewed presentation
