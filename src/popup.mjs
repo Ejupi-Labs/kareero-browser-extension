@@ -757,6 +757,10 @@ function deliveryDescriptions(doc) {
   doc.addEventListener?.('focusin', restore);
   doc.addEventListener?.('focusout', restore);
   return {
+    describeNow(control, ids) {
+      if (deferred?.control === control) deferred = null;
+      setDescription(control, ids);
+    },
     describe(control, ids, updating) {
       restore();
       const focused = doc.activeElement === control;
@@ -908,8 +912,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const described = !sectionHidden && !owner?.hidden &&
       (owner === deliveryStatus || (firefoxFeedback || !!next) && actionDescribesResult);
     const liveUpdate = updating && !described;
+    // After desktop work Firefox can retain Check while the reader has
+    // returned only to the browser frame. Its description changes can be
+    // silent. Keep progress visible and reserve one announcement for the
+    // outcome, since rapid progress can suppress a terminal notification.
+    const stationaryCheck = updating && firefoxFeedback && consent && !sectionHidden && !doc.hidden &&
+      !next && owner === check && !check.hidden && check.isConnected && typeof doc.ariaNotify === 'function';
+    const announceCheck = stationaryCheck && result && layoutChange === 'delivery-settlement' &&
+      transition?.kind === 'check' && deliveryFocus?.element === check && deliveryFocus === transition.position;
     descriptions.describe(send, sendContext, liveUpdate);
-    descriptions.describe(check, history, liveUpdate);
+    descriptions.describe(check, history, liveUpdate || announceCheck || (stationaryCheck && delivery.busy === 'check'));
     descriptions.describe(retry, 'delivery-message', liveUpdate);
     // Firefox can announce a change to an already visible Check after
     // reading the same result on focus. Let that same button reappear with
@@ -920,6 +932,11 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       showFeedback(deliveryMessage, result, described, announcement);
     } finally {
       if (reinsertCheck) retry.before(check);
+    }
+    if (announceCheck) {
+      const qualification = delivery.previous && previous ? previous.textContent + '. ' : '';
+      try { doc.ariaNotify(qualification + result); }
+      catch { descriptions.describeNow(check, history); }
     }
     if (readAgain) {
       // Firefox already has Pair after the result. A stale preview needs Read first.

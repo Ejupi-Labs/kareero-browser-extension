@@ -2332,6 +2332,40 @@ test('stationary Firefox Check speaks only the current terminal result and descr
   });
 });
 
+test('a fast Check and a later deliberate Check each give one current result', async t => {
+  const spoken = [];
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    async getAll() { return firefoxGrants; }, async request() { assert.fail('Unexpected permission request'); },
+  }});
+  popup.doc.ariaNotify = value => spoken.push(value);
+  popup.elements.get('send').focus(); await popup.press('send');
+  const check = popup.elements.get('check'), result = popup.elements.get('delivery-message');
+  assert.equal(popup.doc.activeElement, check);
+  assert.deepEqual(spoken, []);
+  for (let count = 1; count <= 2; count++) {
+    await popup.press('check'); popup.reveal();
+    assert.equal(popup.doc.activeElement, check);
+    assert.deepEqual(spoken, Array(count).fill(result.textContent));
+    assert.match(result.textContent, /Open Browser inbox/);
+  }
+  assert.deepEqual(popup.calls, ['load', 'send', 'check', 'check']);
+});
+
+test('a timed-out stationary Check conveys uncertainty once and ignores the late grant', async t => {
+  const {popup, check, result, spoken, get, finish} = await startFirefoxCheck(t);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const pending = popup.press('check'); await flush();
+  t.mock.timers.tick(8000);
+  await pending;
+  assert.match(result.textContent, /Couldn’t confirm/);
+  assert.deepEqual(spoken, [result.textContent]);
+  finish('VERIFIED_EMPTY_NOT_COMMITTED'); await flush(); popup.reveal();
+  assert.equal(get('retry').hidden, true);
+  assert.deepEqual(spoken, [result.textContent]);
+  assert.equal(popup.doc.activeElement, check);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
 test('a later owner cannot inherit a Firefox Check notification', async t => {
   for (const change of ['ordinary focus', 'keyboard return', 'press', 'selection', 'scroll', 'blur', 'hidden',
     'closed', 'permission loss', 'new capture', 'document change', 'Chromium']) await t.test(change, async subtest => {
