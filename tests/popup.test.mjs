@@ -596,6 +596,22 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     append(...children) {
       for (const child of children) { this.children.push(child); child.parentElement = this; }
     },
+    get isConnected() {
+      let node = this;
+      while (node.parentElement?.children.includes(node)) node = node.parentElement;
+      return node === root;
+    },
+    get nextElementSibling() {
+      const siblings = this.parentElement?.children;
+      return siblings?.[siblings.indexOf(this) + 1] ?? null;
+    },
+    remove() {
+      const siblings = this.parentElement?.children;
+      if (!siblings) return;
+      assert.ok(siblings.includes(this));
+      siblings.splice(siblings.indexOf(this), 1);
+      this.parentElement = null;
+    },
     before(...siblings) {
       for (const sibling of siblings) {
         const oldParent = sibling.parentElement;
@@ -684,7 +700,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     recovery.hidden = /\bhidden>/.test(readAgain[0]);
     elements.set(recovery.id, recovery);
   }
-  for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|check|retry|read-again)"/g)) delivery.append(elements.get(id));
+  const actions = makeNode('div');
+  for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|check|retry|read-again)"/g)) {
+    if (id === 'check') delivery.append(actions);
+    (['check', 'retry', 'read-again'].includes(id) ? actions : delivery).append(elements.get(id));
+  }
   const blocks = [readPanel, identity, elements.get('destination'), elements.get('preview'), delivery].filter(Boolean);
   for (const child of blocks.sort((a, b) => markup.indexOf('id="' + a.id + '"') - markup.indexOf('id="' + b.id + '"'))) {
     root.children.push(child);
@@ -1066,6 +1086,185 @@ function retryResponses(pending, canCheck = false, occupied = false) {
     },
   };
 }
+
+// Model the incoming button separately from the visible paragraph. In a
+// Firefox toolbar a connected description can change after the button has
+// already spoken that same paragraph on focus. Actual speech is checked in
+// the browser, separately from this ordering test.
+async function retryHandoff(t, {firefox = true, earlier = false} = {}) {
+  const reply = deferred(), checks = [], grants = [], removed = event();
+  let granted = true;
+  let operationToken;
+  t.after(() => reply.resolve());
+  const popup = await mountDeliveryPopup(t, {
+    send(message) {
+      operationToken = message.operationToken;
+      return deliveryState('OCCUPIED_DIFFERENT', {operationToken, canCheck: true, priorReceived: earlier});
+    },
+    check(message) {
+      checks.push(message.operationToken);
+      return deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken, canCheck: true,
+        canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}});
+    },
+    retry(message) { grants.push(message.retryToken); return reply.promise; },
+  }, firefox ? {firefoxPermission: {
+    async getAll() { return granted ? firefoxGrants : {permissions: [], data_collection: []}; },
+    async request() { assert.fail('unexpected permission request'); },
+    onRemoved: removed,
+  }} : {flow: true});
+  const {doc, elements} = popup;
+  const [send, check, retry, message] = ['send', 'check', 'retry', 'delivery-message'].map(id => elements.get(id));
+  doc.documentElement.clientHeight = 600;
+  send.focus(); await popup.press('send'); popup.reveal();
+  await popup.press('check'); popup.reveal(); popup.tab(); popup.reveal();
+  assert.equal(doc.activeElement, retry);
+  assert.equal(check.hidden, false);
+  assert.equal(popup.nextTabTarget('backward'), check);
+  const parent = check.parentElement, listener = check.listeners.get('click');
+  const descriptions = [], arrivals = [], removals = [];
+  const text = Object.getOwnPropertyDescriptor(message, 'textContent');
+  Object.defineProperty(message, 'textContent', {...text, set(value) {
+    descriptions.push([value, check.isConnected && check.getAttribute('aria-describedby')?.includes('delivery-message')]);
+    text.set.call(this, value);
+  }});
+  const remove = check.remove;
+  check.remove = function () {
+    removals.push([this.isConnected, this === doc.activeElement]);
+    remove.call(this);
+  };
+  // Hiding Retry may leave focus on the document before focus is repaired.
+  doc.body = {};
+  let hidden = retry.hidden;
+  Object.defineProperty(retry, 'hidden', {get: () => hidden, set(value) {
+    hidden = value;
+    if (value && doc.activeElement === retry) doc.activeElement = doc.body;
+  }});
+  doc.addEventListener('focusin', () => {
+    const target = doc.activeElement;
+    arrivals.push([target.id, target.isConnected, target.getAttribute('aria-describedby'), message.textContent,
+      message.parentElement.getAttribute('role'), parent.children.filter(node => node.id === 'check').length]);
+  });
+  const result = outcome => deliveryState(outcome, {operationToken, canCheck: true, received: outcome === 'COMMITTED'});
+  return {popup, reply, result, check, retry, message, parent, listener, descriptions, arrivals, removals, checks, operationToken, grants,
+    revoke() { granted = false; removed.emit(); }};
+}
+
+test('returning from Retry exposes the same Check with its finished Firefox result exactly once', async t => {
+  for (const [outcome, route] of [['UNCONFIRMED', 'immediate'], ['UNCONFIRMED', 'earlier receipt'],
+    ['OCCUPIED_DIFFERENT', 'keyboard return'], ['COMMITTED', 'delayed']]) await t.test(route, async subtest => {
+    const {popup, reply, result, check, retry, message, parent, listener, descriptions, arrivals, removals,
+      checks, operationToken, grants} = await retryHandoff(subtest, {earlier: route === 'earlier receipt'});
+    const settling = popup.press('retry');
+    if (route !== 'immediate') {
+      await flush(); popup.reveal();
+      assert.equal(popup.doc.activeElement, retry);
+      if (route === 'keyboard return') {
+        popup.tab(); popup.tab('backward'); popup.reveal();
+        assert.equal(popup.doc.activeElement, retry);
+        arrivals.length = 0;
+      }
+    }
+    assert.deepEqual(removals, []);
+    reply.resolve(result(outcome)); await settling; popup.reveal();
+    const expected = {
+      UNCONFIRMED: 'Couldn’t confirm this send. Check Kareero before trying again.',
+      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      COMMITTED: 'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.',
+    }[outcome];
+    assert.deepEqual(descriptions, [['Retrying this send…', true], [expected, false]]);
+    assert.deepEqual(arrivals, [['check', true, 'delivery-message', expected, null, 1]]);
+    assert.deepEqual(removals, [[true, false]]);
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(check.getAttribute('aria-label'), 'Check review status');
+    assert.equal(check.getAttribute('aria-disabled'), 'false');
+    assert.equal(check.parentElement, parent);
+    assert.equal(check.nextElementSibling, retry);
+    assert.equal(check.listeners.get('click'), listener);
+    assert.equal(retry.hidden, true);
+    assert.equal(message.textContent, expected);
+    if (route === 'earlier receipt') assert.equal(popup.elements.get('earlier-receipt').hidden, false);
+    containsAction(check, popup.elements.get('delivery-status'), 389);
+    popup.tab();
+    assert.equal(popup.doc.activeElement.textContent, 'Pair with the desktop');
+    popup.tab('backward'); assert.equal(popup.doc.activeElement, check);
+    await listener({isTrusted: false}); await popup.press('retry');
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+    assert.deepEqual(grants, [retryToken]);
+    await popup.press('check');
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry', 'check']);
+    assert.deepEqual(checks, [operationToken, operationToken]);
+    assert.deepEqual(removals, [[true, false]]);
+  });
+});
+
+test('Retry leaves a stationary Check and later reading or interaction alone', async t => {
+  for (const change of ['stationary Check', 'selection', 'press', 'scroll', 'blur', 'closed', 'new capture',
+    'document change', 'permission loss', 'Chromium']) await t.test(change, async subtest => {
+    const {popup, reply, result, check, retry, removals, arrivals, revoke} = await retryHandoff(subtest, {firefox: change !== 'Chromium'});
+    const settling = popup.press('retry'); await flush(); popup.reveal();
+    if (change === 'stationary Check') popup.tab('backward');
+    if (change === 'selection') popup.doc.getSelection = () => ({isCollapsed: false});
+    if (change === 'press') popup.doc.dispatchEvent(new Event('pointerdown'));
+    if (change === 'scroll') { popup.scroll.scrollTop = 13; popup.view.dispatchEvent(new Event('scroll')); }
+    if (change === 'blur') { popup.doc.focused = false; popup.view.dispatchEvent(new Event('blur')); }
+    if (change === 'closed') popup.view.dispatchEvent(new Event('pagehide'));
+    if (change === 'new capture') {
+      popup.elements.get('read').focus();
+      popup.setTitle('Another vacancy'); await popup.press('read'); popup.reveal();
+    }
+    if (change === 'permission loss') { revoke(); await flush(); popup.reveal(); }
+    if (change === 'document change') popup.events.updated.emit(5, {status: 'loading'});
+    const position = popup.scroll.scrollTop;
+    arrivals.length = 0;
+    reply.resolve(result('UNCONFIRMED')); await settling; popup.reveal();
+    assert.deepEqual(removals, []);
+    if (['press', 'selection', 'scroll', 'blur'].includes(change)) {
+      assert.deepEqual(arrivals, []);
+      assert.equal(popup.scroll.scrollTop, position);
+    }
+    if (change === 'stationary Check' || change === 'Chromium') assert.equal(popup.doc.activeElement, check);
+    if (change === 'closed') assert.equal(retry.hidden, false);
+    if (change === 'permission loss') assert.equal(popup.elements.get('delivery').hidden, true);
+    if (change === 'new capture') {
+      assert.equal(popup.doc.activeElement, popup.elements.get('read'));
+      assert.equal(check.getAttribute('aria-describedby'), 'previous-send delivery-message');
+    }
+    assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+  });
+});
+
+test('a late Retry correction updates the stationary Check without a second focus', async t => {
+  const {popup, reply, result, check, message, removals, arrivals} = await retryHandoff(t);
+  await popup.press('retry');
+  popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.match(message.textContent, /Couldn’t confirm this send/);
+  reply.resolve(result('COMMITTED'));
+  await flush(); popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.equal(arrivals.length, 1);
+  assert.equal(check.getAttribute('aria-describedby'), 'delivery-message');
+  assert.equal(message.parentElement.getAttribute('role'), null);
+  assert.match(message.textContent, /reached Kareero on this device\.\nOpen Browser inbox in Kareero\.$/);
+  assert.deepEqual(removals, [[true, false]]);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+});
+
+test('a press or text selection after Retry focus prevents a queued reveal', async t => {
+  for (const change of ['press', 'selection']) await t.test(change, async subtest => {
+    const {popup, reply, result, check} = await retryHandoff(subtest);
+    const settling = popup.press('retry'); await flush(); popup.reveal();
+    popup.doc.documentElement.clientHeight = 170;
+    reply.resolve(result('UNCONFIRMED')); await settling;
+    assert.equal(popup.doc.activeElement, check);
+    const position = popup.scroll.scrollTop;
+    assert.ok(check.getBoundingClientRect().bottom > 170);
+    if (change === 'press') popup.doc.dispatchEvent(new Event('pointerdown'));
+    else popup.doc.getSelection = () => ({isCollapsed: false});
+    popup.reveal();
+    assert.equal(popup.scroll.scrollTop, position);
+  });
+});
 
 test('Retry only repairs a fresh local keyboard position after return', async t => {
   for (const route of ['same Retry without blur', 'same Retry after blur', 'restored Retry', 'restored Check',
