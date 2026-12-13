@@ -577,11 +577,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     schedule(current);
   };
   const blur = () => { interaction++; pairWasVisible = false; forgetTab(); clear(); };
+  const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
   doc.addEventListener?.('pointerdown', leaveAction, true);
   doc.addEventListener?.('selectionchange', selectionChanged);
   doc.addEventListener?.('focusin', focusChanged);
+  doc.addEventListener?.('visibilitychange', visibilityChanged);
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', readScroll, {passive: true});
   win.addEventListener('resize', resize);
@@ -672,6 +674,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       doc.removeEventListener?.('pointerdown', leaveAction, true);
       doc.removeEventListener?.('selectionchange', selectionChanged);
       doc.removeEventListener?.('focusin', focusChanged);
+      doc.removeEventListener?.('visibilitychange', visibilityChanged);
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', readScroll);
       win.removeEventListener?.('resize', resize);
