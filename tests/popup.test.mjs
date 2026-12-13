@@ -1266,6 +1266,40 @@ test('a press or text selection after Retry focus prevents a queued reveal', asy
   });
 });
 
+test('the named result yields its queued reveal to a later press or text range', async t => {
+  for (const firefox of [true, false]) for (const change of ['held', 'press', 'selection', 'selection cleared']) {
+    await t.test(`${firefox ? 'Firefox' : 'Chromium'} ${change}`, async subtest => {
+      const {popup, reply, result, removals} = await retryHandoff(subtest, {firefox});
+      const {doc, elements, scroll} = popup;
+      const status = elements.get('delivery-status');
+      const settling = popup.press('retry'); await flush(); popup.reveal();
+      const position = scroll.scrollTop;
+      status.getBoundingClientRect = () => ({top: position + 327 - scroll.scrollTop, bottom: position + 403 - scroll.scrollTop});
+      doc.documentElement.clientHeight = 389;
+      reply.resolve({...result('COMMITTED'), canCheck: false});
+      await settling;
+      assert.equal(doc.activeElement, status);
+      assert.equal(status.getAttribute('aria-label'), 'Delivery result');
+      assert.deepEqual(removals, []);
+      assert.equal(scroll.scrollTop, position);
+      if (change === 'press') doc.dispatchEvent(new Event('pointerdown'));
+      if (change.startsWith('selection')) {
+        const role = elements.get('role');
+        const range = {anchorNode: role, anchorOffset: 11, focusNode: role, focusOffset: 2, isCollapsed: false};
+        doc.getSelection = () => range;
+        if (change === 'selection cleared') {
+          doc.dispatchEvent(new Event('selectionchange'));
+          range.isCollapsed = true;
+        }
+      }
+      popup.reveal();
+      assert.equal(scroll.scrollTop, position + (change === 'held' ? 19 : 0));
+      assert.equal(doc.activeElement, status);
+      assert.deepEqual(popup.calls, ['load', 'send', 'check', 'retry']);
+    });
+  }
+});
+
 test('Retry only repairs a fresh local keyboard position after return', async t => {
   for (const route of ['same Retry without blur', 'same Retry after blur', 'restored Retry', 'restored Check',
     'untrusted Tab', 'expired Tab', 'canceled Tab', 'later scroll', 'later blur', 'closed']) await t.test(route, async subtest => {
