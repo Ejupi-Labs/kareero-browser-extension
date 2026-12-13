@@ -80,3 +80,9 @@ Extend the existing read-only comparison to the operation’s `retry_exchange` f
 Report each criterion as passed, failed or incomplete with the exact tested revision, packages, CI, sanitized comparisons and limitations. A visible clip fails the observation. Missing installed evidence, speech or exact attribution stays incomplete. Distinguish controlled replies from real transport. Close normally and remove only owned test registrations, profiles and fixtures. Record cleanup and keep raw diagnostics and private identifiers out of contributions.
 
 [Specification](spec.md) · [Plan](plan.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
+
+## Spoken receipt comparison
+
+Start with a confirmed local receipt and keyboard focus on **Check review status**. Use one activation, allow progress and settlement to finish and record uninterrupted audio as well as accessible names, descriptions, visible focus and the desktop receipt. Verify one status query on the same operation, one meaningful progress announcement when the wait is audible, one complete outcome and no second reading when the visible desktop instruction returns. The instruction must stay discoverable. Keep the receipt distinct from current occupancy.
+
+Compare the named fallback and next Tab, moving focus while waiting, leaving and returning to Check, an earlier same-title send and reading a newer listing. Exercise an occupied, empty and unknown inbox. Confirm no change to dispatch, Retry eligibility, permission or earlier attribution. Repeat on the ordinary installed paired popup. A simulated delay can separate causes. Only the installed recording demonstrates actual product speech.
