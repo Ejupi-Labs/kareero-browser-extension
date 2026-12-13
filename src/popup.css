@@ -142,6 +142,8 @@ button.secondary:hover { filter: brightness(.92); }
   color: var(--muted);
 }
 .listing-preview details p { padding-bottom: 10px; }
+.listing-preview details > summary + p,
+.listing-preview details:not([open]) + #local-delivery-disclosure { padding-top: 8px; }
 .listing-preview dl div { margin-top: 12px; }
 .listing-preview dt { color: var(--muted); font-size: .87rem; font-weight: 650; }
 .listing-preview dd { margin-top: 1px; }
