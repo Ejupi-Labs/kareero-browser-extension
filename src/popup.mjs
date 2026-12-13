@@ -592,7 +592,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     started(kind) {
       readScroll();
       const element = controls[kind];
-      current = doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
+      current = !doc.hidden && doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
       schedule(current);
       // The action still owns its settlement if focus initially stayed elsewhere.
       return {kind, position: current};
@@ -764,12 +764,15 @@ function deliveryDescriptions(doc) {
       if (deferred?.control === control) deferred = null;
       setDescription(control, ids);
     },
-    describe(control, ids, updating) {
+    describe(control, ids, updating, notify = false) {
       restore();
       const focused = doc.activeElement === control;
-      if (focused && (updating || deferred?.control === control) && ids.includes('delivery-message')) {
-        deferred = {control, ids};
-        ids = withoutResult(ids);
+      if (focused && (updating || notify || deferred?.control === control) && ids.includes('delivery-message')) {
+        // A notification already includes the previous-send cue. A shortened
+        // description can speak that cue separately, even on a passive render.
+        const deferAll = notify || (deferred?.control === control && deferred.deferAll);
+        deferred = {control, ids, deferAll};
+        ids = deferAll ? '' : withoutResult(ids);
       } else if (deferred?.control === control) deferred = null;
       setDescription(control, ids);
     },
@@ -924,7 +927,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const announceCheck = stationaryCheck && result && layoutChange === 'delivery-settlement' &&
       transition?.kind === 'check' && deliveryFocus?.element === check && deliveryFocus === transition.position;
     descriptions.describe(send, sendContext, liveUpdate);
-    descriptions.describe(check, history, liveUpdate || announceCheck || (stationaryCheck && delivery.busy === 'check'));
+    descriptions.describe(check, history, liveUpdate, announceCheck || (stationaryCheck && delivery.busy === 'check'));
     descriptions.describe(retry, 'delivery-message', liveUpdate);
     // Firefox can announce a change to an already visible Check after
     // reading the same result on focus. Let that same button reappear with
