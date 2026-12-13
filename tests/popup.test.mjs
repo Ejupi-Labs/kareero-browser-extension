@@ -549,6 +549,8 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       if (message.action === 'load') {
         result = responses.load?.() ?? deliveryState('EMPTY', {canSend: true});
         loaded.resolve();
+        // The Chromium reply callback receives the resolved delivery state.
+        result = await result;
       } else {
         const defaults = message.action === 'send' ? {received: true, canCheck: true, operationToken: message.operationToken}
           : {received: true, canCheck: true, operationToken: message.operationToken, currentSlot: {state: 'MATCHING_CURRENT', checkedAt}};
