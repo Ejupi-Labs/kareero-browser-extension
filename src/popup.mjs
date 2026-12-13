@@ -538,7 +538,9 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     forgetTab();
-    if (presentsResult(current?.element)) { interaction++; clear(); }
+    // A render can clear the queued frame while the action still owns
+    // its original position. Invalidate that position as well.
+    if (presentsResult(doc.activeElement)) { interaction++; clear(); }
   };
   const selectionChanged = () => { if (selectingText()) leaveAction(); };
   const keyDown = event => {
