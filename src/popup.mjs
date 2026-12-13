@@ -745,9 +745,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     presentation?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
     const preservesPreview = observation && observation === displayedObservation;
-    // A passive reply can arrive between resizing the toolbar and painting
-    // Read. Keep its existing owner without reviving a cancelled reveal.
-    const sameRead = preservesPreview && (layoutChange === 'delivery-load' || layoutChange === 'permission');
+    // Starting a new action renders without a layout change. Any reply that
+    // keeps this exact preview can leave its existing Read reveal alone.
+    const sameRead = preservesPreview && !!layoutChange;
     if (lastReadState !== state && state === 'reading') {
       readPosition?.cancel();
       readPosition = followRead(doc, button, status);
