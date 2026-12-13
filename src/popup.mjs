@@ -706,16 +706,16 @@ function mountObservation(doc, preview) {
   };
 }
 
-function showFeedback(element, text, described) {
+function showFeedback(element, text, described, announcement = element) {
   if (element.textContent === text) return;
   // Firefox ignores a live paragraph in the toolbar even as a description.
   // Leave the visible text plain when focus itself will convey the update.
   if (described) {
-    for (const name of ['role', 'aria-live', 'aria-atomic']) element.removeAttribute?.(name);
-  } else if (element.getAttribute?.('role') !== 'status') {
-    element.setAttribute?.('role', 'status');
-    element.setAttribute?.('aria-live', 'polite');
-    element.setAttribute?.('aria-atomic', 'true');
+    for (const name of ['role', 'aria-live', 'aria-atomic']) announcement.removeAttribute?.(name);
+  } else if (announcement.getAttribute?.('role') !== 'status') {
+    announcement.setAttribute?.('role', 'status');
+    announcement.setAttribute?.('aria-live', 'polite');
+    announcement.setAttribute?.('aria-atomic', 'true');
   }
   element.textContent = text;
 }
@@ -775,7 +775,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const scope = doc.getElementById('read-scope');
   const firefoxFeedback = ['listing-preview@kareero.org', 'listing-inbox@kareero.org'].includes(api.runtime?.id);
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
+  // Keep the text itself plain on keyboard return. Firefox can otherwise
+  // expose only the previous-send heading from the two description IDs.
   const deliveryMessage = doc.getElementById('delivery-message');
+  const announcement = doc.getElementById('delivery-announcement');
   const previous = doc.getElementById('previous-send'), earlier = doc.getElementById('earlier-receipt');
   const destination = doc.getElementById('destination');
   const readAgain = doc.getElementById('read-again');
@@ -891,13 +894,13 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const describeSend = firefoxFeedback && owner === send && delivery.busy === 'send';
     const sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
       ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history;
-    const described = !sectionHidden && (owner === deliveryStatus || firefoxFeedback &&
+    const described = !sectionHidden && !owner?.hidden && (owner === deliveryStatus || firefoxFeedback &&
       (owner === check || owner === retry || owner === send && sendContext.includes('delivery-message')));
     const liveUpdate = updating && !described;
     descriptions.describe(send, sendContext, liveUpdate);
     descriptions.describe(check, history, liveUpdate);
     descriptions.describe(retry, 'delivery-message', liveUpdate);
-    showFeedback(deliveryMessage, result, described);
+    showFeedback(deliveryMessage, result, described, announcement);
     if (readAgain) {
       // Firefox already has Pair after the result. A stale preview needs Read first.
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
