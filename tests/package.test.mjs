@@ -33,6 +33,25 @@ test('popup keeps its preferred width and caps it to its containing block', () =
   assert.match(body[1], /(?:^|;)\s*max-width:\s*100%\s*(?:;|$)/);
 });
 
+test('listing help leaves the first line clear of the keyboard outline in both disclosure states', () => {
+  const css = readFileSync(new URL('popup.css', source), 'utf8');
+  const help = /\.listing-preview :is\(summary, \.delivery-status\):focus-visible\s*\{([^}]+)\}/.exec(css);
+  assert.ok(help, 'the summary has a keyboard indicator');
+  const pixels = (block, name) => {
+    const value = new RegExp('\\b' + name + ':\\s*(\\d+)px\\b').exec(block);
+    assert.ok(value, name);
+    return Number(value[1]);
+  };
+  const extent = pixels(help[1], 'outline') + pixels(help[1], 'outline-offset');
+  for (const selector of ['.listing-preview details > summary + p',
+    '.listing-preview details:not([open]) + #local-delivery-disclosure']) {
+    const rule = [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)]
+      .find(([, selectors]) => selectors.split(',').some(entry => entry.trim() === selector));
+    assert.ok(rule, selector);
+    assert.ok(pixels(rule[2], 'padding-top') >= extent + 2, 'leave two clear pixels beyond the stroke');
+  }
+});
+
 test('allowlisted test packages carry exact runtime bytes and minimum manifests', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'listing-preview-package-test-'));
   const checked = realpathSync(temporary), parent = realpathSync(tmpdir());
