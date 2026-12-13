@@ -506,10 +506,12 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     scrollTop = doc.scrollingElement?.scrollTop;
     return snapshot(target, feedback, permission);
   };
+  const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
     return position && position.interaction === interaction &&
-      doc.activeElement === position.element && doc.hasFocus?.() !== false;
+      doc.activeElement === position.element && doc.hasFocus?.() !== false &&
+      (!actions.includes(position.element) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -531,6 +533,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     tab = null;
     if (tabExpiry !== null) { win.clearTimeout(tabExpiry); tabExpiry = null; }
   };
+  // Selection can precede selectionchange. Check it at settlement and paint
+  // as well as retiring the pending reveal when the event arrives.
+  const leaveAction = () => {
+    forgetTab();
+    if (actions.includes(current?.element)) { interaction++; clear(); }
+  };
+  const selectionChanged = () => { if (selectingText()) leaveAction(); };
   const keyDown = event => {
     forgetTab();
     if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
@@ -567,7 +576,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const blur = () => { interaction++; pairWasVisible = false; forgetTab(); clear(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
-  doc.addEventListener?.('pointerdown', forgetTab, true);
+  doc.addEventListener?.('pointerdown', leaveAction, true);
+  doc.addEventListener?.('selectionchange', selectionChanged);
   doc.addEventListener?.('focusin', focusChanged);
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', readScroll, {passive: true});
@@ -580,7 +590,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       current = doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
       schedule(current);
       // The action still owns its settlement if focus initially stayed elsewhere.
-      return {position: current};
+      return {kind, position: current};
     },
     beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
       let focus = null;
@@ -656,7 +666,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       clear();
       doc.removeEventListener?.('keydown', keyDown, true);
       doc.removeEventListener?.('keyup', keyUp, true);
-      doc.removeEventListener?.('pointerdown', forgetTab, true);
+      doc.removeEventListener?.('pointerdown', leaveAction, true);
+      doc.removeEventListener?.('selectionchange', selectionChanged);
       doc.removeEventListener?.('focusin', focusChanged);
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', readScroll);
@@ -864,6 +875,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
     const updating = deliveryMessage.textContent !== result;
     const {send, check, retry} = deliveryButtons;
+    const returningFromRetry = firefoxFeedback && consent && layoutChange === 'delivery-settlement' &&
+      transition?.kind === 'retry' && deliveryFocus?.element === retry && !retry.hidden &&
+      !check.hidden && check.isConnected && check.nextElementSibling === retry;
     if (destination) destination.hidden = !deliveryClient || !observation ||
       delivery.received && !delivery.previous && !sectionHidden;
     // A fresh preview can become sendable while Check still belongs to an
@@ -894,7 +908,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     descriptions.describe(send, sendContext, liveUpdate);
     descriptions.describe(check, history, liveUpdate);
     descriptions.describe(retry, 'delivery-message', liveUpdate);
-    showFeedback(deliveryMessage, result, described, announcement);
+    // Firefox can announce a change to an already visible Check after
+    // reading the same result on focus. Let that same button reappear with
+    // its complete description before measuring the layout or moving focus.
+    const reinsertCheck = returningFromRetry && next === check && updating;
+    if (reinsertCheck) check.remove();
+    try {
+      showFeedback(deliveryMessage, result, described, announcement);
+    } finally {
+      if (reinsertCheck) retry.before(check);
+    }
     if (readAgain) {
       // Firefox already has Pair after the result. A stale preview needs Read first.
       readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
