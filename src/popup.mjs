@@ -506,12 +506,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     scrollTop = doc.scrollingElement?.scrollTop;
     return snapshot(target, feedback, permission);
   };
+  const presentsResult = element => element === status || actions.includes(element);
   const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
     return position && position.interaction === interaction &&
       doc.activeElement === position.element && doc.hasFocus?.() !== false &&
-      (!actions.includes(position.element) || !selectingText());
+      (!presentsResult(position.element) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -537,7 +538,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     forgetTab();
-    if (actions.includes(current?.element)) { interaction++; clear(); }
+    if (presentsResult(current?.element)) { interaction++; clear(); }
   };
   const selectionChanged = () => { if (selectingText()) leaveAction(); };
   const keyDown = event => {
