@@ -2273,6 +2273,107 @@ test('Firefox describes Read with the visible plain result in both packages', as
   });
 });
 
+async function startFirefoxCheck(t, previous = false, chromium = false) {
+  const wait = deferred(), removed = event(), spoken = [];
+  let allowed = true, operation;
+  const popup = await mountDeliveryPopup(t, {
+    ...(previous && {load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true})}),
+    send({operationToken}) { return deliveryState('OCCUPIED_DIFFERENT', {operationToken, canCheck: true}); },
+    check({operationToken}) { operation = operationToken; return wait.promise; },
+  }, chromium ? {flow: true} : {firefoxPermission: {
+    async getAll() { return allowed ? firefoxGrants : {permissions: [], data_collection: []}; },
+    async request() { assert.fail('Unexpected permission request'); }, onRemoved: removed,
+  }});
+  const get = name => popup.elements.get(name);
+  const check = get('check'), result = get('delivery-message');
+  popup.doc.ariaNotify = text => spoken.push(text);
+  if (!previous) { get('send').focus(); await popup.press('send'); }
+  check.focus(); popup.reveal();
+  assert.deepEqual(spoken, []);
+  return {
+    popup, check, result, spoken, get,
+    revoke() { allowed = false; removed.emit(firefoxGrants); },
+    finish(state = 'RECORDED_FOR_THIS_SEND') {
+      wait.resolve(deliveryState(state, {operationToken: operation, canCheck: true,
+        received: state === 'RECORDED_FOR_THIS_SEND', ...(state === 'VERIFIED_EMPTY_NOT_COMMITTED' &&
+          {canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}})}));
+    },
+  };
+}
+
+test('stationary Firefox Check speaks only the current terminal result and describes it on return', async t => {
+  for (const previous of [false, true]) for (const state of ['RECORDED_FOR_THIS_SEND', 'UNAVAILABLE',
+    'UNCONFIRMED', 'VERIFIED_EMPTY_NOT_COMMITTED']) await t.test((previous ? 'previous ' : 'current ') + state, async subtest => {
+    const {popup, check, result, spoken, get, finish} = await startFirefoxCheck(subtest, previous);
+    const moves = [];
+    popup.doc.addEventListener('focusin', () => moves.push(popup.doc.activeElement));
+    const pending = popup.press('check');
+    await flush();
+    assert.equal(result.textContent, 'Checking review status…');
+    assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
+    assert.equal(result.parentElement.getAttribute('aria-live'), null);
+    assert.deepEqual(spoken, []);
+    finish(state); await pending; popup.reveal();
+    const text = result.textContent;
+    assert.ok(text && !text.startsWith('Checking'));
+    assert.equal(text.includes('Open Browser inbox'), !previous && state === 'RECORDED_FOR_THIS_SEND');
+    assert.deepEqual(spoken, [(previous ? 'Previous send. ' : '') + text]);
+    assert.deepEqual(moves, []);
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(check.getAttribute('aria-describedby'), previous ? 'previous-send' : null);
+    assert.equal(result.parentElement.getAttribute('role'), null);
+    assert.equal(result.parentElement.getAttribute('aria-live'), null);
+    const writes = result.writes;
+    get('read').focus(); check.focus(); popup.reveal();
+    assert.equal(check.getAttribute('aria-describedby'), (previous ? 'previous-send ' : '') + 'delivery-message');
+    assert.equal(result.writes, writes);
+    assert.equal(spoken.length, 1);
+    assert.deepEqual(popup.calls, previous ? ['load', 'check'] : ['load', 'send', 'check']);
+  });
+});
+
+test('a later owner cannot inherit a Firefox Check notification', async t => {
+  for (const change of ['ordinary focus', 'keyboard return', 'press', 'selection', 'scroll', 'blur', 'hidden',
+    'closed', 'permission loss', 'new capture', 'document change', 'Chromium']) await t.test(change, async subtest => {
+    const {popup, check, spoken, get, finish, revoke} = await startFirefoxCheck(subtest, false, change === 'Chromium');
+    const pending = popup.press('check'); await flush(); popup.reveal();
+    if (change === 'ordinary focus') get('read').focus();
+    if (change === 'keyboard return') {
+      popup.tab('backward'); assert.notEqual(popup.doc.activeElement, check);
+      popup.tab(); assert.equal(popup.doc.activeElement, check);
+    }
+    if (change === 'press') popup.doc.dispatchEvent(new Event('pointerdown'));
+    if (change === 'selection') popup.doc.getSelection = () => ({isCollapsed: false});
+    if (change === 'scroll') { popup.scroll.scrollTop += 30; popup.view.dispatchEvent(new Event('scroll')); }
+    if (change === 'blur') { popup.doc.focused = false; popup.view.dispatchEvent(new Event('blur')); }
+    if (change === 'hidden') popup.doc.hidden = true;
+    if (change === 'closed') popup.view.dispatchEvent(new Event('pagehide'));
+    if (change === 'permission loss') { revoke(); await flush(); popup.reveal(); }
+    if (change === 'new capture') {
+      get('read').focus(); popup.setTitle('Another vacancy'); await popup.press('read'); popup.reveal();
+    }
+    if (change === 'document change') popup.events.updated.emit(5, {status: 'loading'});
+    const target = popup.doc.activeElement;
+    finish(); await pending; popup.reveal();
+    assert.deepEqual(spoken, []);
+    assert.equal(popup.doc.activeElement, target);
+    assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+  });
+});
+
+test('a synchronous notification failure preserves a single ordinary Check description', async t => {
+  const {popup, result, check, finish} = await startFirefoxCheck(t);
+  const attempted = [];
+  popup.doc.ariaNotify = text => { attempted.push(text); throw new Error('Unsupported'); };
+  const pending = popup.press('check'); await flush();
+  finish(); await pending;
+  assert.deepEqual(attempted, [result.textContent]);
+  assert.equal(check.getAttribute('aria-describedby'), 'delivery-message');
+  assert.equal(result.parentElement.getAttribute('aria-live'), null);
+  assert.equal(popup.doc.activeElement, check);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
 test('Firefox describes the original Check without repeating or losing its attribution', async t => {
   for (const previous of [false, true]) await t.test(previous ? 'previous send' : 'current send', async subtest => {
     const popup = await mountDeliveryPopup(subtest, {

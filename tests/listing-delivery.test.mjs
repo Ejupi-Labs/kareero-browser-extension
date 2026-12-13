@@ -231,6 +231,38 @@ test('only the newest positive empty grant permits one same-operation, same-payl
   assert.deepEqual(submissions, [request, { ...request, exchangeId: newest }].map(sent => ({ ...sent, payload: canonicalListing(observation).payload })));
 });
 
+test('a wait alone preserves the in-memory grant and a new broker requires another deliberate Check', async t => {
+  for (const delay of [24000, 105000]) for (const restart of [false, true]) {
+    await t.test(delay + (restart ? ' with restart' : ' in place'), async () => {
+      const h = harness();
+      h.host(sent => answer(sent, 'OCCUPIED_DIFFERENT'));
+      await h.broker(message('send', capture));
+      h.host(sent => answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: empty, retryExchangeId: id(57) }));
+      const checked = await h.broker(message('check'));
+      assert.equal(checked.retryToken, id(57));
+      const saved = structuredClone(h.share()), writes = h.dataWrites.length;
+      h.clock(checkMs + delay);
+      const broker = restart ? h.create() : h.broker;
+      h.host(sent => answer(sent, 'COMMITTED', { commitReceiptId: receiptId, committedExchangeId: id(57) }));
+      const outcome = await broker(message('retry', capture, checked.retryToken));
+      assert.equal(outcome.canRetry, false);
+      assert.equal(outcome.received, !restart);
+      if (restart) {
+        assert.equal(outcome.outcome, 'UNCONFIRMED');
+        assert.equal(outcome.canCheck, true);
+        assert.equal(outcome.operationToken, operationId);
+        assert.deepEqual(h.share(), saved);
+        assert.equal(h.dataWrites.length, writes);
+        assert.deepEqual(h.outbound.map(item => item.kind), ['SUBMIT', 'STATUS']);
+      } else {
+        assert.equal(outcome.outcome, 'COMMITTED');
+        assert.deepEqual(h.outbound.map(item => item.kind), ['SUBMIT', 'STATUS', 'SUBMIT']);
+        assert.deepEqual(h.outbound[2], {...h.outbound[0], exchangeId: id(57)});
+      }
+    });
+  }
+});
+
 test('withholds stale or expired retries and makes zero native calls on a stale initial preview', async () => {
   const h = harness();
   h.current(false);
