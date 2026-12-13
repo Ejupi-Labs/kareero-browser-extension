@@ -2402,6 +2402,17 @@ test('returning to a visible popup does not renew the original Check announcemen
   });
 });
 
+test('a Check started in a hidden popup cannot claim visible ownership on return', async t => {
+  const {popup, spoken, finish} = await startFirefoxCheck(t);
+  popup.doc.hidden = true;
+  const pending = popup.press('check'); await flush();
+  popup.doc.hidden = false;
+  popup.doc.dispatchEvent(new Event('visibilitychange'));
+  finish(); await pending;
+  assert.deepEqual(spoken, []);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+});
+
 test('a later owner cannot inherit a Firefox Check notification', async t => {
   for (const change of ['ordinary focus', 'keyboard return', 'press', 'selection', 'scroll', 'blur', 'hidden',
     'closed', 'permission loss', 'new capture', 'document change', 'Chromium']) await t.test(change, async subtest => {
