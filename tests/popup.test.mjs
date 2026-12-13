@@ -2366,6 +2366,24 @@ test('a timed-out stationary Check conveys uncertainty once and ignores the late
   assert.deepEqual(popup.calls, ['load', 'send', 'check']);
 });
 
+test('returning to a visible popup does not renew the original Check announcement', async t => {
+  for (const previous of [false, true]) await t.test(previous ? 'previous send' : 'current send', async subtest => {
+    const {popup, check, result, spoken, get, finish} = await startFirefoxCheck(subtest, previous);
+    const pending = popup.press('check'); await flush();
+    for (const hidden of [true, false]) {
+      popup.doc.hidden = hidden;
+      popup.doc.dispatchEvent(new Event('visibilitychange'));
+    }
+    finish(); await pending; popup.reveal();
+    assert.equal(popup.doc.activeElement, check);
+    assert.deepEqual(spoken, []);
+    assert.match(result.textContent, /reached Kareero/);
+    get('read').focus(); check.focus();
+    assert.equal(check.getAttribute('aria-describedby'), (previous ? 'previous-send ' : '') + 'delivery-message');
+    assert.deepEqual(popup.calls, previous ? ['load', 'check'] : ['load', 'send', 'check']);
+  });
+});
+
 test('a later owner cannot inherit a Firefox Check notification', async t => {
   for (const change of ['ordinary focus', 'keyboard return', 'press', 'selection', 'scroll', 'blur', 'hidden',
     'closed', 'permission loss', 'new capture', 'document change', 'Chromium']) await t.test(change, async subtest => {
