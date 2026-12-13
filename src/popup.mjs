@@ -744,12 +744,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     consent?.dispose();
     presentation?.dispose();
   }, render({state, message, observation, delivery}, transition, layoutChange) {
+    const preservesPreview = observation && observation === displayedObservation;
+    // A passive reply can arrive between resizing the toolbar and painting
+    // Read. Keep its existing owner without reviving a cancelled reveal.
+    const sameRead = preservesPreview && (layoutChange === 'delivery-load' || layoutChange === 'permission');
     if (lastReadState !== state && state === 'reading') {
       readPosition?.cancel();
       readPosition = followRead(doc, button, status);
     } else if (lastReadState === 'reading' && state !== 'reading' && state !== 'changed') {
       readPosition?.settle(!!observation);
-    } else if (state !== 'reading') {
+    } else if (state !== 'reading' && !sameRead) {
       readPosition?.cancel();
       readPosition = null;
     }
@@ -757,7 +761,6 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
     const permissionHidesDelivery = layoutChange === 'permission' && sectionHidden && !deliverySection?.hidden;
     const deliveryFocus = presentation?.beforeRender(transition, layoutChange, permissionHidesDelivery ? consent?.feedback : null, readAgain);
-    const preservesPreview = observation && observation === displayedObservation;
     let anchor = null;
     if (consent && layoutChange === 'permission') anchor = permissionAnchor;
     else if (layoutChange === 'earlier-delivery' || layoutChange === 'delivery-load' ||
