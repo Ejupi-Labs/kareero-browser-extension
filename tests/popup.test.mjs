@@ -954,6 +954,12 @@ test('an owned Firefox result has one name on arrival when the last action disap
       assert.match(message.textContent, stale ? /Read the listing again/ : /reached Kareero on this device/);
       assert.equal(message.textContent.includes('Open Browser inbox'), !earlier && !stale);
       assert.deepEqual(notices, []);
+      const writes = message.writes;
+      popup.controller.refreshPermission(false); popup.reveal();
+      assert.equal(group.getAttribute('aria-labelledby'), arrivals[0].name);
+      assert.equal(message.writes, writes);
+      assert.equal(arrivals.length, 1);
+      assert.deepEqual(notices, []);
       assert.deepEqual(tokens, earlier ? [previousOperation] : stale ? [tokens[0]] : [tokens[0], tokens[0]]);
       const next = popup.nextTabTarget();
       assert.equal(next.textContent, stale ? 'Read this listing again' : 'Pair with the desktop');
@@ -965,6 +971,41 @@ test('an owned Firefox result has one name on arrival when the last action disap
       assert.deepEqual(popup.calls, earlier ? ['load', 'check'] : stale ? ['load', 'send'] : ['load', 'send', 'check']);
     });
   }
+});
+
+test('an interrupted stale Send leaves the Firefox result in ordinary reading order', async t => {
+  for (const change of ['read', 'press', 'selection', 'blur', 'closure']) await t.test(change, async subtest => {
+    const reply = deferred();
+    const popup = await mountDeliveryPopup(subtest, {send: () => reply.promise}, {
+      firefoxPermission: {async getAll() { return firefoxGrants; },
+        async request() { assert.fail('an interrupted Send cannot request permission'); }},
+    });
+    const get = id => popup.elements.get(id);
+    const group = get('delivery-status'), message = get('delivery-message');
+    get('send').focus();
+    const pending = popup.press('send'); await flush();
+    if (change === 'read') get('read').focus();
+    if (change === 'press') popup.doc.dispatchEvent(new Event('pointerdown'));
+    if (change === 'selection') {
+      popup.doc.getSelection = () => ({isCollapsed: false, anchorNode: get('role'), focusNode: get('role')});
+      popup.doc.dispatchEvent(new Event('selectionchange'));
+    }
+    if (change === 'blur') popup.view.dispatchEvent(new Event('blur'));
+    if (change === 'closure') popup.view.dispatchEvent(new Event('pagehide'));
+    const writes = message.writes;
+    reply.resolve(deliveryState('STALE_PREVIEW', {operationToken: null, canSend: true}));
+    await pending; popup.reveal();
+    assert.notEqual(popup.doc.activeElement, group);
+    if (change === 'read') assert.equal(popup.doc.activeElement, get('read'));
+    assert.equal(group.getAttribute('aria-labelledby'), null);
+    assert.equal(group.getAttribute('aria-describedby'), 'delivery-message');
+    if (change === 'closure') assert.equal(message.writes, writes);
+    else {
+      assert.equal(message.parentElement.getAttribute('role'), 'status');
+      assert.match(message.textContent, /Read the listing again/);
+    }
+    assert.deepEqual(popup.calls, ['load', 'send']);
+  });
 });
 
 test('a first stale Send offers a fresh Read after the named result in both paired popups', async t => {
@@ -983,6 +1024,8 @@ test('a first stale Send offers a fresh Read after the named result in both pair
     assert.equal(check.hidden, true);
     assert.equal(popup.doc.activeElement, result);
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
+    assert.equal(result.getAttribute('aria-labelledby'), firefoxPermission ? 'delivery-status delivery-message' : null);
+    assert.equal(result.getAttribute('aria-describedby'), firefoxPermission ? null : 'delivery-message');
     assert.match(result.textContent, /Read the listing again/);
     assert.doesNotMatch(result.textContent, /reached Kareero/);
     assert.equal(popup.elements.get('previous-send').hidden, true, 'the first stale capture has no predecessor');
