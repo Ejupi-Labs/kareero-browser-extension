@@ -917,6 +917,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       owner === send && sendContext.includes('delivery-message');
     const described = !sectionHidden && !owner?.hidden &&
       (owner === deliveryStatus || (firefoxFeedback || !!next) && actionDescribesResult);
+    if (firefoxFeedback && consent) {
+      // Firefox may speak a group's own child twice as a description. Name
+      // the focused result once, including the visible previous-send heading.
+      const name = described && owner === deliveryStatus ? 'delivery-status ' + history : null;
+      if (deliveryStatus.getAttribute('aria-labelledby') !== name) {
+        setDescription(deliveryStatus, name ? '' : 'delivery-message');
+        if (name) deliveryStatus.setAttribute('aria-labelledby', name);
+        else deliveryStatus.removeAttribute('aria-labelledby');
+      }
+    }
     const liveUpdate = updating && !described;
     // After desktop work Firefox can retain Check while the reader has
     // returned only to the browser frame. Its description changes can be
