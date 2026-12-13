@@ -752,16 +752,6 @@ function deliveryDescriptions(doc) {
       } else if (deferred?.control === control) deferred = null;
       setDescription(control, ids);
     },
-    // The incoming control can speak a live result again as it takes focus.
-    // Wait until after the old focusout to defer this control’s description.
-    handoff(control, move) {
-      const ids = control?.getAttribute?.('aria-describedby');
-      if (!ids?.includes('delivery-message')) return move();
-      setDescription(control, withoutResult(ids));
-      move();
-      if (doc.activeElement === control) deferred = {control, ids};
-      else setDescription(control, ids);
-    },
     dispose() {
       deferred = null;
       doc.removeEventListener?.('focusin', restore);
@@ -894,8 +884,12 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const describeSend = firefoxFeedback && owner === send && delivery.busy === 'send';
     const sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
       ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history;
-    const described = !sectionHidden && !owner?.hidden && (owner === deliveryStatus || firefoxFeedback &&
-      (owner === check || owner === retry || owner === send && sendContext.includes('delivery-message')));
+    // Moving focus can interrupt or coalesce a quick live result with progress.
+    // Let the incoming action carry its own receipt at the moment it takes focus.
+    const actionDescribesResult = owner === check || owner === retry ||
+      owner === send && sendContext.includes('delivery-message');
+    const described = !sectionHidden && !owner?.hidden &&
+      (owner === deliveryStatus || (firefoxFeedback || !!next) && actionDescribesResult);
     const liveUpdate = updating && !described;
     descriptions.describe(send, sendContext, liveUpdate);
     descriptions.describe(check, history, liveUpdate);
@@ -910,11 +904,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
-    if (deliveryFocus) {
-      const settle = () => presentation.settle(transition, deliveryFocus, next, layoutChange);
-      if (liveUpdate && next) descriptions.handoff(next, settle);
-      else settle();
-    }
+    if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
