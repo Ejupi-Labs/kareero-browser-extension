@@ -890,12 +890,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       if (!consent) setDescription(button, readContext);
     }
     const permission = consent?.description();
+    const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
     if (permission) {
-      const readAnswer = (state === 'initial' && permission.state === 'allowed' ||
+      // When permission changes before delivery becomes available, Read
+      // remains reachable while Check retains its own operation context.
+      const readCanDescribeGrant = state === 'initial' || observation && !sendCanDescribeGrant;
+      const readAnswer = (readCanDescribeGrant && permission.state === 'allowed' ||
         state !== 'reading' && (permission.state === 'checking' || permission.state === 'unavailable')) ? permission.id : '';
       if (!readAnswer) deferPermissionRead = false;
       else if (doc.activeElement === button && doc.hasFocus?.() !== false &&
-          (readAnswer !== permissionRead && layoutChange === 'permission' || describeRead && status.textContent !== readFeedback)) {
+          (readAnswer !== permissionRead || describeRead && status.textContent !== readFeedback)) {
         deferPermissionRead = true;
       }
       permissionRead = readAnswer;
@@ -943,7 +947,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const describeSend = firefoxFeedback && owner === send && delivery.busy === 'send';
     let sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
       ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history;
-    if (!sectionHidden && permission?.state === 'allowed' && sendContext === cue && !delivery.busy) {
+    if (permission?.state === 'allowed' && sendCanDescribeGrant) {
       sendContext = permission.id + ' ' + sendContext;
     }
     // Moving focus can interrupt or coalesce a quick live result with progress.
