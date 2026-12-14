@@ -72,3 +72,21 @@ The [receiver’s decision](https://github.com/Ejupi-Labs/kareero-harness/blob/f
 | Chrome Companion variants | [Browser session](../../src/browser-session.html) shares CSS. Compare its appearance and controls. The [read-only package](../../companion/package.py) has its own interface. Preserve both packages’ capabilities, permissions and behavior. |
 
 [Verification guide](quickstart.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
+
+## Carry the permission answer on a deliberate return
+
+In Firefox a live status paragraph can be visible and missing from the description even when the button references it. A native prompt can return focus to the page behind the popup. Changing the live region alone cannot establish what someone hears on coming back to the action.
+
+Use the current permission state and visible message owned by [the Firefox consent panel](../../src/firefox-transfer-permission.mjs). Expose one plain description of the current answer to the relevant action in [the popup](../../src/popup.mjs). Keep the existing action names and Tab order. Use the same text for the visible answer and its accessible equivalent. Avoid a second discoverable copy, a live paragraph as the only description source, or a stale stored result. Preserve the existing Read, delivery and previous-attempt descriptions when they have their own results to convey.
+
+| Current state | Action and context on return |
+| --- | --- |
+| Off, denied or dismissed without a grant | Allow carries the visible state and next step, then the disclosure, with each part once. The existing preview remains readable while mounted. |
+| Allowed before a Read | Read carries the current permission state and the original description of what Read does. Never imply the listing was read. |
+| Allowed with a sendable listing | Send carries the permission state, the current listing cue and the existing destination and no-application explanation. Preserve the exact data and visible ordering. |
+| Checking or unavailable | Keep the current explanation and recovery step reachable. Remove any obsolete permission description. A missing grant cannot make an action operable. |
+| Prior or unresolved delivery | Preserve the earlier operation and its own Check, Retry or result context. Permission is never delivery or receipt evidence. A permission change cannot erase or displace that outcome. |
+
+A genuinely owned handoff may convey the decision on focus. If a surviving focused control already receives a live answer, avoid a second automatic description change and make the result available on the next visit. Preserve later focus, scroll, selection, blur and disposal. A later site focus or native dialog stays in control. Do not repair it with a timer or an automatic focus jump. An ordinary reopening derives only the current state from the existing permission and recovery reads. Preserve effective readback, trusted activation, request rejection, grant revocation and operation eligibility. No new permission, persistent state, command, storage read or transport change.
+
+Scope any change to these presentation modules and their focused tests. Reconcile the staged Safari resource digest only if the existing build comparison requires it. Recheck all package boundaries when shared code changes. A Firefox-specific description must be absent in unpaired or non-Firefox variants.
