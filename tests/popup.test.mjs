@@ -531,14 +531,15 @@ function mockPopupTransport(t, runtime) {
 }
 
 async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, firefoxPreview = false, readInitially = true, flow = !!firefoxPermission} = {}) {
-  const {api, controller: unused, events} = setup();
+  const {api, controller: unused, events} = setup({query: responses.query});
   unused.dispose();
   let title = observation.title, employer = observation.employer, excerpt = observation.excerpt;
   const reads = [];
   api.scripting.executeScript = async request => {
-    if (request.args) reads.push(request.args[1]);
-    return [{frameId: 0, documentId: 'document-a', result: request.args
-      ? {kind: 'preview', observation: {...observation, title, employer, excerpt, observedAt: request.args[1]}} : true}];
+    if (!request.args) return [{frameId: 0, documentId: 'document-a', result: true}];
+    reads.push(request.args[1]);
+    const listing = {kind: 'preview', observation: {...observation, title, employer, excerpt, observedAt: request.args[1]}};
+    return [{frameId: 0, documentId: 'document-a', result: responses.read ? await responses.read(listing) : listing}];
   };
   const loaded = deferred(), calls = [];
   api.runtime = {
@@ -755,7 +756,7 @@ function firefoxActionDescription(root, action) {
   const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
   const nodes = descendants(root);
   // The installed toolbar omitted live status paragraphs from these descriptions.
-  return (action.getAttribute('aria-describedby') ?? '').split(/\s+/).map(id => nodes.find(node => node.id === id))
+  return (action.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean).map(id => nodes.find(node => node.id === id))
     .filter(node => node && node.getAttribute('role') !== 'status' && node.getAttribute('aria-live') !== 'polite')
     .map(node => node.textContent).join(' ');
 }
@@ -900,6 +901,165 @@ test('Firefox Read carries the permission grant when the retained listing cannot
         assert.deepEqual(popup.calls, ['load']);
       });
   }
+});
+
+test('Firefox Read describes the grant and current recovery after an unusable listing', async t => {
+  for (const [failure, expected, inactive] of [
+    ['unverifiable', 'This listing couldn’t be verified.', false],
+    ['unverifiable', 'This listing couldn’t be verified.', true],
+    ['changed', 'The page changed.', false],
+    ['changed', 'The page changed.', true],
+    ['unsupported', 'Open a supported Odoo job listing', false],
+    ['inaccessible', 'Kareero couldn’t read this tab.', false],
+    ['unavailable', 'Couldn’t read this listing right now.', false],
+    ['timeout', 'Reading took too long.', false],
+  ]) await t.test(failure + (inactive ? ' on keyboard return' : ' on handoff'), async subtest => {
+    const decision = deferred(), delayed = deferred();
+    const off = {permissions: [], data_collection: []};
+    subtest.after(() => { decision.resolve(false); delayed.resolve(); });
+    let grants = off, first = true, requests = 0;
+    const popup = await mountDeliveryPopup(subtest, {
+      query() {
+        if (first && failure === 'unsupported') return [{...tab, url: 'https://example.test/'}];
+        if (first && failure === 'inaccessible') return [];
+        return [tab];
+      },
+      async read(listing) {
+        if (first && failure === 'timeout') await delayed.promise;
+        if (first && failure === 'unavailable') {
+          Object.defineProperty(listing.observation, 'schemaVersion', {get() { throw new Error('inaccessible listing data'); }});
+        }
+        return listing;
+      },
+    }, {readInitially: false, firefoxPermission: {
+      async getAll() { return grants; },
+      request() { requests++; return decision.promise; },
+    }});
+    const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    const [read, send, status, preview] = ['read', 'send', 'status', 'preview'].map(id => popup.elements.get(id));
+    const describe = target => firefoxActionDescription(popup.root, target);
+    read.focus();
+    if (failure === 'unverifiable') popup.setTitle('');
+    if (failure === 'timeout') subtest.mock.timers.enable({apis: ['setTimeout']});
+    const reading = popup.press('read');
+    if (failure === 'timeout') {
+      await flush();
+      subtest.mock.timers.tick(8000);
+    }
+    await reading;
+    popup.tab();
+    assert.equal(popup.doc.activeElement, allow);
+    allow.listeners.get('click')({isTrusted: true});
+    if (failure === 'changed') popup.events.updated.emit(5, {status: 'loading'});
+    if (inactive) {
+      popup.doc.focused = false;
+      popup.view.dispatchEvent(new Event('blur'));
+    }
+    grants = firefoxGrants;
+    decision.resolve(true);
+    await flush();
+    if (inactive) {
+      assert.equal(popup.doc.activeElement, allow);
+      popup.doc.focused = true;
+      pair.focus();
+      popup.tab('backward');
+    }
+    assert.equal(popup.doc.activeElement, read);
+    assert.equal(preview.hidden, true);
+    assert.equal(send.hidden, true);
+    assert.equal(feedback.getAttribute('aria-live'), null);
+    assert.ok(status.textContent.startsWith(expected));
+    assert.equal(describe(read), feedback.textContent + ' ' + status.textContent);
+
+    first = false;
+    popup.setTitle('New synthetic listing');
+    const nextRead = popup.press('read');
+    assert.equal(describe(read), 'Reading this listing…');
+    await nextRead;
+    assert.equal(popup.doc.activeElement, read);
+    assert.equal(describe(read), 'Listing ready to review.');
+    assert.match(describe(send), /^Local delivery is allowed\. New synthetic listing/);
+    assert.equal(requests, 1);
+    assert.equal(popup.reads.length, ['unsupported', 'inaccessible'].includes(failure) ? 1 : 2);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('Firefox granting during a busy Read leaves the reader or the pairing action in place', async t => {
+  for (const active of ['Read', 'Allow']) await t.test(active, async subtest => {
+    const lookup = deferred(), decision = deferred();
+    subtest.after(() => { lookup.resolve(); decision.resolve(false); });
+    let grants = {permissions: [], data_collection: []}, requests = 0;
+    const popup = await mountDeliveryPopup(subtest, {async read(listing) { await lookup.promise; return listing; }}, {
+      readInitially: false, firefoxPermission: {
+        async getAll() { return grants; },
+        request() { requests++; return decision.promise; },
+      },
+    });
+    const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    const [read, send] = ['read', 'send'].map(id => popup.elements.get(id));
+    allow.focus();
+    allow.listeners.get('click')({isTrusted: true});
+    if (active === 'Read') read.focus();
+    const reading = popup.press('read');
+    await flush();
+    assert.equal(read.getAttribute('aria-disabled'), 'true');
+    grants = firefoxGrants;
+    decision.resolve(true);
+    await flush();
+    assert.ok(popup.doc.activeElement === (active === 'Read' ? read : pair), 'the earlier logical position survives the grant');
+    assert.doesNotMatch(firefoxActionDescription(popup.root, read), /Local delivery is allowed/);
+    assert.equal(firefoxActionDescription(popup.root, pair), '');
+    assert.equal(pair.textContent, 'Pair with the desktop');
+    assert.equal(feedback.getAttribute('aria-live'), null);
+    lookup.resolve();
+    await reading;
+    assert.ok(popup.doc.activeElement === (active === 'Read' ? read : pair), 'completion does not move focus');
+    popup.tab(active === 'Read' ? 'forward' : 'backward');
+    assert.equal(popup.doc.activeElement, send);
+    assert.match(firefoxActionDescription(popup.root, send), /^Local delivery is allowed\./);
+    assert.equal(requests, 1);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('Firefox directs an owned grant to the enabled stale-listing Read again action', async t => {
+  const removed = event();
+  let grants = firefoxGrants, requests = 0;
+  const popup = await mountDeliveryPopup(t, {
+    send: () => deliveryState('STALE_PREVIEW', {operationToken: null, canSend: true}),
+  }, {firefoxPermission: {
+    async getAll() { return grants; },
+    async request() { requests++; grants = firefoxGrants; return true; },
+    onRemoved: removed,
+  }});
+  const [send, read, readAgain, message] = ['send', 'read', 'read-again', 'delivery-message'].map(id => popup.elements.get(id));
+  send.focus();
+  await popup.press('send');
+  grants = {permissions: [], data_collection: []};
+  removed.emit();
+  await flush();
+  assert.equal(readAgain.hidden, true);
+  const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  allow.focus();
+  allow.listeners.get('click')({isTrusted: true});
+  await flush();
+  assert.equal(read.hidden, true);
+  assert.equal(readAgain.hidden, false);
+  assert.equal(popup.doc.activeElement.id, 'read-again');
+  assert.equal(firefoxActionDescription(popup.root, readAgain), feedback.textContent + ' ' + message.textContent);
+  assert.equal(feedback.getAttribute('aria-live'), null);
+  await popup.press('read-again');
+  assert.equal(popup.doc.activeElement, read);
+  assert.equal(firefoxActionDescription(popup.root, read), 'Listing ready to review.');
+  assert.equal(readAgain.hidden, true);
+  assert.equal(readAgain.getAttribute('aria-describedby'), null);
+  assert.equal(requests, 1);
+  assert.equal(popup.reads.length, 2);
+  assert.deepEqual(popup.calls, ['load', 'send']);
 });
 
 test('a surviving Firefox Allow speaks through one path and describes the answer on return', async t => {
