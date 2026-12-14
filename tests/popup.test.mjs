@@ -790,7 +790,8 @@ test('Firefox refusal describes local reading without assuming a preview exists'
       assert.equal(popup.doc.activeElement.id, 'allow-local-delivery');
       assert.equal(allow.hidden, false);
       assert.equal(allow.disabled, false);
-      assert.equal(elements.get('read').disabled, false);
+      assert.equal(Boolean(elements.get('read').disabled), false);
+      assert.equal(elements.get('read').getAttribute('aria-disabled'), 'false');
       assert.equal(Boolean(elements.get('send').closest('[hidden]')), true);
       assert.equal(elements.get('preview').hidden, empty);
       assert.deepEqual(snapshot(), before);
