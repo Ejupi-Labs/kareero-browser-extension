@@ -761,6 +761,50 @@ function firefoxActionDescription(root, action) {
     .map(node => node.textContent).join(' ');
 }
 
+test('Firefox refusal describes local reading without assuming a preview exists', async t => {
+  for (const stage of ['before Read', 'failed Read', 'verified preview']) {
+    for (const decision of ['deny', 'dismiss']) await t.test(stage + ' · ' + decision, async subtest => {
+      let requests = 0;
+      const popup = await mountDeliveryPopup(subtest, {
+        read: listing => stage === 'failed Read' ? {kind: 'unverifiable'} : listing,
+      }, {readInitially: stage !== 'before Read', firefoxPermission: {
+        async getAll() { return {permissions: [], data_collection: []}; },
+        async request() {
+          requests++;
+          if (decision === 'dismiss') throw new Error('dialog closed');
+          return false;
+        },
+      }});
+      const {elements, root} = popup;
+      const [allow, feedback] = root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+      const snapshot = () => ['title', 'employer', 'source', 'url', 'time', 'excerpt', 'status']
+        .map(key => elements.get(key).textContent);
+      const before = snapshot();
+      const empty = stage !== 'verified preview';
+      assert.equal(elements.get('preview').hidden, empty);
+      if (!empty) assert.equal(elements.get('title').textContent, observation.title);
+      allow.focus();
+      allow.listeners.get('click')({isTrusted: true});
+      await flush();
+      assert.equal(feedback.textContent, 'Local delivery is off. You can still read listings. Choose Allow local delivery to try again.');
+      assert.equal(popup.doc.activeElement.id, 'allow-local-delivery');
+      assert.equal(allow.hidden, false);
+      assert.equal(allow.disabled, false);
+      assert.equal(elements.get('read').disabled, false);
+      assert.equal(Boolean(elements.get('send').closest('[hidden]')), true);
+      assert.equal(elements.get('preview').hidden, empty);
+      assert.deepEqual(snapshot(), before);
+      popup.tab();
+      popup.tab('backward');
+      assert.equal(popup.doc.activeElement.id, 'allow-local-delivery');
+      assert.ok(firefoxActionDescription(root, allow).startsWith(feedback.textContent + ' Send shares'));
+      assert.equal(requests, 1);
+      assert.equal(popup.reads.length, stage === 'before Read' ? 0 : 1);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
 test('returning to Firefox Allow, Read or Send describes the current permission answer first', async t => {
   for (const [decision, readInitially, action] of [
     ['denied', true, 'allow-local-delivery'],
@@ -1207,7 +1251,9 @@ test('Firefox keeps off guidance and explicit Allow visible after denial and wit
   allow.listeners.get('click')({isTrusted: true});
   await flush();
   containsAction(allow, statement, 389);
-  assert.match(statement.textContent, /preview stays available/);
+  assert.match(statement.textContent, /You can still read listings/);
+  assert.equal(popup.elements.get('preview').hidden, false);
+  assert.equal(popup.elements.get('title').textContent, observation.title);
   assert.equal(popup.doc.activeElement, allow);
   assert.equal(requests, 1);
   assert.deepEqual(popup.calls, ['load']);

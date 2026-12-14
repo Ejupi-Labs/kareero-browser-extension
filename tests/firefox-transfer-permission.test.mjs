@@ -83,7 +83,7 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   setup.focus();
   setup.activate();
   await flush();
-  assert.match(status.textContent, /preview stays available/i);
+  assert.match(status.textContent, /You can still read listings/);
   assert.match(status.textContent, /local delivery is off/i);
   assert.equal(status.getAttribute('role'), 'status');
   assert.equal(status.getAttribute('aria-live'), 'polite');
