@@ -825,6 +825,19 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
   let displayedObservation, readPosition, lastReadState;
+  let readContext = button.getAttribute?.('aria-describedby') ?? '', permissionRead = '', deferPermissionRead = false;
+  const describeReadAction = () => {
+    setDescription(button, [deferPermissionRead ? '' : permissionRead, readContext].filter(Boolean).join(' '));
+  };
+  const restorePermissionRead = () => {
+    if (!deferPermissionRead || doc.activeElement === button) return;
+    deferPermissionRead = false;
+    describeReadAction();
+  };
+  if (consent) {
+    doc.addEventListener('focusin', restorePermissionRead);
+    doc.addEventListener('focusout', restorePermissionRead);
+  }
   const descriptions = hasDeliveryControls ? deliveryDescriptions(doc) : null;
   const view = {deliveryStarted: presentation?.started, dispose() {
     readPosition?.cancel();
@@ -832,6 +845,12 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     consent?.dispose();
     presentation?.dispose();
     descriptions?.dispose();
+    if (consent) {
+      permissionRead = '';
+      describeReadAction();
+      doc.removeEventListener('focusin', restorePermissionRead);
+      doc.removeEventListener('focusout', restorePermissionRead);
+    }
   }, render({state, message, observation, delivery}, transition, layoutChange) {
     const preservesPreview = observation && observation === displayedObservation;
     // Starting a new action renders without a layout change. Any reply that
@@ -867,7 +886,20 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const readFeedback = state === 'stale' && !sectionHidden && !delivery.received ? '' : message;
     const describeRead = firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
     if (scope && status.textContent !== readFeedback) {
-      setDescription(button, describeRead ? 'status' : scope.hidden ? '' : 'read-scope');
+      readContext = describeRead ? 'status' : scope.hidden ? '' : 'read-scope';
+      if (!consent) setDescription(button, readContext);
+    }
+    const permission = consent?.description();
+    if (permission) {
+      const readAnswer = (state === 'initial' && permission.state === 'allowed' ||
+        state !== 'reading' && (permission.state === 'checking' || permission.state === 'unavailable')) ? permission.id : '';
+      if (!readAnswer) deferPermissionRead = false;
+      else if (doc.activeElement === button && doc.hasFocus?.() !== false &&
+          (readAnswer !== permissionRead && layoutChange === 'permission' || describeRead && status.textContent !== readFeedback)) {
+        deferPermissionRead = true;
+      }
+      permissionRead = readAnswer;
+      describeReadAction();
     }
     showFeedback(status, readFeedback, describeRead);
     if (observation !== displayedObservation) {
@@ -909,8 +941,11 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
     const cue = 'role company origin read-time destination';
     const describeSend = firefoxFeedback && owner === send && delivery.busy === 'send';
-    const sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
+    let sendContext = observation && delivery.send && !delivery.earlierActionPending && !describeSend
       ? cue + (delivery.sendDisabled ? ' delivery-message' : '') : history;
+    if (!sectionHidden && permission?.state === 'allowed' && sendContext === cue && !delivery.busy) {
+      sendContext = permission.id + ' ' + sendContext;
+    }
     // Moving focus can interrupt or coalesce a quick live result with progress.
     // Let the incoming action carry its own receipt at the moment it takes focus.
     const actionDescribesResult = owner === check || owner === retry ||

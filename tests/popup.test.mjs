@@ -630,9 +630,12 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       return null;
     },
     addEventListener(key, callback) { this.listeners.set(key, callback); },
+    removeEventListener(key) { this.listeners.delete(key); },
     focus() {
       if (doc.activeElement === this) return;
+      const previous = doc.activeElement;
       doc.activeElement = this;
+      previous?.listeners?.get('blur')?.();
       dispatch('focusin', {target: this, isTrusted: true});
     },
     getBoundingClientRect() {
@@ -818,6 +821,85 @@ test('a focused Firefox permission handoff carries one answer without a live upd
   assert.notEqual(feedback.getAttribute('aria-live'), 'polite');
   assert.deepEqual(popup.calls, ['load']);
   assert.deepEqual(popup.reads, []);
+});
+
+test('a surviving Firefox Allow speaks through one path and describes the answer on return', async t => {
+  const off = {permissions: [], data_collection: []}, removed = event(), readback = deferred();
+  let refreshing = false, requests = 0;
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    async getAll() { return refreshing ? readback.promise : off; },
+    async request() { requests++; return false; },
+    onRemoved: removed,
+  }});
+  const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  const read = popup.elements.get('read');
+  read.focus();
+  popup.tab();
+  assert.equal(popup.doc.activeElement, allow);
+  const description = () => firefoxActionDescription(popup.root, allow);
+  allow.listeners.get('click')({isTrusted: true});
+  await flush();
+  assert.equal(popup.doc.activeElement, allow);
+  assert.equal(feedback.getAttribute('aria-live'), 'polite');
+  assert.match(feedback.textContent, /Choose Allow local delivery to try again/);
+  assert.match(description(), /^Send shares/);
+  popup.tab();
+  popup.tab('backward');
+  assert.equal(popup.doc.activeElement, allow);
+  assert.ok(description().startsWith(feedback.textContent + ' Send shares'));
+  refreshing = true;
+  removed.emit();
+  assert.equal(feedback.getAttribute('aria-live'), null);
+  assert.doesNotMatch(description(), /Local delivery is off/);
+  readback.resolve(off);
+  await flush();
+  assert.equal(feedback.getAttribute('aria-live'), null);
+  assert.match(description(), /^Send shares/, 'passive refresh does not replay the result on the same focus');
+  popup.tab();
+  popup.tab('backward');
+  assert.ok(description().startsWith(feedback.textContent + ' Send shares'));
+  popup.controller.dispose();
+  assert.match(description(), /^Send shares/);
+  assert.equal(requests, 1);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('Firefox permission loss and regrant never describe a previous Check or restore Retry', async t => {
+  const removed = event(), added = event();
+  let effective = firefoxGrants;
+  const popup = await mountDeliveryPopup(t, {
+    send: message => deliveryState('UNCONFIRMED', {operationToken: message.operationToken, canCheck: true}),
+    check: message => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {operationToken: message.operationToken,
+      canCheck: true, canRetry: true, retryToken, currentSlot: {state: 'EMPTY', checkedAt}}),
+  }, {firefoxPermission: {
+    async getAll() { return effective; },
+    async request() { assert.fail('refresh must not request permission'); },
+    onAdded: added,
+    onRemoved: removed,
+  }});
+  await popup.press('send');
+  await popup.press('check');
+  const [check, retry, read] = ['check', 'retry', 'read'].map(id => popup.elements.get(id));
+  assert.equal(retry.hidden, false);
+  const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+  pair.focus();
+  effective = {permissions: [], data_collection: []};
+  removed.emit();
+  await flush();
+  assert.equal(retry.hidden, true);
+  assert.doesNotMatch(firefoxActionDescription(popup.root, read), /Local delivery is allowed/);
+  effective = firefoxGrants;
+  added.emit();
+  await flush();
+  assert.equal(popup.doc.activeElement, pair);
+  assert.equal(retry.hidden, true);
+  assert.equal(check.hidden, false);
+  popup.tab('backward');
+  assert.equal(popup.doc.activeElement, check);
+  assert.match(firefoxActionDescription(popup.root, check), /Couldn’t confirm this send/);
+  assert.doesNotMatch(firefoxActionDescription(popup.root, check), /Local delivery is allowed/);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
 });
 function containsAction(target, result, height) {
   const action = target.getBoundingClientRect(), feedback = result.getBoundingClientRect();
@@ -1994,8 +2076,8 @@ test('a rejected Firefox Allow checks the effective grant and preserves the ordi
     assert.equal(allow.disabled, false);
     assert.equal(Boolean(send.closest('[hidden]')), state !== 'granted');
     assert.equal(popup.doc.activeElement.id, focusId);
-    assert.equal(feedback.getAttribute('role'), 'status');
-    assert.match(allow.getAttribute('aria-describedby'), new RegExp(feedback.id));
+    assert.equal(feedback.getAttribute('role'), state === 'off' ? 'status' : null);
+    assert.equal(allow.getAttribute('aria-describedby'), 'local-delivery-disclosure');
     assert.match(feedback.textContent, message);
     containsAction(popup.doc.activeElement, feedback, 315);
     assert.equal(popup.elements.get('preview').hidden, false);
@@ -2433,7 +2515,8 @@ test('Firefox describes Read with the visible plain result in both packages', as
         async request() { assert.fail('Read cannot ask for access'); }} : null,
     });
     const read = popup.elements.get('read'), status = popup.elements.get('status');
-    assert.equal(read.getAttribute('aria-describedby'), 'read-scope');
+    assert.equal(firefoxActionDescription(popup.root, read),
+      (paired ? 'Local delivery is allowed. ' : '') + popup.elements.get('read-scope').textContent);
     read.focus();
     const waiting = popup.press('read');
     assert.equal(status.textContent, 'Reading this listing…');
@@ -2991,7 +3074,9 @@ test('paired popup descriptions resolve to the changing result separately from i
     const [send, check, retry, result] = ['send', 'check', 'retry', 'delivery-status'].map(id => popup.elements.get(id));
     const descriptions = () => [send, check, retry, result].map(node => popup.doc.getElementById(node.getAttribute('aria-describedby')));
     assert.equal(result.getAttribute('aria-label'), 'Delivery result');
-    assert.equal(send.getAttribute('aria-describedby'), 'role company origin read-time destination');
+    assert.equal(firefoxActionDescription(popup.root, send),
+      (firefoxPermission ? 'Local delivery is allowed. ' : '') +
+      ['role', 'company', 'origin', 'read-time', 'destination'].map(id => popup.elements.get(id).textContent).join(' '));
     for (const message of descriptions().slice(1)) assert.equal(message?.id, 'delivery-message');
     assert.equal(result.hidden, true);
     send.focus(); await popup.press('send');

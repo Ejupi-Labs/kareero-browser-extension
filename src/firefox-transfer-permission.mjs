@@ -39,7 +39,11 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   button.hidden = true;
   button.textContent = 'Allow local delivery';
   button.className = 'secondary';
-  button.setAttribute('aria-describedby', 'local-delivery-status local-delivery-disclosure');
+  const describeAllow = (id = '') => {
+    const ids = id ? id + ' ' + explainer.id : explainer.id;
+    if (button.getAttribute('aria-describedby') !== ids) button.setAttribute('aria-describedby', ids);
+  };
+  describeAllow();
   const details = doc.createElement('details');
   const summary = doc.createElement('summary');
   summary.textContent = 'Pair with the desktop';
@@ -48,11 +52,28 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   details.append(summary, setup);
   const status = doc.createElement('p');
   status.id = 'local-delivery-status';
-  status.setAttribute('role', 'status');
-  status.setAttribute('aria-live', 'polite');
-  status.setAttribute('aria-atomic', 'true');
-  const announce = text => { if (status.textContent !== text) status.textContent = text; };
-  region.append(button, status);
+  // Firefox can omit a live paragraph from an action's description. A
+  // directly referenced hidden span keeps the answer out of reading order.
+  const answer = doc.createElement('span');
+  answer.hidden = true;
+  let state, answerVersion = 0;
+  const setStatus = (next, text, live = false) => {
+    state = next;
+    if (live) {
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      status.setAttribute('aria-atomic', 'true');
+    } else {
+      for (const name of ['role', 'aria-live', 'aria-atomic']) status.removeAttribute?.(name);
+    }
+    if (status.textContent !== text) status.textContent = text;
+    if (answer.textContent !== text) {
+      // Retire the old reference before changing its text on another action.
+      answer.id = 'local-delivery-answer-' + ++answerVersion;
+      answer.textContent = text;
+    }
+  };
+  region.append(button, status, answer);
   const disclosure = doc.createElement('div');
   disclosure.className = 'local-delivery-disclosure';
   disclosure.append(details, explainer);
@@ -62,20 +83,31 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   // Setup instructions follow both, even when pairing details are expanded.
   delivery.before(region);
   preview.before(disclosure);
-  let allowed = false, revision = 0, disposed = false, promptPosition = null;
+  let allowed = false, revision = 0, disposed = false, promptPosition = null, requesting = false;
+  const allowFocused = () => doc.activeElement === button && doc.hasFocus?.() !== false && !doc.hidden;
+  const restoreAllow = () => {
+    if (!disposed && !requesting && state === 'off') describeAllow(answer.id);
+  };
+  button.addEventListener('blur', restoreAllow);
   const supported = typeof api.permissions?.getAll === 'function' && typeof api.permissions?.request === 'function';
   const settle = (result, ticket, message = '') => {
     if (disposed || ticket !== revision) return;
-    const hadFocus = doc.activeElement === button && doc.hasFocus?.() !== false;
+    const hadFocus = allowFocused() && doc.getSelection?.()?.isCollapsed !== false;
     const reveal = hadFocus && (promptPosition ? presentation.owns?.(promptPosition) : presentation.ownsFocused?.(button));
+    const live = hadFocus && requesting && (!presentation.started || reveal) && result === false && supported;
+    requesting = false;
     promptPosition = null;
     presentation.beforeChange?.();
     allowed = result === true;
     button.hidden = allowed || result === null || !supported;
     button.disabled = false;
-    announce(allowed ? 'Local delivery is allowed.'
-      : result === null || !supported ? 'Firefox delivery permission is unavailable. Reopen this popup to check again.'
-      : message || 'Local delivery is off. Choose Allow local delivery to enable Send.');
+    if (allowed) setStatus('allowed', 'Local delivery is allowed.');
+    else if (result === null || !supported) {
+      setStatus('unavailable', 'Firefox delivery permission is unavailable. Reopen this popup to check again.');
+    } else {
+      setStatus('off', message || 'Local delivery is off. Choose Allow local delivery to enable Send.', live);
+      if (!allowFocused()) restoreAllow();
+    }
     changed(!allowed);
     if (hadFocus && button.hidden) {
       const send = doc.getElementById('send');
@@ -90,7 +122,8 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     const ticket = ++revision;
     presentation.beforeChange?.();
     allowed = false;
-    if (supported) announce(checkingPermission);
+    describeAllow();
+    if (supported) setStatus('checking', checkingPermission);
     changed(removed);
     void readGrant(api).then(value => settle(value, ticket));
   };
@@ -98,16 +131,21 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     if (!event.isTrusted || !supported || button.disabled) return;
     const ticket = ++revision;
     promptPosition = presentation.started?.(button);
+    requesting = true;
     const result = requestTransferGrant(api, event, async () => {
       // Let the click disable Allow even when the request throws synchronously.
       await Promise.resolve();
       if (disposed || ticket !== revision) return null;
       presentation.beforeChange?.();
-      announce(checkingPermission);
+      setStatus('checking', checkingPermission, allowFocused() &&
+        doc.getSelection?.()?.isCollapsed !== false && (!presentation.started || presentation.owns?.(promptPosition)));
       changed();
       presentation.pending?.(promptPosition, status);
       return readGrant(api);
     });
+    // The native prompt may return to this same button. Reserve that visit
+    // for the live answer and restore the description after leaving it.
+    describeAllow();
     button.disabled = true;
     void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
   });
@@ -118,11 +156,15 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   refresh();
   return {
     allowed: () => allowed,
+    description: () => ({state, id: answer.id}),
     feedback: status,
     allow: button,
     pair: summary,
     dispose() {
       disposed = true;
+      describeAllow();
+      answer.textContent = '';
+      button.removeEventListener?.('blur', restoreAllow);
       api.permissions?.onAdded?.removeListener(added);
       api.permissions?.onRemoved?.removeListener(removed);
     },
