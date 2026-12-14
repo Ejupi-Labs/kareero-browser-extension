@@ -148,7 +148,7 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     // for the live answer and restore the description after leaving it.
     describeAllow();
     button.disabled = true;
-    void result.then(value => settle(value, ticket, 'Local delivery is off. Your preview stays available. Choose Allow local delivery to try again.'));
+    void result.then(value => settle(value, ticket, 'Local delivery is off. You can still read listings. Choose Allow local delivery to try again.'));
   });
   const added = () => refresh();
   const removed = () => refresh(true);
