@@ -683,6 +683,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   for (const [, tag, id] of markup.matchAll(/<([a-z0-9]+)\b[^>]*\bid="([\w-]+)"[^>]*>/g)) {
     if (!elements.has(id)) elements.set(id, makeNode(tag, id));
   }
+  for (const id of ['read-scope', 'destination']) {
+    elements.get(id).textContent = markup.match(new RegExp(`<p[^>]*id="${id}"[^>]*>(.*?)</p>`))[1]
+      .replace(/<[^>]+>/g, '');
+  }
+  readPanel.append(elements.get('read-scope'));
   const identity = elements.get('identity');
   if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
   for (const [, tag, id] of markup.matchAll(/(<(?:div|button|p|span)\b[^>]*\bid="(read|status|delivery-status|delivery-announcement|delivery-message|send|check|retry)"[^>]*>)/g)) {
@@ -742,6 +747,78 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
 }
 
 const firefoxGrants = {permissions: ['nativeMessaging'], data_collection: ['browsingActivity', 'websiteContent']};
+
+function firefoxActionDescription(root, action) {
+  const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
+  const nodes = descendants(root);
+  // The installed toolbar omitted live status paragraphs from these descriptions.
+  return (action.getAttribute('aria-describedby') ?? '').split(/\s+/).map(id => nodes.find(node => node.id === id))
+    .filter(node => node && node.getAttribute('role') !== 'status' && node.getAttribute('aria-live') !== 'polite')
+    .map(node => node.textContent).join(' ');
+}
+
+test('returning to Firefox Allow, Read or Send describes the current permission answer first', async t => {
+  for (const [decision, readInitially, action] of [
+    ['denied', true, 'allow-local-delivery'],
+    ['granted', false, 'read'],
+    ['granted', true, 'send'],
+  ]) await t.test(action, async subtest => {
+    const request = deferred();
+    const off = {permissions: [], data_collection: []};
+    let effective = off, requests = 0;
+    const popup = await mountDeliveryPopup(subtest, {}, {readInitially, firefoxPermission: {
+      async getAll() { return effective; },
+      request() { requests++; return request.promise; },
+    }});
+    const permission = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission');
+    const [allow, feedback] = permission.children;
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    allow.focus();
+    allow.listeners.get('click')({isTrusted: true});
+    popup.doc.focused = false;
+    popup.view.dispatchEvent(new Event('blur'));
+    if (decision === 'granted') effective = firefoxGrants;
+    request.resolve(decision === 'granted');
+    await flush();
+    assert.equal(popup.doc.activeElement, allow, 'the popup must not call focus on return from the page');
+    popup.doc.focused = true;
+    pair.focus();
+    popup.tab('backward');
+    const target = popup.doc.activeElement;
+    assert.equal(target.id, action);
+    const context = {
+      'allow-local-delivery': popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[1].textContent,
+      read: popup.elements.get('read-scope').textContent,
+      send: ['role', 'company', 'origin', 'read-time', 'destination'].map(id => popup.elements.get(id).textContent).join(' '),
+    };
+    assert.equal(firefoxActionDescription(popup.root, target), feedback.textContent + ' ' + context[action]);
+    assert.equal(popup.elements.get('preview').hidden, !readInitially);
+    assert.equal(popup.reads.length, +readInitially);
+    assert.equal(requests, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('a focused Firefox permission handoff carries one answer without a live update', async t => {
+  const off = {permissions: [], data_collection: []};
+  let effective = off;
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false, firefoxPermission: {
+    async getAll() { return effective; },
+    async request() { effective = firefoxGrants; return true; },
+  }});
+  const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  const read = popup.elements.get('read'), focus = read.focus;
+  let arrivingDescription;
+  read.focus = () => { arrivingDescription = firefoxActionDescription(popup.root, read); focus.call(read); };
+  allow.focus();
+  allow.listeners.get('click')({isTrusted: true});
+  await flush();
+  assert.equal(popup.doc.activeElement, read);
+  assert.equal(arrivingDescription, feedback.textContent + ' ' + popup.elements.get('read-scope').textContent);
+  assert.notEqual(feedback.getAttribute('aria-live'), 'polite');
+  assert.deepEqual(popup.calls, ['load']);
+  assert.deepEqual(popup.reads, []);
+});
 function containsAction(target, result, height) {
   const action = target.getBoundingClientRect(), feedback = result.getBoundingClientRect();
   assert.ok(Math.min(action.top - 5, feedback.top) >= 0, 'the complete focus indicator and result start inside the toolbar');

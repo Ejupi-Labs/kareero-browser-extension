@@ -100,6 +100,11 @@ test('permission setup, refusal and revocation keep the local preview usable', a
   await flush();
   assert.equal(setup.hidden, false);
   assert.equal(requests, 2);
+  const descriptionIds = setup.getAttribute('aria-describedby').split(' ');
+  const description = descriptionIds.map(id => nodes.find(n => n.id === id))
+    .filter(n => n && n.getAttribute('role') !== 'status' && n.getAttribute('aria-live') !== 'polite')
+    .map(n => n.textContent).join(' ');
+  assert.equal(description, status.textContent + ' ' + disclosure.textContent);
   consent.dispose();
 
   const reopened = mountFirefoxConsent(doc, {permissions}, () => {});
