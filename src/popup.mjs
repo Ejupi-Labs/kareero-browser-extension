@@ -825,12 +825,22 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
   let displayedObservation, readPosition, lastReadState;
-  let readContext = button.getAttribute?.('aria-describedby') ?? '', permissionRead = '', deferPermissionRead = false;
+  const plainReadFeedback = consent && doc.createElement('span');
+  if (plainReadFeedback) {
+    plainReadFeedback.id = 'read-permission-context';
+    plainReadFeedback.hidden = true;
+    status.before(plainReadFeedback);
+  }
+  let readContext = button.getAttribute?.('aria-describedby') ?? '';
+  let permissionRead = '', permissionReadTarget = button, permissionReadContext = '', deferPermissionRead = false;
   const describeReadAction = () => {
-    setDescription(button, [deferPermissionRead ? '' : permissionRead, readContext].filter(Boolean).join(' '));
+    const answer = deferPermissionRead ? '' : permissionRead;
+    const primaryAnswer = permissionReadTarget === button ? answer : '';
+    setDescription(button, primaryAnswer ? [primaryAnswer, permissionReadContext].filter(Boolean).join(' ') : readContext);
+    if (readAgain) setDescription(readAgain, permissionReadTarget === readAgain && answer ? answer + ' delivery-message' : '');
   };
   const restorePermissionRead = () => {
-    if (!deferPermissionRead || doc.activeElement === button) return;
+    if (!deferPermissionRead || doc.activeElement === permissionReadTarget) return;
     deferPermissionRead = false;
     describeReadAction();
   };
@@ -867,6 +877,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     lastReadState = state;
     const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
+    // Paired Firefox already has Pair after the result. A stale preview needs Read first.
+    const showReadAgain = readAgain && !(sectionHidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
+      state === 'initial' || state === 'reading' || !!consent && state !== 'stale' ||
+      state === 'stale' && doc.activeElement === button);
     const permissionHidesDelivery = layoutChange === 'permission' && sectionHidden && !deliverySection?.hidden;
     const deliveryFocus = presentation?.beforeRender(transition, layoutChange, permissionHidesDelivery ? consent?.feedback : null, readAgain);
     let anchor = null;
@@ -892,18 +906,25 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const permission = consent?.description();
     const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
     if (permission) {
-      // When permission changes before delivery becomes available, Read
-      // remains reachable while Check retains its own operation context.
-      const readCanDescribeGrant = state === 'initial' || observation && !sendCanDescribeGrant;
-      const readAnswer = (readCanDescribeGrant && permission.state === 'allowed' ||
-        state !== 'reading' && (permission.state === 'checking' || permission.state === 'unavailable')) ? permission.id : '';
+      // The current Read action can carry the answer when Send is unavailable.
+      // Its ordinary feedback still owns an active Read.
+      const grantOnRead = permission.state === 'allowed' && !sendCanDescribeGrant;
+      const readAnswer = state !== 'reading' && (grantOnRead ||
+        permission.state === 'checking' || permission.state === 'unavailable') ? permission.id : '';
+      const target = showReadAgain ? readAgain : button;
       if (!readAnswer) deferPermissionRead = false;
-      else if (doc.activeElement === button && doc.hasFocus?.() !== false &&
-          (readAnswer !== permissionRead || describeRead && status.textContent !== readFeedback)) {
-        deferPermissionRead = true;
+      else if (target !== permissionReadTarget || readAnswer !== permissionRead || status.textContent !== readFeedback) {
+        deferPermissionRead = doc.activeElement === target && doc.hasFocus?.() !== false;
       }
       permissionRead = readAnswer;
+      permissionReadTarget = target;
+      // Errors can have been announced while another control had focus.
+      // Keep that live feedback independent of the plain text used on return.
+      const plain = grantOnRead && readAnswer && target === button && readFeedback ? readFeedback : '';
+      const staleContext = state === 'stale' && !sectionHidden && !readFeedback;
+      permissionReadContext = plain ? plainReadFeedback.id : staleContext ? 'delivery-message' : readContext;
       describeReadAction();
+      if (plainReadFeedback.textContent !== plain) plainReadFeedback.textContent = plain;
     }
     showFeedback(status, readFeedback, describeRead);
     if (observation !== displayedObservation) {
@@ -994,11 +1015,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       catch { descriptions.describeNow(check, history); }
     }
     if (readAgain) {
-      // Firefox already has Pair after the result. A stale preview needs Read first.
-      readAgain.hidden = deliverySection.hidden || !delivery.message || delivery.send || delivery.check || delivery.retry ||
-        state === 'initial' || state === 'reading' || !!consent && state !== 'stale' ||
-        state === 'stale' && doc.activeElement === button;
-      button.hidden = state === 'stale' && !readAgain.hidden;
+      readAgain.hidden = !showReadAgain;
+      button.hidden = state === 'stale' && showReadAgain;
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();

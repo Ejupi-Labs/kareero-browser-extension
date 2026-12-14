@@ -110,10 +110,11 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
     }
     changed(!allowed);
     if (hadFocus && button.hidden) {
-      const send = doc.getElementById('send');
-      const canSend = allowed && send && !send.hidden && !send.closest('[hidden]') &&
-        !send.disabled && send.getAttribute('aria-disabled') !== 'true';
-      const target = canSend ? send : doc.getElementById('read');
+      const actions = [allowed ? doc.getElementById('send') : null, doc.getElementById('read'),
+        doc.getElementById('read-again'), summary];
+      const target = actions.find(action => action && !action.hidden && !action.closest('[hidden]') &&
+        !action.disabled && action.getAttribute('aria-disabled') !== 'true');
+      if (!target) return;
       if (presentation.returned) presentation.returned(target, status, reveal);
       else target.focus();
     }
