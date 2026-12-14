@@ -823,6 +823,85 @@ test('a focused Firefox permission handoff carries one answer without a live upd
   assert.deepEqual(popup.reads, []);
 });
 
+test('Firefox Read carries the permission grant when the retained listing cannot be sent', async t => {
+  for (const returnPath of ['owned handoff', 'keyboard reentry']) {
+    for (const recovery of ['loading', 'unresolved send', 'earlier receipt']) await t.test(
+      `${returnPath} with ${recovery}`, async subtest => {
+        const loading = deferred(), decision = deferred();
+        const empty = deliveryState('EMPTY', {canSend: true});
+        subtest.after(() => { loading.resolve(empty); decision.resolve(false); });
+        const prior = recovery === 'unresolved send'
+          ? deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true, priorReceived: true})
+          : deliveryState('RECORDED_FOR_THIS_SEND', {operationToken: previousOperation, canCheck: true, received: true});
+        let grants = {permissions: [], data_collection: []}, requests = 0;
+        const popup = await mountDeliveryPopup(subtest, {
+          load: () => recovery === 'loading' ? loading.promise : prior,
+        }, {readInitially: false, firefoxPermission: {
+          async getAll() { return grants; },
+          request() { requests++; return decision.promise; },
+        }});
+        const [allow, feedback] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+        const [read, send, check, status, preview] = ['read', 'send', 'check', 'status', 'preview'].map(id => popup.elements.get(id));
+        const description = control => firefoxActionDescription(popup.root, control);
+        read.focus();
+        await popup.press('read');
+        const readResult = status.textContent;
+        assert.equal(description(read), readResult);
+        popup.tab();
+        assert.equal(popup.doc.activeElement, allow);
+        const focusRead = read.focus;
+        let arrival, arrivals = 0;
+        read.focus = () => { arrivals++; arrival = description(read); focusRead.call(read); };
+        allow.listeners.get('click')({isTrusted: true});
+        if (returnPath === 'keyboard reentry') {
+          popup.doc.focused = false;
+          popup.view.dispatchEvent(new Event('blur'));
+        }
+        grants = firefoxGrants;
+        decision.resolve(true);
+        await flush();
+        assert.equal(feedback.textContent, 'Local delivery is allowed.');
+        assert.equal(feedback.getAttribute('aria-live'), null);
+        assert.equal(send.hidden, true);
+        assert.equal(preview.hidden, false);
+        if (returnPath === 'keyboard reentry') {
+          assert.equal(popup.doc.activeElement, allow, 'an inactive popup must not move focus');
+          assert.equal(arrivals, 0);
+          popup.doc.focused = true;
+          const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+          pair.focus();
+          popup.tab('backward');
+          if (recovery !== 'loading') {
+            assert.equal(popup.doc.activeElement, check);
+            popup.tab('backward');
+          }
+        }
+        assert.equal(popup.doc.activeElement, read);
+        assert.equal(arrival, feedback.textContent + ' ' + readResult);
+        assert.equal(arrivals, 1);
+        if (recovery === 'loading') {
+          loading.resolve(empty);
+          await flush();
+          assert.equal(popup.doc.activeElement, read);
+          assert.equal(arrivals, 1, 'a late load must not refocus Read');
+          assert.equal(description(read), readResult);
+          assert.equal(feedback.getAttribute('aria-live'), null);
+          popup.tab();
+          assert.equal(popup.doc.activeElement, send);
+          assert.match(description(send), /^Local delivery is allowed\. .*Browser inbox on this device/);
+        } else {
+          assert.equal(check.getAttribute('aria-describedby'), 'previous-send delivery-message');
+          assert.match(description(check), recovery === 'earlier receipt' ? /Previous send This send reached Kareero/
+            : /Previous send Couldn’t confirm the previous send/);
+          assert.doesNotMatch(description(check), /Local delivery is allowed/);
+        }
+        assert.equal(requests, 1);
+        assert.equal(popup.reads.length, 1);
+        assert.deepEqual(popup.calls, ['load']);
+      });
+  }
+});
+
 test('a surviving Firefox Allow speaks through one path and describes the answer on return', async t => {
   const off = {permissions: [], data_collection: []}, removed = event(), readback = deferred();
   let refreshing = false, requests = 0;
