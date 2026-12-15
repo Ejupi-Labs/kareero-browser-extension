@@ -8,12 +8,12 @@ Start from a clean checkout. Record `git rev-parse HEAD`, `git status --short`, 
 
 ```sh
 node --test tests/*.test.mjs
-trial_dir=$(mktemp -d "${TMPDIR:-/tmp}/kareero-firefox-preview.XXXXXXXX")
-chmod 700 "$trial_dir"
-pwsh -NoProfile -File tools/package.ps1 -OutputDirectory "$trial_dir/packages"
-sha256sum "$trial_dir/packages/kareero-firefox.xpi"
-mkdir -m 700 "$trial_dir/firefox"
-firefox --no-remote --profile "$trial_dir/firefox"
+browser_trial_dir=$(mktemp -d "${TMPDIR:-/tmp}/kareero-firefox-preview.XXXXXXXX")
+chmod 700 "$browser_trial_dir"
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory "$browser_trial_dir/packages"
+sha256sum "$browser_trial_dir/packages/kareero-firefox.xpi"
+mkdir -m 700 "$browser_trial_dir/firefox"
+firefox --no-remote --profile "$browser_trial_dir/firefox"
 ```
 
 Record the XPI digest and package completion time. The ordinary package has `activeTab` and `scripting` permissions and no local delivery. It is an unsigned development artifact, temporarily loaded for testing, not a supported installed release. In Firefox open `about:debugging`, choose **This Firefox**, then **Load Temporary Add-on**, and select `kareero-firefox.xpi`. The extension ID is `listing-preview@kareero.org`. A temporary add-on is removed when Firefox closes; load it again for a later session.
@@ -39,19 +39,30 @@ Stop only your fixture process with Ctrl+C. Start `node tools/serve-listing-prev
 
 ## Optional: send to a paired desktop
 
-This is a separate choice. Follow the desktop's [first local goal guide](https://github.com/Ejupi-Labs/kareero-harness/blob/main/docs/first-local-goal.md) and [Linux installation and pairing instructions](https://github.com/Ejupi-Labs/kareero-harness/blob/main/tools/distribution/linux-install.txt) in the same disposable OS user. Use the same isolated application data environment for the desktop and browser/native host, and a matching installed desktop and receiver. Record both source revisions, desktop package and browser XPI identities, platform and versions. Do not replace an existing user's registration or saved data. The source-built desktop and an installed distribution share the application identifier; a clean checkout alone is not isolation.
+This is a separate choice. In the same disposable OS user, complete the desktop's [first local goal guide](https://github.com/Ejupi-Labs/kareero-harness/blob/main/docs/first-local-goal.md) through the cold reopen. Keep its saved **Materials research in Winterthur** goal, disposable directory and `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` values until this trial is finished. Close the source-built desktop before installation. Its application identifier is the same as the installed desktop's; a separate checkout alone does not isolate data.
 
-Build the paired package in a different new output directory:
+For this test, build the ordinary Linux distribution from the clean desktop checkout and install it for that disposable user. The desktop [Linux instructions](https://github.com/Ejupi-Labs/kareero-harness/blob/main/tools/distribution/linux-install.txt) describe the archive, installer and recovery. From the desktop checkout, in the same terminal with those XDG values:
 
 ```sh
-pwsh -NoProfile -File tools/package.ps1 -OutputDirectory "$trial_dir/paired" -FirefoxDelivery
-sha256sum "$trial_dir/paired/kareero-firefox-paired.xpi"
+python3 tools/distribution/package_unix.py --product . --output "$trial_dir/desktop-package"
 ```
 
-Load that XPI temporarily in the disposable Firefox profile. Its ID is `listing-inbox@kareero.org`; the ordinary preview package does not provide Send. Register the installed desktop host for Firefox as described in the desktop instructions, then read the fixture. Choose **Allow local delivery** only if you intend to pair; Firefox requests native messaging and optional browsing activity and website content permissions. Denying permission or an unavailable desktop leaves the preview usable. Resolve the missing registration using the matching desktop instructions; do not grant other origins access.
+Record the source revision, the archive path and SHA-256 printed by the packager, architecture and completion time. Extract that exact archive into a new directory, change into its extracted `Kareero-...` directory, and run `./linux_install.py install` as the disposable user. For an obtained archive instead, verify its published SHA-256 against a trusted copy before extracting. Run `~/.local/bin/kareero-distribution status` to check the installed revision. Start `~/.local/bin/kareero` with the same XDG values and verify the saved goal is still there. Keep those values for pairing, Firefox, the native host and desktop restart. Do not replace an existing user's registration or saved data.
+
+In the browser checkout, build the paired package in a different new output directory. Set `browser_trial_dir` to the same absolute directory created in **Build and read** if using a different terminal; keep the desktop XDG values in this terminal too.
+
+```sh
+pwsh -NoProfile -File tools/package.ps1 -OutputDirectory "$browser_trial_dir/paired" -FirefoxDelivery
+sha256sum "$browser_trial_dir/paired/kareero-firefox-paired.xpi"
+~/.local/bin/kareero-distribution pair --browser firefox
+```
+
+Record both repository revisions, package digests, platform and versions. Close the original Firefox session and start `firefox --no-remote --profile "$browser_trial_dir/firefox"` from this terminal, so Firefox and its native host inherit the desktop XDG values. In `about:debugging` load the paired XPI temporarily. Its ID is `listing-inbox@kareero.org`; the ordinary preview package does not provide Send. Reopen the supported fixture and Read. Choose **Allow local delivery** only if you intend to pair; Firefox requests native messaging and optional browsing activity and website content permissions. Denying permission leaves the preview usable. Do not grant unrelated origins access.
+
+If the desktop is absent or unavailable, keep using the ordinary preview without sending. To try delivery later, install the matching desktop package as above in the disposable user, check its status and run the Firefox pair command; then reopen Firefox with the same XDG values and Read again. If registration is unavailable, inspect the pairing error and the [Linux instructions](https://github.com/Ejupi-Labs/kareero-harness/blob/main/tools/distribution/linux-install.txt); do not remove or replace an existing registration. Leave a failed or uncertain transfer attributed to its original operation.
 
 Review the preview before choosing **Send to Kareero** once. Send shares title, employer if listed, excerpt, original URL, source, listing ID and read time with the local Browser inbox. Keep the popup open for the result. **Check review status** is passive: it checks the original operation and does not send another listing. An unconfirmed result remains tied to that operation. **Retry send** becomes available only when Kareero confirms it is safe, with the original preview still open; it requires another deliberate action. A refusal before recording calls for a fresh Read. Do not start another send merely because a result is uncertain.
 
-In the desktop, open **Today → Saved work → Browser inbox**, compare the listing and receipt, then **Choose a goal** and **Link to selected goal**. Close and reopen both products and verify the saved goal and linked listing without sending again. Firefox removes temporary XPIs on exit; reload the paired XPI if needed for a later browser check. Record a missing receipt or unavailable observation as incomplete.
+In the desktop, open **Today → Saved work → Browser inbox**, compare the listing and receipt, then **Choose a goal**, select **Materials research in Winterthur** and choose **Link to selected goal**. Close and reopen both products and verify the saved goal and linked listing without sending again. Firefox removes temporary XPIs on exit; reload the paired XPI if needed for a later browser check. Record a missing receipt or unavailable observation as incomplete.
 
-When finished, close both products and stop only your fixture process. Use the desktop's matching unpair command only for the pairing created in this disposable user. Remove only your disposable profile and fixture data after checking their identity; preserve any saved work you intend to keep. Record results, cleanup and untested environments. Prior verification of particular browser and platform combinations is described in the [main README](../README.md#local-delivery); this exercise does not establish support or authorize a release for other combinations.
+When finished, close both products and stop only your fixture process. In the same disposable user and XDG environment, remove only the pairing you created with `~/.local/bin/kareero-distribution unpair --browser firefox`. Remove only your disposable profile and fixture data after checking their identity; preserve any saved work you intend to keep. Record results, cleanup and untested environments. Prior verification of particular browser and platform combinations is described in the [main README](../README.md#local-delivery); this exercise does not establish support or authorize a release for other combinations.
