@@ -70,3 +70,9 @@ python3 -B tools/package_safari.py build /absolute/path/to/new/safari-build
 ```
 
 Safari verification covers only the unsigned build. The workflow checks the staged resources and verifies that the containing app and embedded extension are ARM64. [Safari build checks](https://github.com/Ejupi-Labs/kareero-browser-extension/actions/workflows/safari-preview-build.yml)
+
+## License
+
+Kareero Browser Extension first-party code, including preview, delivery and Companion source, is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+
+Artwork is separate from the code license. The [extension artwork notice](src/icons/NOTICE.md) and [Companion artwork notice](companion/src/icons/NOTICE.md) describe their runtime artwork. Third-party components retain their own terms and notices. Review the exact source, copied assets, bundled components, attribution and distribution rights for each artifact before distribution.
