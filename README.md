@@ -31,6 +31,8 @@ Kareero Listing Preview reads and displays one supported synthetic Odoo job list
 | Firefox paired XPI | Read and Preview with opt-in local delivery through the paired extension. |
 | Safari Web Extension | Unsigned Apple Silicon build of the containing app and embedded Web Extension. |
 
+For a self-contained Linux and Firefox walkthrough, including an offline synthetic fixture and a separate opt-in delivery trial, see [Your first Firefox preview](docs/first-firefox-preview.md). [Contributing and reporting](CONTRIBUTING.md)
+
 ## Build and load the Chromium and Firefox test packages
 
 With Node.js and PowerShell 7, run the source and package tests and choose new absolute output directories.
