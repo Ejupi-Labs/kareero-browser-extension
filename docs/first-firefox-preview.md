@@ -16,6 +16,8 @@ mkdir -m 700 "$browser_trial_dir/firefox"
 firefox --no-remote --profile "$browser_trial_dir/firefox"
 ```
 
+If Firefox shows its first-use welcome screens, dismiss them to reach normal browsing; on Firefox 162.0 the sequence is **Skip this step**, **Skip this step**, then **Start browsing**. No account is needed.
+
 Record the XPI digest and package completion time. The ordinary package has `activeTab` and `scripting` permissions and no local delivery. It is an unsigned development artifact, temporarily loaded for testing, not a supported installed release. In Firefox open `about:debugging`, choose **This Firefox**, then **Load Temporary Add-on**, and select `kareero-firefox.xpi`. The extension ID is `listing-preview@kareero.org`. A temporary add-on is removed when Firefox closes; load it again for a later session.
 
 In another terminal in the checkout, start the local fixture:
@@ -24,7 +26,7 @@ In another terminal in the checkout, start the local fixture:
 node tools/serve-listing-preview.mjs
 ```
 
-The fixture listens on loopback. If port 18669 is already in use, stop and identify its owner; do not terminate someone else's process. Open `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. Open the extension toolbar popup and use **Read this listing**. Opening the popup alone does not read the page. Compare the preview:
+The fixture listens on loopback. If port 18669 is already in use, stop and identify its owner; do not terminate someone else's process. Open `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. Open **Extensions**, select **Kareero Listing Preview**, and use **Read this listing**. On the observed Firefox 162.0 toolbar, the keyboard path from the page was Ctrl+L, Tab, Tab, Right, Enter, Enter, then Tab to **Read this listing** and Enter. Toolbar order can differ by Firefox version and configuration; follow the focused labels. The ordinary popup has one enabled control. Opening it alone does not read the page. Compare the preview:
 
 - Title: **Research Associate, Materials**
 - Employer: **Linden Field Lab**
@@ -35,7 +37,11 @@ Use the keyboard to read and traverse the popup, and record visible focus and re
 
 ## Check safe failure and recovery
 
-Stop only your fixture process with Ctrl+C. Start `node tools/serve-listing-preview.mjs --missing-title`, reload the same URL and choose **Read this listing**. The missing required title metadata should prevent a verified preview. Also visit `http://127.0.0.1:18669/`, an unsupported address, and attempt Read; it returns a local 404 and must not yield a sendable listing. Follow the displayed guidance. Stop your fixture with Ctrl+C, restart the ordinary command, return to the exact listing URL and Read again. Do not grant unrelated sites access. If the fixture or expected result is unavailable, record the failure rather than substituting a live employer page.
+Stop only your fixture process with Ctrl+C. Start `node tools/serve-listing-preview.mjs --missing-title`, reload the same URL and choose **Read this listing**. The missing required title metadata should prevent a verified preview. The popup may suggest opening the Odoo jobs list, but this local fixture has no jobs list. Stop only the fixture with Ctrl+C, restart `node tools/serve-listing-preview.mjs`, reload the exact listing URL and select **Read this listing** again.
+
+Also visit `http://127.0.0.1:18669/`, an unsupported address, and attempt Read; it returns a local 404 and must not yield a sendable listing. To recover, return to the exact supported listing URL above and select **Read this listing** again while the ordinary fixture is running. Do not grant unrelated sites access. If the fixture or expected result is unavailable, record the failure rather than substituting a live employer page.
+
+If you are finished with the browser-only trial, close Firefox normally, stop only your fixture process with Ctrl+C and remove only the disposable browser directory after checking its identity. If you want the optional paired trial, keep that directory and the fixture until you finish it.
 
 ## Optional: send to a paired desktop
 
