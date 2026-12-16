@@ -8,6 +8,8 @@ on:
       - 'src/**'
       - 'tests/safari/**'
       - 'tools/package_safari.py'
+      - 'tools/package_source.py'
+      - 'LICENSE'
       - '.github/workflows/safari-preview-build.yml'
   workflow_dispatch:
 
@@ -37,8 +39,9 @@ jobs:
         run: |
           node --test tests/safari/source.test.mjs
           python3 -B tests/safari/bundle_shape.py
+          python3 -B tools/package_safari.py stage "$RUNNER_TEMP/safari-resources"
           python3 -B tools/package_safari.py archive "$RUNNER_TEMP/safari-resources.zip"
-          echo "7ff335b8f6d50bd5448c8188a5792fe72b8a1425b91bfd4a472d3524263b9ff6  $RUNNER_TEMP/safari-resources.zip" | shasum -a 256 -c -
+          echo "ebbfd0b8df76f988d6cab46c2000b56e2d7c6748f1d18fc9fc2d5e937509cefa  $RUNNER_TEMP/safari-resources.zip" | shasum -a 256 -c -
       - name: Compile and inspect the native bundle
         run: |
           python3 -B - <<'PY'

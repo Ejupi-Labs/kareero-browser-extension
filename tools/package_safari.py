@@ -15,6 +15,11 @@ import sys
 import tempfile
 import zipfile
 
+if __package__ in (None, ""):
+    from package_source import license_bytes, mapped_member, normalize_lf, sha256, source_record
+else:
+    from .package_source import license_bytes, mapped_member, normalize_lf, sha256, source_record
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = "Kareero Listing Preview"
 APP_ID = "com.ejupilabs.kareero.listingpreview"
@@ -38,11 +43,24 @@ def source_bytes(path):
     require(path.is_file() and not path.is_symlink(), "Missing or linked extension source.")
     data = path.read_bytes()
     # Windows commonly checks text out with CRLF. Package the repository's LF form everywhere.
-    return data if path.suffix == ".png" else data.replace(b"\r\n", b"\n")
+    return data if path.suffix == ".png" else normalize_lf(data)
+
+
+def resource_bytes():
+    members = {}
+    evidence = {}
+    for name, source in source_members().items():
+        members[name] = source_bytes(source)
+        kind = "raw" if source.suffix == ".png" else "lf"
+        evidence[name] = mapped_member(source.relative_to(ROOT).as_posix(), members[name], kind)
+    members["LICENSE"] = license_bytes(ROOT)
+    evidence["LICENSE"] = mapped_member("LICENSE", members["LICENSE"], "lf")
+    members["SOURCE.json"] = source_record(ROOT, "safari", "tools/package_safari.py", evidence)
+    return members
 
 
 def pins():
-    return {name: hashlib.sha256(source_bytes(path)).hexdigest() for name, path in source_members().items()}
+    return {name: sha256(data) for name, data in resource_bytes().items()}
 
 
 def fresh(path):
@@ -52,28 +70,30 @@ def fresh(path):
 
 
 def stage(path):
+    members = resource_bytes()
     fresh(path)
-    for name, src in source_members().items():
+    for name, data in members.items():
         dest = path / name
         dest.parent.mkdir(exist_ok=True)
         with dest.open("xb") as file:
-            file.write(source_bytes(src))
-    return resource_check(path, exact=True)
+            file.write(data)
+    return resource_check(path, exact=True, expected={name: sha256(data) for name, data in members.items()})
 
 
 def archive_resources(path):
     if path.exists() or path.is_symlink():
         raise ValueError("Choose a new resources archive.")
+    members = resource_bytes()
+    expected = {name: sha256(data) for name, data in members.items()}
     path.parent.mkdir(parents=True, exist_ok=True)
-    expected = pins()
     with tempfile.TemporaryDirectory(prefix=".safari-resources-", dir=path.parent) as tmp:
         staged = Path(tmp) / "extension.zip"
         with zipfile.ZipFile(staged, "x") as archive:
-            for name, source in sorted(source_members().items()):
+            for name, data in sorted(members.items()):
                 member = zipfile.ZipInfo(name, (2000, 1, 1, 0, 0, 0))
                 member.create_system = 3
                 member.external_attr = 0o100644 << 16
-                archive.writestr(member, source_bytes(source))
+                archive.writestr(member, data)
         with zipfile.ZipFile(staged) as check:
             require(sorted(check.namelist()) == sorted(expected)
                     and all(hashlib.sha256(check.read(k)).hexdigest() == v for k, v in expected.items()),
@@ -83,8 +103,9 @@ def archive_resources(path):
             "bytes": path.stat().st_size, "resources": expected, "channel": "web resources only"}
 
 
-def resource_check(directory, exact):
-    expected = pins()
+def resource_check(directory, exact, expected=None):
+    if expected is None:
+        expected = pins()
     found = set()
     for path in directory.rglob("*"):
         require(not path.is_symlink(), "Unexpected linked Safari resource.")

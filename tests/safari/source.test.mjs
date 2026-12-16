@@ -15,7 +15,7 @@ const python = process.platform === 'win32' ? 'python' : 'python3';
 const pack = (...args) => execFileSync(python, ['-B', path.join(root, 'tools/package_safari.py'), ...args],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 const receipt = JSON.parse(pack('stage', staged));
-const expected = ['icons/NOTICE.md', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png',
+const expected = ['LICENSE', 'SOURCE.json', 'icons/NOTICE.md', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png',
   'listing.mjs', 'manifest.json', 'popup.css', 'popup.html', 'popup.mjs'].sort();
 const manifest = JSON.parse(readFileSync(path.join(staged, 'manifest.json'), 'utf8'));
 const html = readFileSync(path.join(staged, 'popup.html'), 'utf8');

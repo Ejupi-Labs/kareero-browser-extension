@@ -4,7 +4,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+from tools.package_source import license_bytes, mapped_member, sha256, source_record
 
 EXTENSION_ID = "ecmebohahpppjkdmbelpjhgjajogncjk"
 MEMBERS = {
@@ -54,9 +60,16 @@ def build_zip(source):
 
     manifest = json.loads(members["manifest.json"])
     key = base64.b64decode(manifest.pop("key"), validate=True)
-    identity = "".join(chr(ord("a") + int(nibble, 16)) for nibble in hashlib.sha256(key).hexdigest()[:32])
+    fingerprint = sha256(key)
+    identity = "".join(chr(ord("a") + int(nibble, 16)) for nibble in fingerprint[:32])
     if manifest != MANIFEST or identity != EXTENSION_ID:
         raise ValueError("The extension manifest or development identity differs.")
+
+    evidence = {name: mapped_member("companion/src/" + name, data, "raw") for name, data in members.items()}
+    evidence["manifest.json"].update(identity=identity, publicKeySha256=fingerprint)
+    members["LICENSE"] = license_bytes(ROOT)
+    evidence["LICENSE"] = mapped_member("LICENSE", members["LICENSE"], "lf")
+    members["SOURCE.json"] = source_record(ROOT, "companion", "companion/package.py", evidence)
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
