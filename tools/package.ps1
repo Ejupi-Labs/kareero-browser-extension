@@ -74,20 +74,55 @@ if ($Companion) {
   Write-Output $path
   return
 }
-$source = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
+function Get-Sha256([byte[]]$Bytes) {
+  return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function ConvertTo-LfBytes([byte[]]$Bytes) {
+  $encoding = [System.Text.Encoding]::Latin1
+  return ,($encoding.GetBytes($encoding.GetString($Bytes).Replace("`r`n", "`n")))
+}
+
+function Read-PackageText([byte[]]$Bytes) {
+  $stream = [System.IO.MemoryStream]::new($Bytes, $false)
+  $reader = [System.IO.StreamReader]::new($stream)
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+function New-SourceInput([string]$Path, [string]$Type, [byte[]]$Bytes) {
+  return [ordered]@{ path = $Path; type = $Type; sha256 = Get-Sha256 $Bytes }
+}
+
+$root = Split-Path -Parent $PSScriptRoot
+$licensePath = Join-Path $root 'LICENSE'
+if (-not [System.IO.File]::Exists($licensePath)) { throw 'The root LICENSE is required.' }
+$license = ConvertTo-LfBytes ([System.IO.File]::ReadAllBytes($licensePath))
+$licenseInput = New-SourceInput 'LICENSE' 'lf' $license
+if ($licenseInput.sha256 -cne '0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0') {
+  throw 'The root LICENSE does not match the pinned AGPL-3.0 text.'
+}
+$builderInput = New-SourceInput 'tools/package.ps1' 'lf' (ConvertTo-LfBytes ([System.IO.File]::ReadAllBytes($PSCommandPath)))
+$source = Join-Path $root 'src'
 $sessionManifest = $null
 $portalScript = $null
+$keySource = 'browser-session-public-key'
 if ($PSBoundParameters.ContainsKey('BrowserSessionPublicKeyFile') -or $PSBoundParameters.ContainsKey('ExpectedBrowserSessionId')) {
   if (-not $BrowserSession -or -not $BrowserSessionPublicKeyFile -or -not $ExpectedBrowserSessionId) {
     throw 'A stable identity requires the browser session package, public key and expected extension ID.'
   }
 } elseif ($BrowserSession) {
-  $BrowserSessionPublicKeyFile = Join-Path $PSScriptRoot 'companion-development-public-key.txt'
+  $keySource = 'tools/companion-development-public-key.txt'
+  $BrowserSessionPublicKeyFile = Join-Path $root $keySource
   $ExpectedBrowserSessionId = 'ecmebohahpppjkdmbelpjhgjajogncjk'
 }
 if ($BrowserSession) {
   $key = Read-BrowserSessionPublicKey $BrowserSessionPublicKeyFile $ExpectedBrowserSessionId
-  $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.browser-session.json') -Raw | ConvertFrom-Json -AsHashtable
+  $manifestSource = [System.IO.File]::ReadAllBytes((Join-Path $source 'manifest.browser-session.json'))
+  $manifestInputs = @(
+    (New-SourceInput 'src/manifest.browser-session.json' 'lf' (ConvertTo-LfBytes $manifestSource)),
+    (New-SourceInput $keySource 'public-key' ([Convert]::FromBase64String($key)))
+  )
+  $manifest = Read-PackageText $manifestSource | ConvertFrom-Json -AsHashtable
   if ($manifest.Contains('key')) { throw 'Browser session manifest already declares an identity.' }
   $manifest['key'] = $key
   $sessionManifest = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $manifest -Depth 10 -Compress))
@@ -95,8 +130,11 @@ if ($BrowserSession) {
     @('browser-hosted-application.mjs', 'hostedApplicationRoute'),
     @('browser-portal-page.mjs', 'createPortalFormEvaluator')
   )
+  $portalInputs = [System.Collections.Generic.List[object]]::new()
   $portalParts = foreach ($module in $modules) {
-    $moduleSource = Get-Content -LiteralPath (Join-Path $source $module[0]) -Raw
+    $moduleBytes = [System.IO.File]::ReadAllBytes((Join-Path $source $module[0]))
+    $portalInputs.Add((New-SourceInput "src/$($module[0])" 'lf' (ConvertTo-LfBytes $moduleBytes)))
+    $moduleSource = Read-PackageText $moduleBytes
     $declaration = 'export function ' + $module[1]
     if ($moduleSource.IndexOf($declaration) -lt 0 -or $moduleSource.IndexOf($declaration) -ne $moduleSource.LastIndexOf($declaration)) {
       throw 'Unexpected portal module declaration.'
@@ -108,7 +146,9 @@ if ($BrowserSession) {
     }
     $moduleSource.Replace($declaration, ('function ' + $module[1])).Replace("`r`n", "`n")
   }
-  $portalParts += (Get-Content -LiteralPath (Join-Path $source 'browser-portal-isolated.js') -Raw).Replace("`r`n", "`n")
+  $isolatedSource = [System.IO.File]::ReadAllBytes((Join-Path $source 'browser-portal-isolated.js'))
+  $portalInputs.Add((New-SourceInput 'src/browser-portal-isolated.js' 'lf' (ConvertTo-LfBytes $isolatedSource)))
+  $portalParts += (Read-PackageText $isolatedSource).Replace("`r`n", "`n")
   $portalScript = [System.Text.Encoding]::UTF8.GetBytes("(() => {`n'use strict';`n" + ($portalParts -join "`n") + "`n})();`n")
 }
 $leaves = @('popup.html', 'popup.css', 'popup.mjs', 'listing.mjs', 'listing-delivery-client.mjs', 'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md')
@@ -137,34 +177,82 @@ if ($BrowserSession) {
 foreach ($package in $packages) { if (Test-Path -LiteralPath (Join-Path $output $package[1])) { throw 'Output package already exists.' } }
 Add-Type -AssemblyName System.IO.Compression
 foreach ($package in $packages) {
-  $path = Join-Path $output $package[1]
+  $target, $fileName = $package
+  $mapping = [ordered]@{ 'manifest.json' = "manifest.$target.json" }
+  $baseLeaves = if ($target -eq 'browser-session') { $sessionLeaves } else { $leaves }
+  foreach ($leaf in $baseLeaves) { $mapping[$leaf] = $leaf }
+  if ($target -eq 'browser-session') {
+    $mapping['browser-portal-isolated.js'] = $null
+  }
+  if ($target -in @('chromium', 'firefox-paired')) {
+    foreach ($leaf in $chromiumDelivery) { $mapping[$leaf] = $leaf }
+  }
+  if ($target -eq 'firefox-paired') {
+    foreach ($leaf in @('firefox-listing-background.mjs', 'firefox-transfer-permission.mjs')) {
+      $mapping[$leaf] = $leaf
+    }
+  }
+
+  $members = [ordered]@{}
+  $evidence = [ordered]@{}
+  foreach ($name in $mapping.Keys) {
+    if ($target -eq 'browser-session' -and $name -eq 'manifest.json') {
+      $members[$name] = $sessionManifest
+      $evidence[$name] = [ordered]@{
+        sha256 = Get-Sha256 $sessionManifest
+        transform = 'browser-session-manifest'
+        inputs = $manifestInputs
+        identity = $ExpectedBrowserSessionId
+      }
+    } elseif ($name -eq 'browser-portal-isolated.js') {
+      $members[$name] = $portalScript
+      $evidence[$name] = [ordered]@{
+        sha256 = Get-Sha256 $portalScript
+        transform = 'assemble-portal'
+        inputs = @($portalInputs.ToArray())
+      }
+    } else {
+      $leaf = $mapping[$name]
+      $members[$name] = [System.IO.File]::ReadAllBytes((Join-Path $source $leaf))
+      $entrySource = New-SourceInput "src/$leaf" 'raw' $members[$name]
+      $evidence[$name] = [ordered]@{
+        sha256 = $entrySource.sha256
+        transform = 'copy'
+        inputs = @($entrySource)
+      }
+    }
+  }
+  $members['LICENSE'] = $license
+  $evidence['LICENSE'] = [ordered]@{
+    sha256 = $licenseInput.sha256
+    transform = 'normalize-lf'
+    inputs = @($licenseInput)
+  }
+  $record = [ordered]@{
+    formatVersion = 1
+    repository = 'https://github.com/Ejupi-Labs/kareero-browser-extension'
+    target = $target
+    license = [ordered]@{ spdx = 'AGPL-3.0-only'; scope = 'Kareero project code'; path = 'LICENSE' }
+    artworkNotice = 'icons/NOTICE.md'
+    builders = @($builderInput)
+    members = $evidence
+  }
+  $json = (ConvertTo-Json -InputObject $record -Depth 10).Replace("`r`n", "`n")
+  $members['SOURCE.json'] = [System.Text.Encoding]::UTF8.GetBytes($json + "`n")
+
+  $path = Join-Path $output $fileName
   $file = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
   try {
     $zip = [System.IO.Compression.ZipArchive]::new($file, [System.IO.Compression.ZipArchiveMode]::Create, $true)
     try {
-      $mapping = @([pscustomobject]@{ Source = "manifest.$($package[0]).json"; Name = 'manifest.json' })
-      $baseLeaves = if ($package[0] -eq 'browser-session') { $sessionLeaves } else { $leaves }
-      foreach ($leaf in $baseLeaves) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
-      if ($package[0] -eq 'browser-session') {
-        $mapping += [pscustomobject]@{ Source = $null; Name = 'browser-portal-isolated.js' }
-      }
-      if ($package[0] -in @('chromium','firefox-paired')) {
-        foreach ($leaf in $chromiumDelivery) { $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf } }
-      }
-      if ($package[0] -eq 'firefox-paired') {
-        foreach ($leaf in @('firefox-listing-background.mjs','firefox-transfer-permission.mjs')) {
-          $mapping += [pscustomobject]@{ Source = $leaf; Name = $leaf }
-        }
-      }
-      foreach ($entry in $mapping) {
-        $input = if ($null -ne $sessionManifest -and $entry.Name -eq 'manifest.json') {
-          [System.IO.MemoryStream]::new($sessionManifest, $false)
-        } elseif ($entry.Name -eq 'browser-portal-isolated.js') {
-          [System.IO.MemoryStream]::new($portalScript, $false)
-        } else {
-          [System.IO.File]::OpenRead((Join-Path $source $entry.Source))
-        }
-        try { $zipEntry = $zip.CreateEntry($entry.Name, [System.IO.Compression.CompressionLevel]::Optimal); $zipEntry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero); $outputStream = $zipEntry.Open(); try { $input.CopyTo($outputStream) } finally { $outputStream.Dispose() } } finally { $input.Dispose() }
+      foreach ($name in $members.Keys) {
+        $entry = $zip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
+        $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+        $stream = $entry.Open()
+        try {
+          $bytes = $members[$name]
+          $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
       }
     } finally { $zip.Dispose() }
   } finally { $file.Dispose() }

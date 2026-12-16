@@ -28,3 +28,12 @@ A distributor can distinguish code from artwork and third-party material, and se
 - **SC-002:** All applicable preview, delivery and Companion packages retain valid manifests, the same permission sets and expected payload contents compared with the base, with no unsupported license manifest field.
 - **SC-003:** Each examined icon, copied asset and third-party input has an origin, applicable notice and disposition or a named unresolved gap; source-tree inventory is not represented as a completed artifact inventory.
 - **SC-004:** Independent review records candidate identity, command outcomes and pass/fail/incomplete for each criterion. Missing platform or artifact evidence remains incomplete and blocks the corresponding distribution claim.
+
+## Carry the code license with each browser package
+
+A contributor with an archive and an exported source tree must be able to read the code license and verify which files built that web payload. The earlier source-only adoption left package contents unchanged. This separate packaging change covers Chromium, Firefox preview, paired Firefox, Browser Session, Companion and Safari web resources.
+
+- **Documents.** Carry two additional regular inert files at the root of each payload. LICENSE contains the complete root text in repository LF form. SOURCE.json names the code scope, separate artwork notice and exact inputs. The Safari stage and archive carry the same bytes. Entries are useful offline, with no executable behavior.
+- **Traceability.** A reviewer can independently match every other member and the inputs that produced it. Identify any generated or normalized member, including public identity evidence, without local paths, private build context or a guessed revision. The same source bytes and options must give the same document. Changed bytes must change the corresponding evidence.
+- **Compatibility.** Keep all earlier runtime members, their actual bytes for a given checkout, manifests, permissions, identities, icons, notices, public packaging options and refusal to overwrite. No extra prerequisite for a normal package. Retain the explicit archive identity checks. Test builders without Git metadata.
+- **Boundary.** Record the candidate revision and archive digests together after independent verification. A source receipt identifies files to check. It conveys no rights over the mark, certifies no publisher, and by itself makes no claim that corresponding source is available publicly. Apple signing and distribution of native applications require separate evidence.

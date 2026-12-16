@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -23,11 +24,68 @@ class ApprovedReaderPackageTests(unittest.TestCase):
             shutil.copytree(source, copy)
             self.assertEqual(first, build_zip(copy))
         with zipfile.ZipFile(io.BytesIO(first)) as archive:
-            self.assertEqual(archive.namelist(), sorted(MEMBERS))
+            self.assertEqual(archive.namelist(), sorted(MEMBERS | {"LICENSE", "SOURCE.json"}))
+            record_bytes = archive.read("SOURCE.json")
+            self.assertTrue(record_bytes.startswith(b"{") and record_bytes.endswith(b"\n"))
+            self.assertNotIn(b"\r", record_bytes)
+            record = json.loads(record_bytes)
+            self.assertEqual(record["formatVersion"], 1)
+            self.assertEqual(record["target"], "companion")
+            self.assertEqual(record["artworkNotice"], "icons/NOTICE.md")
+            self.assertEqual(record["license"], {
+                "spdx": "AGPL-3.0-only", "scope": "Kareero project code", "path": "LICENSE"
+            })
+            builders = []
+            for name in ("companion/package.py", "tools/package_source.py"):
+                data = (ROOT.parent / name).read_bytes().replace(b"\r\n", b"\n")
+                builders.append({"path": name, "type": "lf", "sha256": hashlib.sha256(data).hexdigest()})
+            self.assertEqual(record["builders"], builders)
+            self.assertEqual(record["members"].keys(), MEMBERS | {"LICENSE"})
             for entry in archive.infolist():
                 self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
                 self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
-                self.assertEqual(archive.read(entry), (source / entry.filename).read_bytes())
+                name = entry.filename
+                if name == "SOURCE.json":
+                    continue
+                data = archive.read(entry)
+                digest = hashlib.sha256(data).hexdigest()
+                self.assertEqual(record["members"][name]["sha256"], digest)
+                if name == "LICENSE":
+                    self.assertEqual(record["members"][name]["transform"], "normalize-lf")
+                    expected_input = {"path": "LICENSE", "type": "lf", "sha256": digest}
+                    self.assertEqual(len(data), 34523)
+                    self.assertEqual(digest, "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0")
+                else:
+                    self.assertEqual(data, (source / name).read_bytes())
+                    self.assertEqual(record["members"][name]["transform"], "copy")
+                    expected_input = {"path": "companion/src/" + name, "type": "raw", "sha256": digest}
+                self.assertEqual(record["members"][name]["inputs"], [expected_input])
+            manifest = record["members"]["manifest.json"]
+            expected_key = base64.b64decode(json.loads(archive.read("manifest.json"))["key"], validate=True)
+            self.assertEqual(manifest["publicKeySha256"], hashlib.sha256(expected_key).hexdigest())
+            self.assertEqual(manifest["identity"], "ecmebohahpppjkdmbelpjhgjajogncjk")
+
+    def test_export_without_git_requires_the_exact_license(self):
+        with tempfile.TemporaryDirectory() as working:
+            export = Path(working) / "export"
+            shutil.copytree(ROOT / "src", export / "companion/src")
+            (export / "tools").mkdir()
+            (export / "companion/package.py").write_bytes((ROOT / "package.py").read_bytes())
+            shutil.copyfile(ROOT.parent / "tools/package_source.py", export / "tools/package_source.py")
+            output = Path(working) / "companion.zip"
+            command = [sys.executable, "-B", str(export / "companion/package.py"), str(output)]
+            license_path = export / "LICENSE"
+            for contents in (None, b"wrong license"):
+                if contents is not None:
+                    license_path.write_bytes(contents)
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"LICENSE", result.stderr)
+                self.assertFalse(output.exists())
+            data = (ROOT.parent / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
+            license_path.write_bytes(data.replace(b"\n", b"\r\n"))
+            subprocess.run(command, capture_output=True, check=True, timeout=30)
+            self.assertEqual(output.read_bytes(), build_zip(ROOT / "src"))
 
     def test_extra_member_and_changed_identity_or_permissions_are_refused(self):
         source = ROOT / "src"

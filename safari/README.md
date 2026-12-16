@@ -17,7 +17,7 @@ After quitting and reopening Kareero, an unassigned item is in **Today → Listi
 
 ## Build
 
-A cross-platform staging command writes the nine host-absent web resources into a new directory. Their hashes appear on stdout. The staged directory is an input to the native build.
+A cross-platform staging command writes eleven files into a new directory, including the nine web runtime and artwork files, `LICENSE` and `SOURCE.json`. Their hashes appear on stdout. The staged directory is an input to the native build.
 
 ```sh
 python3 tools/package_safari.py stage "/absolute/new/safari-resources"
