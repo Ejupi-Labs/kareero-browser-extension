@@ -26,6 +26,7 @@ button.secondary:hover { filter: brightness(.92); }
 /* Keep the shared Companion surface and its controls independent. */
 :root:has(.listing-preview) { background: var(--surface); }
 .listing-preview {
+  font-size: 1rem;
   padding: 14px 18px 20px;
   /* The popup document remains the only scroll owner when Firefox clips its bottom. */
   padding-bottom: calc(20px + max(0px, 100vh - var(--toolbar-room, 100vh)));
