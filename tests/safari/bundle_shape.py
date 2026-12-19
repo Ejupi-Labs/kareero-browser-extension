@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Exercise the bundle inspector against explicitly synthetic Apple bundle metadata."""
 
-import importlib.util
 from pathlib import Path
 import plistlib
+import hashlib
 import json
 import shutil
+import subprocess
 from unittest.mock import patch
 import sys
 import tempfile
 import unittest
+import zipfile
 
 sys.dont_write_bytecode = True
-script = Path(__file__).resolve().parents[2] / "tools/package_safari.py"
-spec = importlib.util.spec_from_file_location("safari_pack", script)
-pack = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pack)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import package_safari as pack
 
 
 class Inspection(unittest.TestCase):
@@ -139,8 +139,79 @@ class Inspection(unittest.TestCase):
         first = pack.archive_resources(root / "first.zip")
         self.assertEqual(first["sha256"], pack.archive_resources(root / "second.zip")["sha256"])
         self.assertEqual(first["resources"], pack.pins())
+        with zipfile.ZipFile(root / "first.zip") as archive:
+            names = archive.namelist()
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual(len(names), 11)
+            for name in names:
+                self.assertEqual(archive.read(name), (self.web / name).read_bytes())
         with self.assertRaisesRegex(ValueError, "new resources archive"):
             pack.archive_resources(root / "first.zip")
+
+    def test_web_source_record_and_archive_reproduce_from_an_export_with_crlf(self):
+        root = Path(self.temp.name)
+        export = root / "export"
+        export.mkdir()
+        sources = {
+            "manifest.json": "safari/manifest.json",
+            "popup.html": "safari/popup.html",
+            "popup.css": "src/popup.css",
+            "popup.mjs": "src/popup.mjs",
+            "listing.mjs": "src/listing.mjs",
+            "icons/NOTICE.md": "src/icons/NOTICE.md",
+            "icons/kareero-16.png": "src/icons/kareero-16.png",
+            "icons/kareero-32.png": "src/icons/kareero-32.png",
+            "icons/kareero-48.png": "src/icons/kareero-48.png",
+            "LICENSE": "LICENSE",
+        }
+        builders = ["tools/package_safari.py", "tools/package_source.py"]
+        for path in [*sources.values(), *builders]:
+            dest = export / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = (pack.ROOT / path).read_bytes()
+            if dest.suffix != ".png":
+                data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            dest.write_bytes(data)
+        record_bytes = (self.web / "SOURCE.json").read_bytes()
+        self.assertTrue(record_bytes.startswith(b"{") and record_bytes.endswith(b"\n"))
+        self.assertNotIn(b"\r", record_bytes)
+        record = json.loads(record_bytes)
+        self.assertEqual(record["formatVersion"], 1)
+        self.assertEqual(record["target"], "safari")
+        self.assertEqual(record["artworkNotice"], "icons/NOTICE.md")
+        self.assertEqual(record["members"].keys(), sources.keys())
+        builder_records = []
+        for path in builders:
+            data = (export / path).read_bytes().replace(b"\r\n", b"\n")
+            builder_records.append({"path": path, "type": "lf", "sha256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(record["builders"], builder_records)
+        for name, path in sources.items():
+            data = (export / path).read_bytes()
+            kind = "raw" if path.endswith(".png") else "lf"
+            if kind == "lf":
+                data = data.replace(b"\r\n", b"\n")
+            self.assertEqual(data, (self.web / name).read_bytes())
+            digest = hashlib.sha256(data).hexdigest()
+            self.assertEqual(record["members"][name], {
+                "sha256": digest,
+                "transform": "normalize-lf" if kind == "lf" else "copy",
+                "inputs": [{"path": path, "type": kind, "sha256": digest}],
+            })
+        original = pack.archive_resources(root / "original.zip")["sha256"]
+        command = [sys.executable, "-B", str(export / builders[0])]
+        exported = json.loads(subprocess.check_output([*command, "archive", str(root / "export.zip")], timeout=30))
+        self.assertEqual(exported["sha256"], original)
+        (export / "LICENSE").write_bytes(b"wrong license")
+        for mode, leaf in (("stage", "invalid-stage"), ("archive", "invalid.zip")):
+            result = subprocess.run([*command, mode, str(root / leaf)], capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"LICENSE", result.stderr)
+            self.assertFalse((root / leaf).exists())
+        (export / "LICENSE").unlink()
+        result = subprocess.run([*command, "archive", str(root / "missing.zip")], capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"LICENSE", result.stderr)
+        self.assertFalse((root / "missing.zip").exists())
 
     def test_metadata_and_web_members_are_linked_to_the_named_nested_app(self):
         ext, files = pack.bundle_identity(self.app)
