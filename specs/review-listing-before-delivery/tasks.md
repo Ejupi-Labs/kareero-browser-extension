@@ -45,3 +45,9 @@ T001 precedes source work. Complete T002 before baseline comparison and T003–T
 - [ ] T015 [US1] [US2] Review the [changed-page requirement](spec.md#when-the-current-page-replaces-a-focused-send) and [ownership design](plan.md#present-one-explanation-when-a-page-replaces-send). Record the baseline [listening comparison](quickstart.md#hear-the-next-action-after-an-active-listing-changes) and reproduce the affected ordering and feedback path in focused tests before source edits. FR-003, FR-005, SC-002, SC-003.
 - [ ] T016 [US1] [US2] After T015 implement the limited popup presentation correction. Verify the owned transition, independent return, unowned and earlier-delivery controls, repeated notification, fresh Read and permission regressions. FR-003–FR-008, SC-002, SC-003, SC-005.
 - [ ] T017 [US1] [US2] Repeat affected T011–T014 on the exact assembly. Bind the independent listening and visual comparisons to the packages, distinguish automatic reader behavior and leave unmeasured outcomes open. FR-005, FR-008, SC-003, SC-006.
+
+## Keep the listing and decision readable in the toolbar
+
+- [ ] T018 [US1] [US2] Verify the [original and changed typography](quickstart.md#compare-the-employer-destination-and-action-text), including a browser-supplied smaller default. Independently review the [scoped treatment](plan.md#match-listing-text-to-the-document-reading-size) and baseline before changing the stylesheet.
+- [ ] T019 [US1] [US2] Reproduce the smaller inherited text, then keep the actual employer, destination, decision and review at the document reading size. Preserve normal-size behavior, existing markup, unrelated styles and all delivery and permission paths.
+- [ ] T020 [US1] [US2] Compare packaged Chromium and Firefox, both palettes, compact focus, native scrolling, live results, accessible reading, unchanged capabilities and the other package variants. Bind the independent code, visual and functional review to the current assembly.

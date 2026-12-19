@@ -103,6 +103,19 @@ test('popup keeps its preferred width and caps it to its containing block', () =
   assert.match(body[1], /(?:^|;)\s*max-width:\s*100%\s*(?:;|$)/);
 });
 
+test('listing preview restores root-relative base typography without changing shared surfaces', () => {
+  const css = readFileSync(new URL('popup.css', source), 'utf8');
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
+  const block = selector => rules.find(([, selectors]) => selectors.trim() === selector)?.[2];
+  assert.match(block(':root'), /(?:^|;)\s*font:\s*15px\/1\.5\s+system-ui,\s*sans-serif\s*(?:;|$)/);
+  assert.match(block('.listing-preview') ?? '', /(?:^|;)\s*font-size:\s*1rem\s*(?:;|$)/);
+  assert.match(block('button'), /(?:^|;)\s*font:\s*inherit\s*(?:;|$)/);
+  assert.doesNotMatch(block('body'), /font(?:-size)?:/);
+  assert.match(block('.listing-preview #destination span'), /font-size:\s*\.94rem/);
+  const session = readFileSync(new URL('browser-session.html', source), 'utf8');
+  assert.doesNotMatch(session, /listing-preview/);
+});
+
 test('listing help leaves the first line clear of the keyboard outline in both disclosure states', () => {
   const css = readFileSync(new URL('popup.css', source), 'utf8');
   const help = /\.listing-preview :is\(summary, \.delivery-status\):focus-visible\s*\{([^}]+)\}/.exec(css);
