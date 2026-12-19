@@ -39,3 +39,9 @@
 - [ ] T014 Obtain independent design, architecture and quality review of the exact assembly and sanitized evidence. Resolve findings and repeat affected checks after changes. Record each criterion’s disposition, remaining platform limits and cleanup in the review. Link the reviewed package, candidate, CI and observations to the tracking issue.
 
 T001 precedes source work. Complete T002 before baseline comparison and T003–T007 before T008. Keep the shared renderer changes in order through T010. T011 precedes installed verification. Combine T012 and T013 observations only when they belong to the same tested case and build. T014 follows both.
+
+## Keep one answer when Send loses the current document
+
+- [ ] T015 [US1] [US2] Review the [changed-page requirement](spec.md#when-the-current-page-replaces-a-focused-send) and [ownership design](plan.md#present-one-explanation-when-a-page-replaces-send). Record the baseline [listening comparison](quickstart.md#hear-the-next-action-after-an-active-listing-changes) and reproduce the affected ordering and feedback path in focused tests before source edits. FR-003, FR-005, SC-002, SC-003.
+- [ ] T016 [US1] [US2] After T015 implement the limited popup presentation correction. Verify the owned transition, independent return, unowned and earlier-delivery controls, repeated notification, fresh Read and permission regressions. FR-003–FR-008, SC-002, SC-003, SC-005.
+- [ ] T017 [US1] [US2] Repeat affected T011–T014 on the exact assembly. Bind the independent listening and visual comparisons to the packages, distinguish automatic reader behavior and leave unmeasured outcomes open. FR-005, FR-008, SC-003, SC-006.

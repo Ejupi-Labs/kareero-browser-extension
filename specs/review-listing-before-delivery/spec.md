@@ -71,3 +71,11 @@ Use the warm neutral canvas and existing light and dark palettes, system type, a
 | **SC-006** | The exact candidate passes source and package checks. The applicable installed preview and delivery routes preserve their capabilities and visual behavior. Both Chrome Companion variants retain their existing interfaces and permissions. Record any unobserved platform or interaction as incomplete. |
 
 [Implementation plan](plan.md) · [Verification guide](quickstart.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
+
+## When the current page replaces a focused Send
+
+A reader who refreshes a vacancy while reviewing Send needs to know why that action disappeared, whether their permission still applies and what they can do next. A replacement at the same address can be a different job. Preserve the existing changed-page warning and the explicit Read action. The prior title, earlier Read and delivery permission never authorize a new Read or Send.
+
+- With no earlier attempt and local delivery allowed, a page change that removes the focused Send in the active paired Firefox popup must convey the change and recovery action through one product presentation. Preserve the permission state. Keep Read reachable with its visible name, full context on a deliberate revisit and a visible focus outline. Keep the warning visible and accessible while it applies. The reader must not immediately encounter another copy of that same warning after the described control on a forward read.
+- If the user or browser has moved elsewhere, respect the new position. Preserve surviving choices, reading position and selection. Do not recover focus from a different window, tab surface, prompt or hidden popup. Never erase an earlier receipt or take its Check or Retry action away to simplify feedback.
+- Measure one product announcement per change under FR-005. Listen through the following document load and uninterrupted reader traversal. Separately report repeated speech caused by an independent browser document read, the exact message heard on deliberate return and any clipped interval. A focus event, a computed description or a truncated recording cannot prove the listening outcome. Keep any unexplained duplicate or missed answer open.
