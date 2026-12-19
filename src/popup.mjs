@@ -486,7 +486,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const pair = consent?.pair, allow = consent?.allow;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
-  let tab = null, tabExpiry = null, pairWasVisible = false;
+  let tab = null, tabExpiry = null, pairWasVisible = false, sendPositionOwned = false;
   const rememberPairVisibility = () => {
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
@@ -496,6 +496,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (scrollTop !== position) {
       scrollTop = position;
       interaction++;
+      sendPositionOwned = false;
       rememberPairVisibility();
     }
   };
@@ -539,6 +540,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     forgetTab();
+    if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
     // its original position. Invalidate that position as well.
     if (presentsResult(doc.activeElement) || changedReadPosition(current) && current.element === doc.activeElement) {
@@ -564,6 +566,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
+    sendPositionOwned = target === controls.send;
     rememberPairVisibility();
     clear();
     if (navigated && (actions.includes(target) || target === allow || target === pair)) {
@@ -580,7 +583,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
     schedule(current);
   };
-  const blur = () => { interaction++; pairWasVisible = false; forgetTab(); clear(); };
+  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; forgetTab(); clear(); };
   const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
@@ -610,6 +613,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         return null;
       }
       const retainPermission = current?.permission && !!layoutChange;
+      const retainChangedRead = layoutChange && changedReadPosition(current);
       const retainAction = (transition || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement') &&
         actions.includes(current?.element);
       const retainDisclosure = layoutChange && current && (current.element === pair || current.element === allow);
@@ -618,9 +622,12 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         const reveal = owns(current);
         focus = {...snapshot(target, permissionFeedback, true), permissionLoss: true, reveal};
       } else if (layoutChange === 'document-change' && actions.includes(target) && doc.hasFocus?.() !== false) {
-        focus = snapshot(target);
+        readScroll();
+        // A disappearing Send still needs a keyboard fallback, but a prior
+        // scroll or gesture has retired its automatic reveal.
+        focus = {...snapshot(target), reveal: target !== controls.send || sendPositionOwned};
       } else if (owns(transition?.position)) focus = transition.position;
-      else if ((retainAction || retainPermission || retainDisclosure) && owns(current)) focus = current;
+      else if ((retainAction || retainPermission || retainDisclosure || retainChangedRead) && owns(current)) focus = current;
       forgetTab();
       clear();
       return focus;
@@ -642,6 +649,10 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         } else read.focus({preventScroll: true});
         return;
       }
+      if (next === read && readWarning && focus.reveal === false) {
+        read.focus({preventScroll: true});
+        return;
+      }
       current = focus;
       if (next) {
         // A timeout may be followed by a late settlement for this action.
@@ -649,7 +660,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         if (transition) transition.position = current;
       }
       // Even if focus survives, the new result can wrap after a resize frame ran.
-      if (transition || focus.permission || next || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
+      if (transition || focus.permission || next || changedReadPosition(focus) || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
     layoutScrollSettled() {

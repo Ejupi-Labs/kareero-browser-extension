@@ -4036,8 +4036,8 @@ test('a later selection cancels only the changed-page Read reveal', async t => {
   const warning = popup.elements.get('changed-page-warning');
   let selected = false;
   popup.doc.getSelection = () => ({isCollapsed: !selected});
-  send.focus();
   popup.scroll.scrollTop = 100;
+  send.focus();
   popup.events.updated.emit(5, {status: 'loading'});
   warning.getBoundingClientRect = () => ({top: -52, bottom: 0});
   read.getBoundingClientRect = () => ({top: 12, bottom: 56});
@@ -4049,4 +4049,34 @@ test('a later selection cancels only the changed-page Read reveal', async t => {
   assert.equal(popup.doc.activeElement, read);
   assert.equal(warning.hidden, false);
   assert.equal(popup.doc.getSelection().isCollapsed, false);
+});
+
+test('the changed-page fallback respects the scroll owner before and after the handoff', async t => {
+  for (const change of ['none', 'prior scroll', 'later scroll', 'permission refresh',
+    'prior scroll and permission refresh', 'later scroll and permission refresh', 'prior gesture']) await t.test(change, async subtest => {
+    const added = event();
+    const popup = await mountDeliveryPopup(subtest, {}, {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, onAdded: added,
+      async request() { assert.fail('invalidation cannot request permissions'); },
+    }});
+    const {elements, doc, events, scroll, view} = popup;
+    const read = elements.get('read'), send = elements.get('send'), warning = elements.get('changed-page-warning');
+    scroll.scrollTop = 100;
+    send.focus();
+    const deliberateScroll = () => { scroll.scrollTop = 120; view.dispatchEvent(new Event('scroll')); };
+    if (change.startsWith('prior scroll')) deliberateScroll();
+    if (change === 'prior gesture') doc.dispatchEvent(new Event('pointerdown'));
+    events.updated.emit(5, {status: 'loading'});
+    assert.equal(doc.activeElement, read);
+    warning.getBoundingClientRect = () => ({top: 48 - scroll.scrollTop, bottom: 100 - scroll.scrollTop});
+    read.getBoundingClientRect = () => ({top: 112 - scroll.scrollTop, bottom: 156 - scroll.scrollTop});
+    if (change.startsWith('later scroll')) deliberateScroll();
+    if (change.includes('permission refresh')) { added.emit(); await flush(); }
+    popup.reveal();
+    assert.equal(scroll.scrollTop, change.includes('scroll') ? 120 : change === 'prior gesture' ? 100 : 48);
+    assert.equal(warning.hidden, false);
+    assert.equal(warning.getAttribute('aria-live'), null);
+    assert.equal(doc.activeElement, read);
+    assert.deepEqual(popup.calls, ['load']);
+  });
 });
