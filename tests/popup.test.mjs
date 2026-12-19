@@ -681,7 +681,6 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   const readPanel = makeNode('section', 'read-panel');
   elements.set('read-panel', readPanel);
-  readPanel.append(elements.get('read'), elements.get('status'));
   const delivery = elements.get('delivery');
   const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');
   for (const [, tag, id] of markup.matchAll(/<([a-z0-9]+)\b[^>]*\bid="([\w-]+)"[^>]*>/g)) {
@@ -691,7 +690,11 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     elements.get(id).textContent = markup.match(new RegExp(`<p[^>]*id="${id}"[^>]*>(.*?)</p>`))[1]
       .replace(/<[^>]+>/g, '');
   }
-  readPanel.append(elements.get('read-scope'));
+  for (const [, id] of markup.matchAll(/\bid="(read-scope|changed-page-warning|read|status)"/g)) {
+    const node = elements.get(id);
+    if (id === 'changed-page-warning') node.hidden = true;
+    readPanel.append(node);
+  }
   const identity = elements.get('identity');
   if (identity) identity.append(...['role', 'company', 'origin', 'read-time'].map(key => elements.get(key)));
   for (const [, tag, id] of markup.matchAll(/(<(?:div|button|p|span)\b[^>]*\bid="(read|status|delivery-status|delivery-announcement|delivery-message|send|check|retry)"[^>]*>)/g)) {
@@ -3895,3 +3898,185 @@ for (const browser of ['Firefox', 'Chromium']) {
     assert.deepEqual(popup.calls, ['load', 'send', 'check']);
   });
 }
+
+test('a paired Firefox page replacement explains the focused Send handoff once before Read', async t => {
+  const removed = event(), added = event();
+  let grants = firefoxGrants;
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    async getAll() { return grants; }, onRemoved: removed, onAdded: added,
+    async request() { assert.fail('page replacement cannot request permissions'); },
+  }});
+  const {elements, doc, root, events} = popup;
+  const read = elements.get('read'), send = elements.get('send'), status = elements.get('status');
+  const warningText = 'The page changed. Open the listing you want and read it again.';
+  const visible = node => node.children.flatMap(child => child.hidden ? [] : [child, ...visible(child)]);
+  send.focus();
+  events.updated.emit(5, {status: 'loading'});
+  popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(send.closest('[hidden]') !== null, true);
+  assert.equal(elements.get('preview').hidden, true);
+  const order = visible(root);
+  const warnings = order.filter(node => node.tag === 'p' && node.textContent === warningText);
+  assert.equal(warnings.length, 1, 'one visible source for the change');
+  const [warning] = warnings;
+  assert.ok(order.indexOf(warning) < order.indexOf(read), 'the warning precedes the destination in reading order');
+  assert.equal(warning.getAttribute('role'), null, 'the destination owns the announcement');
+  assert.equal(warning.getAttribute('aria-live'), null);
+  assert.equal(firefoxActionDescription(root, read), 'Local delivery is allowed. ' + warningText);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+  const writes = warning.writes, description = read.getAttribute('aria-describedby');
+  events.updated.emit(5, {status: 'loading'});
+  assert.equal(warning.writes, writes);
+  assert.equal(read.getAttribute('aria-describedby'), description);
+  added.emit(); await flush();
+  assert.equal(warning.writes, writes);
+  assert.equal(doc.activeElement, read);
+  popup.tab(); popup.tab('backward');
+  assert.equal(doc.activeElement, read);
+  assert.equal(firefoxActionDescription(root, read), 'Local delivery is allowed. ' + warningText);
+  grants = {permissions: [], data_collection: []};
+  removed.emit(); await flush();
+  assert.equal(doc.activeElement, read);
+  assert.equal(warning.writes, writes);
+  assert.equal(firefoxActionDescription(root, read), warningText);
+  assert.equal(send.closest('[hidden]') !== null, true);
+  grants = firefoxGrants;
+  added.emit(); await flush();
+  assert.equal(warning.writes, writes);
+  assert.equal(doc.activeElement, read);
+  assert.equal(firefoxActionDescription(root, read), warningText, 'a passive grant change has no second warning path');
+  popup.tab(); popup.tab('backward');
+  assert.equal(firefoxActionDescription(root, read), 'Local delivery is allowed. ' + warningText);
+  popup.setTitle('New synthetic source');
+  const reading = popup.press('read');
+  assert.equal(status.textContent, 'Reading this listing…');
+  assert.equal(status.getAttribute('role'), null);
+  await reading;
+  assert.equal(elements.get('role').textContent, 'New synthetic source');
+  assert.equal(warning.textContent === warningText && !warning.closest('[hidden]'), false);
+  assert.equal(firefoxActionDescription(root, read), 'Listing ready to review.');
+  assert.equal(send.closest('[hidden]'), null);
+  assert.equal(popup.reads.length, 2);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('a page change leaves earlier Firefox delivery evidence and other input owners alone', async t => {
+  const warningText = 'The page changed. Open the listing you want and read it again.';
+  for (const [mode, load] of [
+    ['pair focus', null], ['inactive', null], ['hidden', null], ['selection', null],
+    ['earlier receipt', () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, canCheck: true, canSend: true})],
+    ['earlier flag', () => deliveryState('EMPTY', {priorReceived: true, canSend: true})],
+    ['Chromium', null],
+  ]) await t.test(mode, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {load}, {
+      firefoxPermission: mode === 'Chromium' ? null : {
+        async getAll() { return firefoxGrants; }, async request() { assert.fail('invalidation cannot request permissions'); },
+      },
+    });
+    const {elements, doc, events} = popup;
+    const send = elements.get('send'), read = elements.get('read'), check = elements.get('check');
+    const status = elements.get('status'), warning = elements.get('changed-page-warning');
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure')?.children[0].children[0];
+    assert.equal(send.closest('[hidden]'), null);
+    send.focus();
+    if (mode === 'pair focus') pair.focus();
+    if (mode === 'inactive') doc.focused = false;
+    if (mode === 'hidden') doc.hidden = true;
+    if (mode === 'selection') doc.getSelection = () => ({isCollapsed: false});
+    events.updated.emit(5, {status: 'loading'});
+    popup.reveal();
+    assert.equal(warning.hidden, true, 'the special handoff does not own this change');
+    assert.equal(status.textContent, warningText);
+    assert.equal(status.getAttribute('aria-live'), 'polite');
+    assert.equal(elements.get('preview').hidden, true);
+    if (mode === 'earlier receipt') {
+      assert.equal(check.closest('[hidden]'), null);
+      assert.equal(doc.activeElement, check);
+      assert.match(elements.get('delivery-message').textContent, /This send reached Kareero/);
+    } else if (mode === 'earlier flag') {
+      assert.equal(elements.get('earlier-receipt').hidden, false);
+      assert.equal(doc.activeElement, read);
+    } else if (mode === 'Chromium') assert.equal(doc.activeElement, read);
+    else assert.equal(doc.activeElement, mode === 'pair focus' ? pair : send);
+    assert.deepEqual(popup.calls, ['load']);
+    assert.equal(popup.reads.length, 1);
+  });
+});
+
+test('a paired Firefox page change during explicit Read keeps ordinary read feedback', async t => {
+  const pending = deferred();
+  t.after(() => pending.resolve());
+  const popup = await mountDeliveryPopup(t, {async read(listing) { await pending.promise; return listing; }}, {
+    readInitially: false, firefoxPermission: {
+      async getAll() { return firefoxGrants; }, async request() { assert.fail('Read cannot request permissions'); },
+    },
+  });
+  const read = popup.elements.get('read'), status = popup.elements.get('status');
+  read.focus();
+  const reading = popup.press('read');
+  while (popup.reads.length === 0) await flush();
+  popup.events.updated.emit(5, {status: 'loading'});
+  assert.equal(popup.elements.get('changed-page-warning').hidden, true);
+  assert.equal(status.textContent, 'The page changed. Open the listing you want and read it again.');
+  assert.equal(popup.doc.activeElement, read);
+  pending.resolve(); await reading;
+  assert.equal(popup.elements.get('preview').hidden, true);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+
+test('a later selection cancels only the changed-page Read reveal', async t => {
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    async getAll() { return firefoxGrants; }, async request() { assert.fail('invalidating cannot request permissions'); },
+  }});
+  const read = popup.elements.get('read'), send = popup.elements.get('send');
+  const warning = popup.elements.get('changed-page-warning');
+  let selected = false;
+  popup.doc.getSelection = () => ({isCollapsed: !selected});
+  popup.scroll.scrollTop = 100;
+  send.focus();
+  popup.events.updated.emit(5, {status: 'loading'});
+  warning.getBoundingClientRect = () => ({top: -52, bottom: 0});
+  read.getBoundingClientRect = () => ({top: 12, bottom: 56});
+  assert.equal(popup.doc.activeElement, read);
+  selected = true;
+  popup.doc.dispatchEvent(new Event('selectionchange'));
+  popup.reveal();
+  assert.equal(popup.scroll.scrollTop, 100);
+  assert.equal(popup.doc.activeElement, read);
+  assert.equal(warning.hidden, false);
+  assert.equal(popup.doc.getSelection().isCollapsed, false);
+});
+
+test('the changed-page fallback respects the scroll owner before and after the handoff', async t => {
+  for (const change of ['none', 'prior scroll', 'later scroll', 'permission refresh',
+    'prior scroll and permission refresh', 'later scroll and permission refresh', 'prior gesture']) await t.test(change, async subtest => {
+    const added = event();
+    const popup = await mountDeliveryPopup(subtest, {}, {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, onAdded: added,
+      async request() { assert.fail('invalidation cannot request permissions'); },
+    }});
+    const {elements, doc, events, scroll, view} = popup;
+    const read = elements.get('read'), send = elements.get('send'), warning = elements.get('changed-page-warning');
+    scroll.scrollTop = 100;
+    send.focus();
+    const deliberateScroll = () => { scroll.scrollTop = 120; view.dispatchEvent(new Event('scroll')); };
+    if (change.startsWith('prior scroll')) deliberateScroll();
+    if (change === 'prior gesture') doc.dispatchEvent(new Event('pointerdown'));
+    events.updated.emit(5, {status: 'loading'});
+    assert.equal(doc.activeElement, read);
+    warning.getBoundingClientRect = () => ({top: 48 - scroll.scrollTop, bottom: 100 - scroll.scrollTop});
+    read.getBoundingClientRect = () => ({top: 112 - scroll.scrollTop, bottom: 156 - scroll.scrollTop});
+    if (change.startsWith('later scroll')) deliberateScroll();
+    if (change.includes('permission refresh')) { added.emit(); await flush(); }
+    popup.reveal();
+    assert.equal(scroll.scrollTop, change.includes('scroll') ? 120 : change === 'prior gesture' ? 100 : 48);
+    assert.equal(warning.hidden, false);
+    assert.equal(warning.getAttribute('aria-live'), null);
+    assert.equal(doc.activeElement, read);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});

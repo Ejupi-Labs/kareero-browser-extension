@@ -486,7 +486,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const pair = consent?.pair, allow = consent?.allow;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
-  let tab = null, tabExpiry = null, pairWasVisible = false;
+  let tab = null, tabExpiry = null, pairWasVisible = false, sendPositionOwned = false;
   const rememberPairVisibility = () => {
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
@@ -496,6 +496,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (scrollTop !== position) {
       scrollTop = position;
       interaction++;
+      sendPositionOwned = false;
       rememberPairVisibility();
     }
   };
@@ -507,12 +508,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     return snapshot(target, feedback, permission);
   };
   const presentsResult = element => element === status || actions.includes(element);
+  const changedReadPosition = position => position?.element === read && !position.permission && position.feedback !== readStatus;
   const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
     return position && position.interaction === interaction &&
       doc.activeElement === position.element && doc.hasFocus?.() !== false &&
-      (!presentsResult(position.element) || !selectingText());
+      (!presentsResult(position.element) && !changedReadPosition(position) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -538,9 +540,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     forgetTab();
+    if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
     // its original position. Invalidate that position as well.
-    if (presentsResult(doc.activeElement)) { interaction++; clear(); }
+    if (presentsResult(doc.activeElement) || changedReadPosition(current) && current.element === doc.activeElement) {
+      interaction++;
+      clear();
+    }
   };
   const selectionChanged = () => { if (selectingText()) leaveAction(); };
   const keyDown = event => {
@@ -560,6 +566,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
+    sendPositionOwned = target === controls.send;
     rememberPairVisibility();
     clear();
     if (navigated && (actions.includes(target) || target === allow || target === pair)) {
@@ -576,7 +583,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
     schedule(current);
   };
-  const blur = () => { interaction++; pairWasVisible = false; forgetTab(); clear(); };
+  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; forgetTab(); clear(); };
   const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
@@ -600,7 +607,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
       let focus = null;
       const target = doc.activeElement;
+      if (layoutChange === 'document-change' && consent && (doc.hidden || selectingText())) {
+        forgetTab();
+        clear();
+        return null;
+      }
       const retainPermission = current?.permission && !!layoutChange;
+      const retainChangedRead = layoutChange && changedReadPosition(current);
       const retainAction = (transition || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement') &&
         actions.includes(current?.element);
       const retainDisclosure = layoutChange && current && (current.element === pair || current.element === allow);
@@ -609,9 +622,12 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         const reveal = owns(current);
         focus = {...snapshot(target, permissionFeedback, true), permissionLoss: true, reveal};
       } else if (layoutChange === 'document-change' && actions.includes(target) && doc.hasFocus?.() !== false) {
-        focus = snapshot(target);
+        readScroll();
+        // A disappearing Send still needs a keyboard fallback, but a prior
+        // scroll or gesture has retired its automatic reveal.
+        focus = {...snapshot(target), reveal: target !== controls.send || sendPositionOwned};
       } else if (owns(transition?.position)) focus = transition.position;
-      else if ((retainAction || retainPermission || retainDisclosure) && owns(current)) focus = current;
+      else if ((retainAction || retainPermission || retainDisclosure || retainChangedRead) && owns(current)) focus = current;
       forgetTab();
       clear();
       return focus;
@@ -623,7 +639,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (target === read || target === allow || target === pair || (!sectionHidden && usable(target))) return;
       return sectionHidden ? read : actions.find(usable) ?? (status.hidden ? read : status);
     },
-    settle(transition, focus, next, layoutChange) {
+    settle(transition, focus, next, layoutChange, readWarning) {
       const target = focus.element;
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
       if (focus.permissionLoss) {
@@ -633,14 +649,18 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
         } else read.focus({preventScroll: true});
         return;
       }
+      if (next === read && readWarning && focus.reveal === false) {
+        read.focus({preventScroll: true});
+        return;
+      }
       current = focus;
       if (next) {
         // A timeout may be followed by a late settlement for this action.
-        current = moveFocus(next);
+        current = moveFocus(next, next === read ? readWarning || readStatus : status);
         if (transition) transition.position = current;
       }
       // Even if focus survives, the new result can wrap after a resize frame ran.
-      if (transition || focus.permission || next || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
+      if (transition || focus.permission || next || changedReadPosition(focus) || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
     layoutScrollSettled() {
@@ -787,6 +807,7 @@ function deliveryDescriptions(doc) {
 export function mountPopup(doc, api, firefoxConsent = null) {
   const button = doc.getElementById('read'), status = doc.getElementById('status'), preview = doc.getElementById('preview');
   const scope = doc.getElementById('read-scope');
+  const changedWarning = doc.getElementById('changed-page-warning');
   const firefoxFeedback = ['listing-preview@kareero.org', 'listing-inbox@kareero.org'].includes(api.runtime?.id);
   const deliverySection = doc.getElementById('delivery'), deliveryStatus = doc.getElementById('delivery-status');
   // Keep the text itself plain on keyboard return. Firefox can otherwise
@@ -824,7 +845,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
-  let displayedObservation, readPosition, lastReadState;
+  let displayedObservation, readPosition, lastReadState, changedHandoff = false;
   const plainReadFeedback = consent && doc.createElement('span');
   if (plainReadFeedback) {
     plainReadFeedback.id = 'read-permission-context';
@@ -897,36 +918,51 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     if (scope && state !== 'reading') scope.hidden = state !== 'initial';
-    const readFeedback = state === 'stale' && !sectionHidden && !delivery.received ? '' : message;
-    const describeRead = firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
-    if (scope && status.textContent !== readFeedback) {
-      readContext = describeRead ? 'status' : scope.hidden ? '' : 'read-scope';
-      if (!consent) setDescription(button, readContext);
-    }
     const permission = consent?.description();
     const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
-    if (permission) {
-      // The current Read action can carry the answer when Send is unavailable.
-      // Its ordinary feedback still owns an active Read.
-      const grantOnRead = permission.state === 'allowed' && !sendCanDescribeGrant;
-      const readAnswer = state !== 'reading' && (grantOnRead ||
-        permission.state === 'checking' || permission.state === 'unavailable') ? permission.id : '';
-      const target = showReadAgain ? readAgain : button;
-      if (!readAnswer) deferPermissionRead = false;
-      else if (target !== permissionReadTarget || readAnswer !== permissionRead || status.textContent !== readFeedback) {
-        deferPermissionRead = doc.activeElement === target && doc.hasFocus?.() !== false;
+    const changedSend = changedWarning && consent && firefoxFeedback && layoutChange === 'document-change' &&
+      state === 'changed' && consent.allowed() && !delivery.visible && !delivery.earlierReceipt &&
+      deliveryFocus?.element === deliveryButtons.send;
+    const updateReadFeedback = next => {
+      // Only the disappearing, owned Send without earlier delivery chooses
+      // this presentation. The warning then stays before Read until a new Read.
+      if (changedWarning && consent && firefoxFeedback) {
+        changedHandoff = state === 'changed' && (changedHandoff || changedSend && next === button);
+        if (changedWarning.hidden === changedHandoff) changedWarning.hidden = !changedHandoff;
+        const warning = changedHandoff ? message : '';
+        if (changedWarning.textContent !== warning) changedWarning.textContent = warning;
       }
-      permissionRead = readAnswer;
-      permissionReadTarget = target;
-      // Errors can have been announced while another control had focus.
-      // Keep that live feedback independent of the plain text used on return.
-      const plain = grantOnRead && readAnswer && target === button && readFeedback ? readFeedback : '';
-      const staleContext = state === 'stale' && !sectionHidden && !readFeedback;
-      permissionReadContext = plain ? plainReadFeedback.id : staleContext ? 'delivery-message' : readContext;
-      describeReadAction();
-      if (plainReadFeedback.textContent !== plain) plainReadFeedback.textContent = plain;
-    }
-    showFeedback(status, readFeedback, describeRead);
+      const readFeedback = changedHandoff || (state === 'stale' && !sectionHidden && !delivery.received) ? '' : message;
+      const describeRead = changedHandoff || firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
+      if (changedHandoff) readContext = changedWarning.id;
+      else if (scope && status.textContent !== readFeedback) {
+        readContext = describeRead ? 'status' : scope.hidden ? '' : 'read-scope';
+        if (!consent) setDescription(button, readContext);
+      }
+      if (permission) {
+        // The current Read action can carry the answer when Send is unavailable.
+        // Its ordinary feedback still owns an active Read.
+        const grantOnRead = permission.state === 'allowed' && !sendCanDescribeGrant;
+        const readAnswer = state !== 'reading' && (grantOnRead ||
+          permission.state === 'checking' || permission.state === 'unavailable') ? permission.id : '';
+        const target = showReadAgain ? readAgain : button;
+        if (!readAnswer) deferPermissionRead = false;
+        else if (target !== permissionReadTarget || readAnswer !== permissionRead || status.textContent !== readFeedback) {
+          deferPermissionRead = doc.activeElement === target && doc.hasFocus?.() !== false;
+        }
+        permissionRead = readAnswer;
+        permissionReadTarget = target;
+        // Errors can have been announced while another control had focus.
+        // Keep that live feedback independent of the plain text used on return.
+        const plain = grantOnRead && readAnswer && target === button && readFeedback ? readFeedback : '';
+        const staleContext = state === 'stale' && !sectionHidden && !readFeedback;
+        permissionReadContext = plain ? plainReadFeedback.id : staleContext ? 'delivery-message' : readContext;
+        describeReadAction();
+        if (plainReadFeedback.textContent !== plain) plainReadFeedback.textContent = plain;
+      }
+      showFeedback(status, readFeedback, describeRead);
+    };
+    if (!changedSend) updateReadFeedback();
     if (observation !== displayedObservation) {
       displayedObservation = observation;
       showObservation(observation);
@@ -962,6 +998,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
     const next = presentation?.replacement(deliveryFocus, sectionHidden);
+    if (changedSend) updateReadFeedback(next);
     const owner = next ?? (doc.hasFocus?.() !== false ? doc.activeElement : null);
     const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
     const cue = 'role company origin read-time destination';
@@ -1020,7 +1057,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
-    if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange);
+    if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange, changedHandoff ? changedWarning : null);
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
