@@ -50,3 +50,11 @@ A person opens the browser permission prompt through **Allow local delivery** an
 Use the repository's supported synthetic loopback listing and disposable ordinary-user profiles. Measure the actual toolbar, which can be shorter than the physical display. Use the existing compatible Harness and receiver. Desktop accessibility, live application delivery, new permission scopes and a native transport or v1 change are outside this feature. The measured earlier case shows ordinary receipt readback. A deterministic uncertain or retryable fixture does not establish an actual lost native reply.
 
 [Implementation plan](plan.md) · [Verification guide](quickstart.md) · [Tasks](tasks.md) · [Review checklist](checklists/requirements.md)
+
+## US4 · See the button when I return by keyboard
+
+In the paired Firefox popup, I can scroll through the current employer while waiting for the result of an earlier send. The answer must respect that position. If I then leave the action and deliberately Tab or Shift+Tab back, I can see the whole focused action and its outline without an extra scroll or another activation.
+
+**FR-007** Keep an intentional keyboard arrival distinct from the original pending operation. When the popup has retained focus and normal keyboard travel finishes on a visible delivery action, expose any clipped edge of the action and its focus indicator. Keep the corresponding result in view too when it fits with the action. If only the button fits, give it priority. Respect a newer keyboard or pointer action, scroll, selection, blur, closure or change of result. An expired key press, ordinary focus restoration or a key release by itself must not authorize later automatic scrolling, a new operation or a change of focus.
+
+**SC-006** In a controlled short Firefox document, keep the visible employer stationary from the wheel movement through the earlier result and the quiet view. After deliberate keyboard return, the complete indicator must fit inside the measured viewport and the visible message must remain attributable. Verify this separately in the actual paired toolbar. Record size, scale, theme, speech and platform limits separately. A simulated result cannot establish an installed transfer.
