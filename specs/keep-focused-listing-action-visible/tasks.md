@@ -24,3 +24,9 @@
 - [ ] T012 Give independent QA and the required reviewers the exact assembly, package and evidence identities, check results, criterion verdicts, setup limits and cleanup. Resolve revision-bound findings before advancing.
 
 Follow the phase order. T003 through T005 define the boundaries before production changes. The packaging and scope checks in T009 precede the installed candidate exercise. Rebind affected evidence if the candidate changes.
+
+## Phase 4 · Keyboard return to delivery actions
+
+- [ ] T013 [US4] Reproduce the clipped arrival after an intervening task. Keep the earlier result, scroll ownership and true focus travel separate from later operation ownership.
+- [ ] T014 [US4] Correct the single arrival and verify both directions, release, interruption, context changes and unchanged delivery behavior. Covers FR-007.
+- [ ] T015 [US4] Compare actual rendering with the earlier controlled evidence, review the exact packages and repeat the ordinary paired keyboard path with independent appearance and speech checks. Record any unverified sizes and platforms. Covers SC-006.

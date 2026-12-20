@@ -487,6 +487,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
   let tab = null, tabExpiry = null, pairWasVisible = false, sendPositionOwned = false;
+  let travel = null, travelFrame = null;
+  const cancelTravel = () => {
+    travel = null;
+    if (travelFrame !== null) { win.cancelAnimationFrame(travelFrame); travelFrame = null; }
+  };
   const rememberPairVisibility = () => {
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
@@ -494,6 +499,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
     if (scrollTop !== position) {
+      cancelTravel();
       scrollTop = position;
       interaction++;
       sendPositionOwned = false;
@@ -539,6 +545,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   // Selection can precede selectionchange. Check it at settlement and paint
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
+    cancelTravel();
     forgetTab();
     if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
@@ -549,20 +556,83 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
   };
   const selectionChanged = () => { if (selectingText()) leaveAction(); };
+  // The legacy Tab marker owns immediate delivery presentation only. Firefox
+  // can finish sequential focus in a later task. Its matching key release may
+  // reveal that destination once, without acquiring a position for settlement.
+  const localTabTarget = (from, backwards) => {
+    const order = [...doc.querySelectorAll('button, summary')].filter(element =>
+      !element.disabled && !(element.tabIndex < 0) && !element.closest('[hidden]'));
+    const index = order.indexOf(from);
+    return index < 0 ? null : order[index + (backwards ? -1 : 1)];
+  };
+  const travelTargetUsable = target => consent?.allowed() && actions.includes(target) &&
+    usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
   const keyDown = event => {
+    cancelTravel();
     forgetTab();
     if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
         event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
     tab = {event, from: doc.activeElement};
+    if (consent && !event.repeat && event.code === 'Tab' && event.target === tab.from && !doc.hidden && !selectingText()) {
+      const target = localTabTarget(tab.from, event.shiftKey);
+      if (travelTargetUsable(target)) travel = {event, from: tab.from, target, startScroll: doc.scrollingElement?.scrollTop};
+    }
     // Native sequential focus can follow key dispatch, but a later task must
     // not use this key to explain an unrelated focus restoration.
     tabExpiry = win.setTimeout(forgetTab, 0);
   };
-  const keyUp = event => { if (event.key === 'Tab') forgetTab(); };
+  const focusDeparted = event => {
+    if (!travel) return;
+    if (travel.departed || !event.isTrusted || event.target !== travel.from || event.relatedTarget !== travel.target ||
+        !doc.hasFocus?.() || doc.hidden || selectingText() || travel.event.defaultPrevented) cancelTravel();
+    else travel.departed = true;
+  };
+  const keyUp = event => {
+    if (travel) {
+      if (event.key === 'Shift' && travel.event.shiftKey && !travel.shiftRelease && event.isTrusted &&
+          !event.defaultPrevented && event.target === doc.activeElement) {
+        // Reverse travel can release Shift before releasing Tab.
+        travel.shiftRelease = event;
+      } else if (event.key === 'Tab' && event.code === travel.event.code && event.location === travel.event.location &&
+          event.isTrusted && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          event.shiftKey === (travel.event.shiftKey && !travel.shiftRelease) && !travel.shiftRelease?.defaultPrevented && !travel.release && travel.arrived &&
+          event.target === travel.target && doc.activeElement === travel.target && doc.hasFocus?.() && !doc.hidden &&
+          !selectingText() && !travel.event.defaultPrevented && travelTargetUsable(travel.target) && win.requestAnimationFrame) {
+        const completed = travel;
+        completed.release = event;
+        travelFrame = win.requestAnimationFrame(() => {
+          travelFrame = null;
+          if (travel !== completed) return;
+          readScroll();
+          if (travel !== completed) return;
+          travel = null;
+          if (completed.event.defaultPrevented || completed.release.defaultPrevented || completed.shiftRelease?.defaultPrevented ||
+              doc.activeElement !== completed.target ||
+              !doc.hasFocus?.() || doc.hidden || selectingText() || !travelTargetUsable(completed.target)) return;
+          const bounds = completed.target.getBoundingClientRect();
+          if (bounds.bottom <= bounds.top) return;
+          revealDeliveryResult(doc, completed.target, status);
+          scrollTop = doc.scrollingElement?.scrollTop;
+        });
+      } else cancelTravel();
+    }
+    if (event.key === 'Tab') forgetTab();
+  };
   const focusChanged = event => {
     const target = doc.activeElement;
     const navigated = tab && !tab.event.defaultPrevented && event.isTrusted &&
       event.target === target && target !== tab.from && doc.hasFocus?.();
+    if (travel) {
+      if (navigated || !travel.departed || travel.arrived || !event.isTrusted || event.target !== travel.target ||
+          event.relatedTarget !== travel.from || target !== travel.target || !doc.hasFocus?.() || doc.hidden ||
+          selectingText() || travel.event.defaultPrevented || !travelTargetUsable(target)) cancelTravel();
+      else {
+        travel.arrived = true;
+        // Native focus can scroll synchronously before focusin; its subsequent
+        // scroll event does not represent a second reading gesture.
+        travel.nativeScrollPending = travel.startScroll !== doc.scrollingElement?.scrollTop;
+      }
+    }
     forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
@@ -574,6 +644,12 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       schedule(current);
     }
   };
+  const scrolled = () => {
+    readScroll();
+    if (!travel) return;
+    if (travel.arrived && travel.nativeScrollPending) travel.nativeScrollPending = false;
+    else cancelTravel();
+  };
   const resize = () => {
     readScroll();
     // A disclosure that fit before resize can need a reveal without a new Tab.
@@ -583,20 +659,26 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
     schedule(current);
   };
-  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; forgetTab(); clear(); };
+  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; cancelTravel(); forgetTab(); clear(); };
   const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
   doc.addEventListener?.('pointerdown', leaveAction, true);
   doc.addEventListener?.('selectionchange', selectionChanged);
   doc.addEventListener?.('focusin', focusChanged);
+  if (consent) {
+    doc.addEventListener?.('focusout', focusDeparted);
+    doc.addEventListener?.('wheel', cancelTravel, true);
+    doc.addEventListener?.('touchmove', cancelTravel, true);
+  }
   doc.addEventListener?.('visibilitychange', visibilityChanged);
   win.addEventListener('blur', blur);
-  win.addEventListener('scroll', readScroll, {passive: true});
+  win.addEventListener('scroll', scrolled, {passive: true});
   win.addEventListener('resize', resize);
   win.visualViewport?.addEventListener('resize', resize);
   return {
     started(kind) {
+      cancelTravel();
       readScroll();
       const element = controls[kind];
       current = !doc.hidden && doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
@@ -605,6 +687,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       return {kind, position: current};
     },
     beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
+      cancelTravel();
       let focus = null;
       const target = doc.activeElement;
       if (layoutChange === 'document-change' && consent && (doc.hidden || selectingText())) {
@@ -668,17 +751,20 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       rememberPairVisibility();
     },
     permissionStarted(target) {
+      cancelTravel();
       readScroll();
       return doc.activeElement === target && doc.hasFocus?.() !== false ? snapshot(target) : null;
     },
     ownsPermission: owns,
     permissionPending(position, feedback) {
+      cancelTravel();
       if (!owns(position)) return;
       current = snapshot(position.element, feedback, true);
       schedule(current);
     },
     ownsFocused(target) { return current?.element === target && owns(current); },
     permissionReturned(target, feedback, reveal) {
+      cancelTravel();
       if (reveal) {
         current = moveFocus(target, feedback, true);
         schedule(current);
@@ -687,6 +773,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       }
     },
     dispose() {
+      cancelTravel();
       forgetTab();
       clear();
       doc.removeEventListener?.('keydown', keyDown, true);
@@ -694,9 +781,14 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       doc.removeEventListener?.('pointerdown', leaveAction, true);
       doc.removeEventListener?.('selectionchange', selectionChanged);
       doc.removeEventListener?.('focusin', focusChanged);
+      if (consent) {
+        doc.removeEventListener?.('focusout', focusDeparted);
+        doc.removeEventListener?.('wheel', cancelTravel, true);
+        doc.removeEventListener?.('touchmove', cancelTravel, true);
+      }
       doc.removeEventListener?.('visibilitychange', visibilityChanged);
       win.removeEventListener?.('blur', blur);
-      win.removeEventListener?.('scroll', readScroll);
+      win.removeEventListener?.('scroll', scrolled);
       win.removeEventListener?.('resize', resize);
       win.visualViewport?.removeEventListener('resize', resize);
     },
