@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createController, mountPopup } from '../src/popup.mjs';
 import { FIXTURE_URL } from '../src/listing.mjs';
-import { mountFirefoxConsent } from '../src/firefox-transfer-permission.mjs';
+import { hasFirefoxTransfer, mountFirefoxConsent } from '../src/firefox-transfer-permission.mjs';
+import { captureIsCurrent, createDeliveryBroker } from '../src/listing-delivery-background.mjs';
+import { canonicalListing, listingDigest } from '../src/listing-delivery-protocol.mjs';
 
 const timestamp = '2026-11-30T12:00:00.000Z';
 const observation = {schemaVersion: 1, source: {kind: 'odoo-recruitment', origin: 'http://127.0.0.1:18669', listingId: '1', originalUrl: FIXTURE_URL}, title: 'Kareero Fixture — Synthetic Research Associate', employer: null, excerpt: 'Synthetic vacancy for the local Kareero recruitment fixture.', observedAt: timestamp};
@@ -533,13 +535,13 @@ function mockPopupTransport(t, runtime) {
 async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, firefoxPreview = false, readInitially = true, flow = !!firefoxPermission} = {}) {
   const {api, controller: unused, events} = setup({query: responses.query});
   unused.dispose();
-  let title = observation.title, employer = observation.employer, excerpt = observation.excerpt;
+  let title = observation.title, employer = observation.employer, excerpt = observation.excerpt, documentId = 'document-a';
   const reads = [];
   api.scripting.executeScript = async request => {
-    if (!request.args) return [{frameId: 0, documentId: 'document-a', result: true}];
+    if (!request.args) return [{frameId: 0, documentId, result: true}];
     reads.push(request.args[1]);
     const listing = {kind: 'preview', observation: {...observation, title, employer, excerpt, observedAt: request.args[1]}};
-    return [{frameId: 0, documentId: 'document-a', result: responses.read ? await responses.read(listing) : listing}];
+    return [{frameId: 0, documentId, result: responses.read ? await responses.read(listing) : listing}];
   };
   const loaded = deferred(), calls = [];
   api.runtime = {
@@ -566,6 +568,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   };
   mockPopupTransport(t, api.runtime);
   if (firefoxPermission) api.permissions = firefoxPermission;
+  responses.configureApi?.(api);
   const frames = new Map(), elements = new Map();
   const boxes = {send: [100, 145], check: [178, 222], 'delivery-status': [148, 169], read: [48, 93]};
   const view = Object.assign(new EventTarget(), {
@@ -755,6 +758,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       dispatch('focusin', {target, relatedTarget: related ? previous : null, isTrusted: trusted});
     },
     setTitle(value) { title = value; },
+    setDocument(value) { documentId = value; },
     setListing(value) { ({title, employer, excerpt} = value); },
     tabKey,
     tab(direction = 'forward', properties) {
@@ -4299,4 +4303,318 @@ test('the changed-page fallback respects the scroll owner before and after the h
     assert.equal(doc.activeElement, read);
     assert.deepEqual(popup.calls, ['load']);
   });
+});
+
+// Join the real popup controller and delivery broker through the same mocked
+// Firefox message boundary. Native replies are controlled data, not a native
+// host or an installed Firefox background lifecycle.
+const recoveryId = n => '123e4567-e89b-42d3-a456-' + String(n).padStart(12, '0');
+const recoveryEmpty = {state: 'EMPTY', checkedAt};
+const recoveryOther = {state: 'OTHER', checkedAt};
+const recoveryGrant = recoveryId(801), replacementGrant = recoveryId(802);
+const earlierReceipt = recoveryId(901), recoveredReceipt = recoveryId(902);
+const recoveryListing = {...observation, title: 'Synthetic materials analyst', employer: 'Synthetic laboratory',
+  excerpt: 'A distinct reviewed listing for the local fixture.'};
+const recoveryAnswer = (request, outcome, extra = {}) => ({
+  version: 1, kind: request.kind + '_RESULT', operationId: request.operationId,
+  exchangeId: request.exchangeId, payloadSha256: request.payloadSha256,
+  ...(request.kind === 'STATUS' ? {currentSlot: recoveryEmpty} : {}), outcome, ...extra,
+});
+
+async function mountRetryRecoveryHistory(t, history = 'missing') {
+  const requests = [], writes = [], actions = [], replies = [], faults = [], removed = event(), added = event();
+  const response = deferred(), recoveryStarted = deferred();
+  let api, broker, stored = null, serial = 100, allowed = true, a, b;
+  let nativeRetry = false, recovering = false;
+  const storage = {
+    readRecord: async () => structuredClone(stored),
+    writeRecord: async value => { stored = structuredClone(value); writes.push(structuredClone(value)); },
+  };
+  function nativeReply(request) {
+    requests.push(structuredClone(request));
+    try {
+      if (!a) {
+        assert.equal(request.kind, 'SUBMIT');
+        a = request;
+        return recoveryAnswer(request, 'COMMITTED', {
+          commitReceiptId: earlierReceipt, committedExchangeId: a.exchangeId,
+        });
+      }
+      if (!b && request.kind === 'STATUS') {
+        assert.equal(request.operationId, a.operationId);
+        assert.equal(request.payloadSha256, a.payloadSha256);
+        return recoveryAnswer(request, 'RECORDED_FOR_THIS_SEND', {
+          commitReceiptId: earlierReceipt, committedExchangeId: a.exchangeId,
+        });
+      }
+      if (!b) {
+        assert.equal(request.kind, 'SUBMIT');
+        assert.notEqual(request.operationId, a.operationId);
+        assert.notEqual(request.payloadSha256, a.payloadSha256);
+        b = request;
+        // The inbox was empty at A's Check, but is occupied at B's Send.
+        return recoveryAnswer(request, 'OCCUPIED_DIFFERENT');
+      }
+      assert.equal(request.operationId, b.operationId);
+      assert.equal(request.payloadSha256, b.payloadSha256);
+      if (request.kind === 'SUBMIT') {
+        assert.equal(recovering, false);
+        assert.equal(nativeRetry, false);
+        assert.notEqual(history, 'missing');
+        assert.deepEqual(request, {...b, exchangeId: recoveryGrant});
+        nativeRetry = true;
+        return history === 'lost' ? undefined : recoveryAnswer(request, 'OCCUPIED_DIFFERENT');
+      }
+      assert.equal(request.kind, 'STATUS');
+      assert.equal(Object.hasOwn(request, 'payload'), false);
+      if (requests.length === 4) {
+        return recoveryAnswer(request, 'VERIFIED_EMPTY_NOT_COMMITTED', {retryExchangeId: recoveryGrant});
+      }
+      assert.equal(recovering, true);
+      recoveryStarted.resolve(request);
+      return response.promise;
+    } catch (error) {
+      // The real broker converts transport failures to uncertainty. Preserve
+      // any fixture assertion separately so that it cannot produce a false pass.
+      faults.push(error);
+      throw error;
+    }
+  }
+  const create = (recordStorage = storage) => createDeliveryBroker({
+    ...recordStorage, mintId: () => recoveryId(++serial), now: () => Date.parse(checkedAt),
+    timeoutMs: 30000, checkCapture: (capture, signal) => captureIsCurrent(api, capture, signal, hasFirefoxTransfer),
+    checkStatusPermission: () => hasFirefoxTransfer(api), sendNative: nativeReply,
+  });
+  const forward = message => {
+    actions.push(structuredClone(message));
+    return broker(message).then(result => { replies.push({action: message.action, result: structuredClone(result)}); return result; });
+  };
+  const popup = await mountDeliveryPopup(t, {
+    configureApi(value) {
+      api = value;
+      api.windows.get = async id => ({id, focused: true});
+      broker = create();
+    },
+    load: () => forward({channel: 'listing-delivery', action: 'load'}),
+    send: forward, check: forward, retry: forward,
+  }, {firefoxPermission: {
+    async getAll() { return allowed ? firefoxGrants : {permissions: [], data_collection: []}; },
+    async request() { assert.fail('Unexpected permission request'); },
+    onRemoved: removed, onAdded: added,
+  }});
+  t.after(() => { response.resolve(null); assert.deepEqual(faults, []); });
+  const get = name => popup.elements.get(name);
+  // Retain the actual separate previous-receipt paragraph in the test document.
+  const earlier = get('earlier-receipt');
+  earlier.textContent = 'An earlier send reached Kareero on this device.';
+  get('delivery').append(earlier);
+  popup.doc.documentElement.clientHeight = 600;
+  const check = get('check'), retry = get('retry'), result = get('delivery-message');
+  get('send').focus(); await popup.press('send'); popup.reveal();
+  await popup.press('check');
+  assert.equal(get('send').hidden, true, 'A is still the current reviewed capture');
+  const storageA = structuredClone(stored);
+  assert.deepEqual(storageA.receipt, {commitReceiptId: earlierReceipt, committedExchangeId: a.exchangeId});
+  popup.setListing(recoveryListing);
+  popup.setDocument('document-b');
+  popup.events.updated.emit(tab.id, {status: 'loading'});
+  get('read').focus(); await popup.press('read'); popup.reveal();
+  assert.equal(get('send').hidden, false);
+  get('send').focus(); await popup.press('send'); popup.reveal();
+  assert.equal(get('role').textContent, recoveryListing.title);
+  assert.equal(get('company').textContent, recoveryListing.employer);
+  const aReceipt = {
+    operationId: a.operationId, payloadSha256: a.payloadSha256, ...storageA.receipt,
+  };
+  assert.deepEqual(stored.priorReceipt, aReceipt);
+  assert.equal(stored.receipt, null);
+  assert.equal(stored.attemptExchangeId, b.exchangeId);
+  assert.equal(earlier.hidden, false);
+  await popup.press('check'); popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.equal(retry.hidden, false);
+  popup.tab(); popup.reveal();
+  assert.equal(popup.doc.activeElement, retry);
+  const authorized = structuredClone(stored);
+  assert.deepEqual(requests.map(({kind, operationId}) => [kind, operationId]), [
+    ['SUBMIT', a.operationId], ['STATUS', a.operationId], ['SUBMIT', b.operationId], ['STATUS', b.operationId],
+  ]);
+  assert.equal(authorized.payloadSha256, await listingDigest(canonicalListing(actions.find(
+    message => message.action === 'send' && message.operationToken === b.operationId).capture.observation).bytes));
+
+  if (history === 'missing') broker = create();
+  const writesBeforeRetry = writes.length;
+  await popup.press('retry'); popup.reveal();
+  assert.equal(popup.doc.activeElement, check);
+  assert.equal(check.getAttribute('aria-label'), 'Check review status');
+  assert.equal(check.getAttribute('aria-disabled'), 'false');
+  assert.equal(retry.hidden, true);
+  assert.equal(get('send').hidden, true);
+  assert.equal(earlier.hidden, false);
+  assert.match(result.textContent, history === 'occupied' ? /A listing was waiting/ : /Couldn’t confirm this send/);
+  assert.doesNotMatch(result.textContent, /This send reached Kareero/);
+  assert.equal(requests.length, history === 'missing' ? 4 : 5);
+  assert.equal(actions.at(-1).action, 'retry');
+  assert.equal(actions.at(-1).retryToken, recoveryGrant);
+  assert.deepEqual(actions.at(-1).capture, actions.find(message =>
+    message.action === 'send' && message.operationToken === b.operationId).capture);
+  if (history === 'missing') {
+    assert.equal(writes.length, writesBeforeRetry);
+    assert.deepEqual(stored, authorized);
+  } else {
+    assert.equal(stored.attemptExchangeId, recoveryGrant);
+    assert.deepEqual(stored.priorReceipt, aReceipt);
+    assert.equal(stored.receipt, null);
+  }
+  containsAction(check, get('delivery-status'), 389);
+
+  const begin = async () => {
+    recovering = true;
+    const completion = popup.press('check');
+    const request = await Promise.race([recoveryStarted.promise, completion.then(() => assert.fail('The explicit Check sent no STATUS'))]);
+    return {completion, request};
+  };
+  const settle = (request, edit) => {
+    const reply = history === 'lost' ? recoveryAnswer(request, 'RECORDED_FOR_THIS_SEND', {
+      currentSlot: {state: 'MATCHING_CURRENT', checkedAt}, commitReceiptId: recoveredReceipt,
+      committedExchangeId: recoveryGrant,
+    }) : history === 'occupied' ? recoveryAnswer(request, 'OCCUPIED_DIFFERENT', {currentSlot: recoveryOther})
+      : recoveryAnswer(request, 'VERIFIED_EMPTY_NOT_COMMITTED', {retryExchangeId: replacementGrant});
+    response.resolve(edit ? edit(reply) : reply);
+  };
+  return {popup, get, check, retry, result, earlier, requests, actions, replies, writes, a, b, authorized, aReceipt,
+    begin, settle, snapshot: () => structuredClone(stored),
+    loadFreshBroker: () => create()({channel: 'listing-delivery', action: 'load'}),
+    loadSeparateProfile: () => create({readRecord: async () => null,
+      writeRecord: async () => assert.fail('A metadata load must not write')})({channel: 'listing-delivery', action: 'load'}),
+    revoke() { allowed = false; removed.emit(firefoxGrants); },
+    regrant() { allowed = true; added.emit(firefoxGrants); },
+  };
+}
+
+test('Firefox Check after Retry preserves the shared previous receipt and exact second operation', async t => {
+  for (const history of ['missing', 'lost', 'occupied']) await t.test(history, async subtest => {
+    const f = await mountRetryRecoveryHistory(subtest, history);
+    const {popup, check, retry, result, earlier, requests, actions, replies, writes, b} = f;
+    const storedBefore = f.snapshot(), writesBefore = writes.length;
+    const count = requests.length, notices = [], arrivals = [];
+    popup.doc.ariaNotify = text => notices.push(text);
+    popup.doc.addEventListener('focusin', () => arrivals.push(popup.doc.activeElement));
+    const {completion, request} = await f.begin();
+    assert.equal(result.textContent, 'Checking review status…');
+    assert.equal(retry.hidden, true);
+    assert.deepEqual(request, {version: 1, kind: 'STATUS', exchangeId: request.exchangeId,
+      operationId: b.operationId, payloadSha256: b.payloadSha256});
+    assert.notEqual(request.exchangeId, recoveryGrant);
+    assert.equal(requests.length, count + 1);
+    assert.deepEqual(f.snapshot(), storedBefore);
+    f.settle(request); await completion; popup.reveal();
+    const expected = {
+      missing: 'This send was not recorded and no listing was waiting at the last check.',
+      lost: 'This send reached Kareero on this device. The listing was waiting at the last check.\nOpen Browser inbox in Kareero.',
+      occupied: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+    }[history];
+    assert.equal(result.textContent, expected);
+    assert.deepEqual(notices, [expected]);
+    assert.deepEqual(arrivals, []);
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(earlier.hidden, false);
+    assert.equal(retry.hidden, history !== 'missing');
+    if (history === 'missing') assert.equal(popup.nextTabTarget(), retry);
+    else assert.equal(popup.nextTabTarget()?.textContent, 'Pair with the desktop');
+    assert.equal(check.getAttribute('aria-label'), 'Check review status');
+    assert.equal(replies.at(-1).action, 'check');
+    assert.equal(replies.at(-1).result.operationToken, b.operationId);
+    assert.equal(replies.at(-1).result.retryToken, history === 'missing' ? replacementGrant : null);
+    assert.equal(requests.length, count + 1);
+    assert.deepEqual(actions.filter(message => message.action === 'check').map(message => message.operationToken),
+      [f.a.operationId, b.operationId, b.operationId]);
+    const after = f.snapshot();
+    assert.deepEqual(after, history === 'lost' ? {...storedBefore,
+      receipt: {commitReceiptId: recoveredReceipt, committedExchangeId: recoveryGrant}} : storedBefore);
+    assert.equal(writes.length, writesBefore + (history === 'lost' ? 1 : 0));
+    const messageWrites = result.writes;
+    popup.controller.refreshPermission(false); popup.reveal();
+    assert.equal(result.writes, messageWrites);
+    assert.equal(retry.hidden, history !== 'missing');
+    assert.deepEqual(notices, [expected]);
+    popup.tab('backward'); popup.tab(); popup.reveal();
+    assert.equal(popup.doc.activeElement, check);
+    assert.match(check.getAttribute('aria-describedby'), /delivery-message/);
+    const fresh = await f.loadFreshBroker();
+    assert.equal(fresh.operationToken, b.operationId);
+    assert.equal(fresh.priorReceived, true);
+    assert.equal(fresh.received, history === 'lost');
+    assert.equal(fresh.canRetry, false);
+    assert.equal(fresh.retryToken, null);
+    const separate = await f.loadSeparateProfile();
+    assert.equal(separate.outcome, 'EMPTY');
+    assert.equal(separate.priorReceived, false);
+    assert.equal(separate.received, false);
+    assert.equal(requests.length, count + 1);
+    assert.deepEqual(f.snapshot(), after);
+  });
+});
+
+
+test('a late or crossed Check after unconfirmed Retry cannot renew the old Firefox action', async t => {
+  for (const change of ['new preview', 'permission loss', 'timeout', 'closed popup', 'crossed receipt']) await t.test(change, async subtest => {
+    const f = await mountRetryRecoveryHistory(subtest);
+    const {popup, check, retry, result, earlier, requests, get} = f;
+    const count = requests.length, before = f.snapshot(), notices = [];
+    popup.doc.ariaNotify = text => notices.push(text);
+    if (change === 'timeout') subtest.mock.timers.enable({apis: ['setTimeout']});
+    const {completion, request} = await f.begin();
+    if (change === 'new preview') {
+      popup.setTitle('New synthetic preview');
+      popup.setDocument('document-c');
+      popup.events.updated.emit(tab.id, {status: 'loading'});
+      get('read').focus(); await popup.press('read'); popup.reveal();
+    } else if (change === 'permission loss') {
+      f.revoke(); await flush(); popup.reveal();
+      f.regrant(); await flush(); popup.reveal();
+    } else if (change === 'timeout') {
+      subtest.mock.timers.tick(8000);
+      await completion; popup.reveal();
+      assert.match(result.textContent, /Couldn’t confirm this send/);
+    } else if (change === 'closed popup') {
+      popup.view.dispatchEvent(new Event('pagehide'));
+    }
+    const position = popup.doc.activeElement, text = result.textContent, written = result.writes;
+    f.settle(request, change === 'crossed receipt' ? () => recoveryAnswer(request, 'RECORDED_FOR_THIS_SEND', {
+      commitReceiptId: earlierReceipt, committedExchangeId: f.a.exchangeId,
+    }) : undefined);
+    await completion; await flush(); popup.reveal();
+    assert.equal(retry.hidden, true);
+    assert.equal(popup.doc.activeElement, position);
+    assert.equal(earlier.hidden, false);
+    if (['timeout', 'closed popup'].includes(change)) {
+      assert.equal(result.textContent, text);
+      assert.equal(result.writes, written);
+    } else if (change === 'new preview') {
+      assert.equal(get('role').textContent, 'New synthetic preview');
+      assert.equal(get('read'), position);
+      assert.doesNotMatch(result.textContent, /no listing was waiting at the last check/);
+    } else if (change === 'crossed receipt') {
+      assert.equal(position, check);
+      assert.match(result.textContent, /Couldn’t confirm this send/);
+      assert.doesNotMatch(result.textContent, /This send reached Kareero/);
+    }
+    assert.equal(requests.length, count + 1);
+    assert.equal(requests.at(-1).kind, 'STATUS');
+    assert.deepEqual(f.snapshot(), before);
+  });
+});
+
+test('Firefox permission denial before a recovery Check sends no status or listing', async t => {
+  const f = await mountRetryRecoveryHistory(t);
+  const {popup, requests, actions, retry} = f;
+  const before = f.snapshot(), requestCount = requests.length, actionCount = actions.length;
+  f.revoke(); await flush(); popup.reveal();
+  await popup.press('check');
+  f.regrant(); await flush(); popup.reveal();
+  assert.equal(retry.hidden, true);
+  assert.equal(requests.length, requestCount);
+  assert.equal(actions.length, actionCount);
+  assert.deepEqual(f.snapshot(), before);
 });
