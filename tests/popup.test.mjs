@@ -729,6 +729,10 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   if (readInitially) await controller.read();
   const press = id => elements.get(id).listeners.get('click')({isTrusted: true});
   const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
+  doc.querySelectorAll = selector => {
+    assert.equal(selector, 'button, summary');
+    return descendants(root).filter(node => ['button', 'summary'].includes(node.tag));
+  };
   const sequential = direction => {
     const order = descendants(root);
     const current = order.indexOf(doc.activeElement);
@@ -741,6 +745,15 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   return {
     doc, view, boxes, scroll, calls, reads, events, controller, press, elements, root,
     nextTabTarget: sequential,
+    dispatch,
+    travelTo(target, {related = true, trusted = true, nativeScroll} = {}) {
+      const previous = doc.activeElement;
+      dispatch('focusout', {target: previous, relatedTarget: related ? target : null, isTrusted: trusted});
+      if (nativeScroll !== undefined) scroll.scrollTop = nativeScroll;
+      doc.activeElement = target;
+      previous?.listeners?.get('blur')?.();
+      dispatch('focusin', {target, relatedTarget: related ? previous : null, isTrusted: trusted});
+    },
     setTitle(value) { title = value; },
     setListing(value) { ({title, employer, excerpt} = value); },
     tabKey,
@@ -3771,6 +3784,213 @@ test('the smaller visual viewport includes the whole delivery result and its own
   view.visualViewport.dispatchEvent(new Event('resize'));
   popup.reveal();
   assert.equal(scroll.scrollTop, 64);
+});
+
+async function mountEarlierKeyboardReturn(t, {direction = 'forward', firefox = true, holdSettlement = false} = {}) {
+  const held = deferred();
+  t.after(() => held.resolve());
+  const popup = await mountDeliveryPopup(t, {
+    load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true, priorReceived: true}),
+    check: async ({operationToken}) => {
+      assert.equal(operationToken, previousOperation);
+      await held.promise;
+      return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken, received: true, canCheck: true, priorReceived: true});
+    },
+  }, {flow: false, firefoxPermission: firefox ? {
+    async getAll() { return firefoxGrants; },
+    async request() { assert.fail('keyboard travel cannot request permission'); },
+  } : null});
+  const {doc, view, boxes, scroll, elements} = popup;
+  doc.documentElement.clientHeight = view.visualViewport.height = 389;
+  Object.assign(boxes, {check: [357.52, 401.52], 'delivery-status': [240, 351], company: [151, 176], read: [14, 58]});
+  const [read, check, status, company, previous, earlier] = ['read', 'check', 'delivery-status', 'company', 'previous-send', 'earlier-receipt'].map(id => elements.get(id));
+  check.focus();
+  const pending = popup.press('check'); await flush(); popup.reveal();
+  scroll.scrollTop = 132; popup.dispatch('wheel', {isTrusted: true}); view.dispatchEvent(new Event('scroll'));
+  const employerTop = company.getBoundingClientRect().top;
+  const settle = async () => { held.resolve(); await pending; popup.reveal(); };
+  if (!holdSettlement) {
+    await settle();
+    assert.equal(company.getBoundingClientRect().top, employerTop);
+    assert.equal(scroll.scrollTop, 132);
+  }
+  assert.equal(previous.hidden, false);
+  assert.equal(earlier.hidden, false);
+  if (direction === 'forward') {
+    popup.tab('backward');
+    assert.equal(doc.activeElement, read);
+  } else {
+    popup.tab();
+    assert.equal(doc.activeElement.textContent, 'Pair with the desktop');
+  }
+  scroll.scrollTop = 0; view.dispatchEvent(new Event('scroll')); popup.reveal();
+  assert.equal(popup.nextTabTarget(direction), check);
+  const message = elements.get('delivery-message');
+  const release = (properties = {}) => popup.dispatch('keyup', {
+    key: 'Tab', code: 'Tab', location: 0, shiftKey: false, target: check, isTrusted: true, ...properties,
+  });
+  return {popup, doc, view, boxes, scroll, elements, read, check, status, message, release, settle};
+}
+
+const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test('a completed delayed keyboard return reveals the earlier Check only once', async t => {
+  for (const direction of ['forward', 'backward']) await t.test(direction, async subtest => {
+    const {popup, doc, scroll, check, status, message, release} = await mountEarlierKeyboardReturn(subtest, {direction});
+    const text = message.textContent, writes = message.writes;
+    assert.ok(check.getBoundingClientRect().bottom + 5 > 389);
+    const down = popup.tabKey(direction, {code: 'Tab', location: 0});
+    await nextTask();
+    assert.equal(down.defaultPrevented, false);
+    popup.travelTo(check);
+    assert.equal(doc.activeElement, check);
+    check.focus = () => assert.fail('reveal must not assign focus');
+    let position = scroll.scrollTop, adjustments = 0;
+    Object.defineProperty(scroll, 'scrollTop', {get: () => position, set(value) { position = value; adjustments++; }});
+    if (direction === 'backward') popup.dispatch('keyup', {key: 'Shift', code: 'ShiftLeft', target: check, isTrusted: true});
+    release();
+    popup.reveal(); popup.reveal();
+    assert.deepEqual(popup.calls, ['load', 'check']);
+    assert.equal(doc.activeElement, check);
+    assert.equal(scroll.scrollTop, 18);
+    assert.equal(adjustments, 1);
+    containsAction(check, status, 389);
+    assert.equal(message.writes, writes);
+    assert.equal(message.textContent, text);
+  });
+});
+
+test('completed return respects immediate travel, native scroll, fit and the paired Firefox boundary', async t => {
+  for (const route of ['immediate', 'immediate paint first', 'native scroll', 'reverse Shift held', 'already fits', 'button only', 'Chromium']) {
+    await t.test(route, async subtest => {
+      const {popup, doc, view, boxes, scroll, check, status, release, message} = await mountEarlierKeyboardReturn(subtest, {firefox: route !== 'Chromium', direction: route === 'reverse Shift held' ? 'backward' : 'forward'});
+      if (route === 'already fits') boxes.check = [327, 371];
+      if (route === 'button only') boxes['delivery-status'] = [10, 351];
+      const text = message.textContent, writes = message.writes;
+      popup.tabKey(route === 'reverse Shift held' ? 'backward' : 'forward', {code: 'Tab', location: 0});
+      if (!route.startsWith('immediate')) await nextTask();
+      popup.travelTo(check, route === 'native scroll' ? {nativeScroll: 3} : {});
+      if (route === 'native scroll') view.dispatchEvent(new Event('scroll'));
+      check.focus = () => assert.fail('visibility cannot refocus Check');
+      let position = scroll.scrollTop, adjustments = 0;
+      Object.defineProperty(scroll, 'scrollTop', {get: () => position, set(value) { position = value; adjustments++; }});
+      if (route === 'immediate paint first') popup.reveal();
+      release(route === 'reverse Shift held' ? {shiftKey: true} : {});
+      if (route === 'reverse Shift held') popup.dispatch('keyup', {key: 'Shift', target: check, isTrusted: true});
+      popup.reveal(); popup.reveal();
+      const needsReveal = !['already fits', 'Chromium'].includes(route);
+      assert.equal(position, needsReveal ? 18 : 0);
+      assert.equal(adjustments, Number(needsReveal));
+      assert.equal(doc.activeElement, check);
+      assert.equal(message.writes, writes);
+      assert.equal(message.textContent, text);
+      assert.deepEqual(popup.calls, ['load', 'check']);
+      if (route === 'button only') {
+        const box = check.getBoundingClientRect();
+        assert.ok(box.top - 5 >= 0 && box.bottom + 5 <= 389);
+        assert.ok(status.getBoundingClientRect().top < 0, 'give the action priority when the combination cannot fit');
+      } else if (route !== 'Chromium') containsAction(check, status, 389);
+    });
+  }
+});
+
+test('completed return rejects unrelated, canceled and interrupted travel', async t => {
+  const invalid = [
+    'missing release', 'release without travel', 'wrong release target', 'wrong release code', 'unrelated release',
+    'untrusted release', 'canceled release', 'wrong shift release', 'untrusted key', 'modified key', 'composing key', 'repeated key', 'canceled key', 'late canceled key',
+    'unlinked focus', 'untrusted focus', 'programmatic restoration', 'wrong destination', 'focus away and back',
+    'prior selection', 'selection at release', 'selection at paint', 'selection cleared', 'new key', 'key after release', 'new wheel', 'wheel after release', 'new touch',
+    'pointer before arrival', 'pointer after release', 'later scroll', 'return-trip scroll', 'coalesced scroll',
+    'blur', 'hidden', 'hidden at paint', 'hidden ancestor', 'disabled destination', 'detached destination', 'new render', 'disposed',
+  ];
+  for (const route of invalid) await t.test(route, async subtest => {
+    const {popup, doc, view, scroll, elements, read, check, release, message} = await mountEarlierKeyboardReturn(subtest);
+    let selection = true;
+    doc.getSelection = () => ({isCollapsed: selection});
+    const text = message.textContent, writes = message.writes;
+    if (route === 'prior selection') selection = false;
+    const properties = {code: 'Tab', location: 0};
+    if (route === 'untrusted key') properties.isTrusted = false;
+    if (route === 'modified key') properties.ctrlKey = true;
+    if (route === 'composing key') properties.isComposing = true;
+    if (route === 'repeated key') properties.repeat = true;
+    const down = popup.tabKey('forward', properties);
+    if (route === 'canceled key') down.preventDefault();
+    await nextTask();
+    if (route === 'pointer before arrival') popup.dispatch('pointerdown', {isTrusted: true});
+    if (route === 'release without travel') release({target: read});
+    else if (route === 'programmatic restoration') check.focus();
+    else if (route === 'wrong destination') {
+      const pair = doc.querySelectorAll('button, summary').find(node => node.tag === 'summary' && node.textContent === 'Pair with the desktop');
+      assert.ok(pair);
+      popup.travelTo(pair); popup.travelTo(check);
+    } else popup.travelTo(check, {related: route !== 'unlinked focus', trusted: route !== 'untrusted focus'});
+    if (route === 'focus away and back') { popup.travelTo(read); popup.travelTo(check); }
+    if (route === 'prior selection') selection = true;
+    if (route === 'selection at release') selection = false;
+    if (route === 'late canceled key') down.preventDefault();
+    if (route === 'new key') popup.dispatch('keydown', {key: 'ArrowDown', target: check, isTrusted: true});
+    if (route === 'unrelated release') popup.dispatch('keyup', {key: 'Escape', target: check, isTrusted: true});
+    if (route === 'new wheel') popup.dispatch('wheel', {isTrusted: true});
+    if (route === 'new touch') popup.dispatch('touchmove', {isTrusted: true});
+    if (route === 'release without travel') check.focus();
+    check.focus = () => assert.fail('stale travel cannot assign focus');
+    if (route !== 'missing release' && route !== 'release without travel') {
+      const up = release(route === 'wrong release target' ? {target: read} : route === 'wrong release code' ? {code: 'Escape'} :
+        route === 'untrusted release' ? {isTrusted: false} : route === 'wrong shift release' ? {shiftKey: true} : {});
+      if (route === 'canceled release') up.preventDefault();
+    }
+    if (route === 'selection at paint' || route === 'selection cleared') {
+      selection = false;
+      if (route === 'selection cleared') { doc.dispatchEvent(new Event('selectionchange')); selection = true; }
+    }
+    if (route === 'pointer after release') popup.dispatch('pointerdown', {isTrusted: true});
+    if (route === 'key after release') popup.dispatch('keydown', {key: 'ArrowDown', target: check, isTrusted: true});
+    if (route === 'wheel after release') popup.dispatch('wheel', {isTrusted: true});
+    if (route === 'later scroll' || route === 'return-trip scroll') {
+      scroll.scrollTop = 11; view.dispatchEvent(new Event('scroll'));
+      if (route === 'return-trip scroll') { scroll.scrollTop = 0; view.dispatchEvent(new Event('scroll')); }
+    }
+    if (route === 'coalesced scroll') view.dispatchEvent(new Event('scroll'));
+    if (route === 'blur') { doc.focused = false; view.dispatchEvent(new Event('blur')); }
+    if (route === 'hidden') { doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange')); }
+    if (route === 'hidden at paint') doc.hidden = true;
+    if (route === 'hidden ancestor') elements.get('delivery').hidden = true;
+    if (route === 'disabled destination') check.setAttribute('aria-disabled', 'true');
+    if (route === 'detached destination') check.remove();
+    if (route === 'new render') popup.controller.refreshPermission();
+    if (route === 'disposed') view.dispatchEvent(new Event('pagehide'));
+    popup.reveal(); popup.reveal();
+    assert.equal(scroll.scrollTop, route === 'later scroll' ? 11 : 0);
+    assert.equal(doc.activeElement, check);
+    assert.equal(message.textContent, text);
+    assert.equal(message.writes, writes);
+    assert.deepEqual(popup.calls, ['load', 'check']);
+  });
+});
+
+test('a completed return does not capture later presentation or an unfinished earlier Check', async t => {
+  for (const route of ['already settled', 'still checking']) await t.test(route, async subtest => {
+    const {popup, doc, view, boxes, scroll, check, release, settle} = await mountEarlierKeyboardReturn(subtest, {holdSettlement: route === 'still checking'});
+    popup.tabKey('forward', {code: 'Tab', location: 0});
+    await nextTask(); popup.travelTo(check); release(); popup.reveal();
+    assert.equal(scroll.scrollTop, route === 'still checking' ? 0 : 18);
+    const position = scroll.scrollTop;
+    check.focus = () => assert.fail('a later result cannot borrow the completed return');
+    if (route === 'still checking') {
+      assert.equal(check.getAttribute('aria-disabled'), 'true');
+      await settle();
+      assert.equal(check.getAttribute('aria-disabled'), 'false');
+    } else {
+      boxes.check = [439, 483];
+      popup.controller.refreshPermission();
+      view.visualViewport.height = 370; view.visualViewport.dispatchEvent(new Event('resize'));
+    }
+    popup.reveal();
+    assert.equal(scroll.scrollTop, position);
+    assert.equal(doc.activeElement, check);
+    assert.deepEqual(popup.calls, ['load', 'check']);
+  });
 });
 
 test('a screen edge can clip both the visual and layout viewports in a Firefox toolbar', async t => {
