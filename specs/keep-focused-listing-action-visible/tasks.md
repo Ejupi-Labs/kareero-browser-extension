@@ -30,3 +30,9 @@ Follow the phase order. T003 through T005 define the boundaries before productio
 - [ ] T013 [US4] Reproduce the clipped arrival after an intervening task. Keep the earlier result, scroll ownership and true focus travel separate from later operation ownership.
 - [ ] T014 [US4] Correct the single arrival and verify both directions, release, interruption, context changes and unchanged delivery behavior. Covers FR-007.
 - [ ] T015 [US4] Compare actual rendering with the earlier controlled evidence, review the exact packages and repeat the ordinary paired keyboard path with independent appearance and speech checks. Record any unverified sizes and platforms. Covers SC-006.
+
+## Phase 5 · Check after an unconfirmed Retry
+
+- [ ] T016 [US5] Exercise a fresh broker with the original pending operation and no volatile retry choice. Verify one explicit Check, correct status, fresh authority for that preview only, and the prior receipt when it belongs to the same storage history. Covers FR-008–FR-010 and SC-007.
+- [ ] T017 [US5] Isolate a committed retry whose reply was lost and a retry facing an occupied slot. Check exact receipt attribution, no implicit repeat, accessible status, keyboard position and traces. Include negative controls for changed ownership, permission, timeout and late replies. Covers FR-008–FR-010 and SC-007.
+- [ ] T018 [US5] Independently compare controlled results to the [paired desktop exercise](https://github.com/Ejupi-Labs/kareero-harness/issues/41). Record which outcomes were actually observed on installed Firefox. Preserve any open platform or timing gaps.
