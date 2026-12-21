@@ -51,3 +51,9 @@ T001 precedes source work. Complete T002 before baseline comparison and T003–T
 - [ ] T018 [US1] [US2] Verify the [original and changed typography](quickstart.md#compare-the-employer-destination-and-action-text), including a browser-supplied smaller default. Independently review the [scoped treatment](plan.md#match-listing-text-to-the-document-reading-size) and baseline before changing the stylesheet.
 - [ ] T019 [US1] [US2] Reproduce the smaller inherited text, then keep the actual employer, destination, decision and review at the document reading size. Preserve normal-size behavior, existing markup, unrelated styles and all delivery and permission paths.
 - [ ] T020 [US1] [US2] Compare packaged Chromium and Firefox, both palettes, compact focus, native scrolling, live results, accessible reading, unchanged capabilities and the other package variants. Bind the independent code, visual and functional review to the current assembly.
+
+## Prevent a delayed repeat of the changed-page warning
+
+- [ ] T021 [US1] [US2] Review the [single recovery requirement](spec.md#hear-the-recovery-once-including-delayed-description-events) and [focus design](plan.md#prepare-read-before-moving-focus). Reproduce the connected description update with a failing mounted test in `tests/popup.test.mjs`. Keep that test distinct from the installed speech observation.
+- [ ] T022 [US1] [US2] After T021, prepare the owned replacement in `src/popup.mjs` and verify the keyboard, reading position, selection, permission, delivery and unrelated-owner controls. FR-003 through FR-005, SC-002 and SC-003.
+- [ ] T023 [US1] [US2] Compare the actual packaged transition [through the last spoken answer](quickstart.md#separate-focus-speech-from-a-queued-description-change). Repeat the affected T017 checks on that assembly. Obtain independent functional, visual and hearing review before acceptance.

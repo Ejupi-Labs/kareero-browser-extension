@@ -80,6 +80,12 @@ A reader who refreshes a vacancy while reviewing Send needs to know why that act
 - If the user or browser has moved elsewhere, respect the new position. Preserve surviving choices, reading position and selection. Do not recover focus from a different window, tab surface, prompt or hidden popup. Never erase an earlier receipt or take its Check or Retry action away to simplify feedback.
 - Measure one product announcement per change under FR-005. Listen through the following document load and uninterrupted reader traversal. Separately report repeated speech caused by an independent browser document read, the exact message heard on deliberate return and any clipped interval. A focus event, a computed description or a truncated recording cannot prove the listening outcome. Keep any unexplained duplicate or missed answer open.
 
+### Hear the recovery once, including delayed description events
+
+When Firefox returns focus from the disappearing Send to **Read this listing**, the first presentation must name the action and convey the current local permission and the whole visible recovery instruction. A second reading of the warning from a queued description event on that button fails FR-005, even if an intervening document announcement separates the two readings. Check the actual speech and the event that caused each reading. Report independent document traversal separately.
+
+On a later deliberate visit, hear the full current context once again. Keep one usable Read in its original tab position. A genuine permission change must retire the old answer. Another notification for the same document change must leave focus, the current text selection and intentional scroll alone. No automatic Read, permission request or delivery follows from this transition.
+
 ## Read the employer and the main action together
 
 When reviewing a listing in the toolbar, a person can compare its employer with the job title and see what the primary action will do. In particular, the employer, local destination, main action and review text must stay legible together when a browser supplies a smaller body font to its extensions. Do not rely on the reader guessing the employer from the URL or inferring the destination from the button.
