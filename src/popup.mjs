@@ -1010,7 +1010,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     if (scope && state !== 'reading') scope.hidden = state !== 'initial';
-    const permission = consent?.description();
+    let permission = consent?.description();
     const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
     const changedSend = changedWarning && consent && firefoxFeedback && layoutChange === 'document-change' &&
       state === 'changed' && consent.allowed() && !delivery.visible && !delivery.earlierReceipt &&
@@ -1089,8 +1089,31 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
-    const next = presentation?.replacement(deliveryFocus, sectionHidden);
-    if (changedSend) updateReadFeedback(next);
+    let next = presentation?.replacement(deliveryFocus, sectionHidden);
+    const ownsChangedRead = () => {
+      const grant = consent?.description();
+      return consent?.allowed() && grant?.state === 'allowed' && grant.id === permission?.id &&
+        !doc.hidden && doc.hasFocus?.() !== false && doc.getSelection?.()?.isCollapsed !== false &&
+        (doc.activeElement === send || doc.body && doc.activeElement === doc.body) &&
+        button.isConnected && button.parentNode && !button.hidden && !button.disabled &&
+        !(button.tabIndex < 0) && button.getAttribute('aria-disabled') !== 'true' && !button.closest('[hidden]');
+    };
+    if (changedSend) {
+      if (next === button && !ownsChangedRead()) next = null;
+      permission = consent.description();
+      if (!changedHandoff && next === button) {
+        // Finish the recovery before Firefox can queue a description event on
+        // the connected Read. Preserve the native object and its actual slot,
+        // including text nodes and the hidden permission context.
+        const parent = button.parentNode, sibling = button.nextSibling;
+        button.remove();
+        try {
+          updateReadFeedback(next);
+        } finally {
+          parent.insertBefore(button, sibling);
+        }
+      } else updateReadFeedback(next);
+    }
     const owner = next ?? (doc.hasFocus?.() !== false ? doc.activeElement : null);
     const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
     const cue = 'role company origin read-time destination';
@@ -1149,6 +1172,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
+    if (changedSend && next === button && !ownsChangedRead()) next = null;
     if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange, changedHandoff ? changedWarning : null);
   }};
   controller = createController({api, view, delivery: deliveryClient});

@@ -605,9 +605,23 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
       while (node.parentElement?.children.includes(node)) node = node.parentElement;
       return node === root;
     },
-    get nextElementSibling() {
+    get parentNode() { return this.parentElement ?? null; },
+    get nextSibling() {
       const siblings = this.parentElement?.children;
       return siblings?.[siblings.indexOf(this) + 1] ?? null;
+    },
+    get nextElementSibling() {
+      let sibling = this.nextSibling;
+      while (sibling?.tag === '#text') sibling = sibling.nextSibling;
+      return sibling;
+    },
+    insertBefore(node, sibling) {
+      if (sibling !== null) assert.ok(this.children.includes(sibling));
+      if (node.parentElement) node.remove();
+      const index = sibling === null ? this.children.length : this.children.indexOf(sibling);
+      this.children.splice(index, 0, node);
+      node.parentElement = this;
+      return node;
     },
     remove() {
       const siblings = this.parentElement?.children;
@@ -678,6 +692,7 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     return positions;
   }
   doc.createElement = tag => makeNode(tag);
+  doc.createTextNode = text => Object.assign(makeNode('#text'), {text});
   for (const id of ['read', 'status', 'preview', 'title', 'employer', 'source', 'url', 'time', 'excerpt', 'delivery', 'delivery-status', 'send', 'check', 'retry']) {
     const tag = ['read', 'send', 'check', 'retry'].includes(id) ? 'button' : id === 'delivery-status' ? 'div' : id === 'status' ? 'p' : 'section';
     elements.set(id, makeNode(tag, id));
@@ -4122,6 +4137,247 @@ for (const browser of ['Firefox', 'Chromium']) {
     assert.deepEqual(popup.calls, ['load', 'send', 'check']);
   });
 }
+
+test('a paired Firefox replacement prepares the complete Read context while detached', async t => {
+  const warningText = 'The page changed. Open the listing you want and read it again.';
+  const answerText = 'Local delivery is allowed.';
+  for (const route of ['direct Send ownership', 'body fallback']) await t.test(route, async subtest => {
+    let permissionRequests = 0;
+    const popup = await mountDeliveryPopup(subtest, {}, {readInitially: false, firefoxPermission: {
+      async getAll() { return firefoxGrants; },
+      async request() { permissionRequests++; return false; },
+    }});
+    const {elements, doc, root, events} = popup;
+    const [read, send, status, warning, delivery] = ['read', 'send', 'status', 'changed-page-warning', 'delivery']
+      .map(id => elements.get(id));
+    const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
+    const connected = () => descendants(root);
+    const ids = node => (node.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+    await popup.press('read');
+    assert.equal(popup.reads.length, 1);
+    assert.equal(send.closest('[hidden]'), null);
+    assert.equal(send.getAttribute('aria-disabled'), 'false');
+    assert.equal(warning.hidden, true);
+    assert.deepEqual(popup.calls, ['load']);
+    const parent = read.parentElement, listener = read.listeners.get('click');
+    // The invisible feedback element is the real adjacent DOM sibling, not
+    // the next visible or focusable item and not an entry in the mock ID map.
+    const sibling = read.nextElementSibling;
+    assert.equal(sibling.id, 'read-permission-context');
+    assert.equal(sibling.hidden, true);
+    assert.equal(sibling.nextElementSibling, status);
+    const answer = connected().find(node => ids(send).includes(node.id) && node.id.startsWith('local-delivery-answer-'));
+    assert.ok(answer?.isConnected);
+    assert.equal(answer.textContent, answerText);
+    assert.equal(answer.hidden, true);
+    const expectedDescription = [answer.id, warning.id];
+    send.focus();
+    assert.equal(doc.activeElement, send);
+
+    const changes = [], arrivals = [], focusCalls = [];
+    // Observe the actual native object, and the text sources that can alter
+    // its initial or final description. Record membership at the write, not
+    // whether the mock still has an ID for a detached node.
+    for (const node of [warning, status, sibling, answer]) {
+      const descriptor = Object.getOwnPropertyDescriptor(node, 'textContent');
+      Object.defineProperty(node, 'textContent', {...descriptor, set(value) {
+        if (value !== descriptor.get.call(this)) changes.push({kind: 'text', id: this.id, value, connected: read.isConnected});
+        descriptor.set.call(this, value);
+      }});
+    }
+    const setAttribute = read.setAttribute, removeAttribute = read.removeAttribute;
+    read.setAttribute = function (name, value) {
+      if (name === 'aria-describedby' && this.getAttribute(name) !== value) {
+        changes.push({kind: 'relation', value, connected: this.isConnected});
+      }
+      setAttribute.call(this, name, value);
+    };
+    read.removeAttribute = function (name) {
+      if (name === 'aria-describedby' && this.getAttribute(name) !== null) {
+        changes.push({kind: 'relation', value: null, connected: this.isConnected});
+      }
+      removeAttribute.call(this, name);
+    };
+    if (route === 'body fallback') {
+      doc.body = {};
+      let hidden = delivery.hidden;
+      Object.defineProperty(delivery, 'hidden', {get: () => hidden, set(value) {
+        hidden = value;
+        if (value && doc.activeElement === send) doc.activeElement = doc.body;
+      }});
+    }
+    const focus = read.focus;
+    read.focus = function (options) {
+      focusCalls.push({from: doc.activeElement, options});
+      focus.call(this, options);
+    };
+    doc.addEventListener('focusin', event => {
+      const target = event.target;
+      arrivals.push({target, connected: target.isConnected,
+        describedBy: ids(target), description: firefoxActionDescription(root, target),
+        parent: target.parentElement, next: target.nextElementSibling,
+        listener: target.listeners?.get('click'), disabled: target.getAttribute('aria-disabled'),
+        connectedReads: connected().filter(node => node.tag === 'button' && node.id === 'read'),
+        warning: warning.textContent, warningVisible: !warning.closest('[hidden]'),
+        status: status.textContent, hiddenContext: sibling.textContent});
+    });
+
+    events.updated.emit(5, {status: 'loading'});
+    popup.reveal();
+    assert.equal(doc.activeElement, read);
+    assert.equal(arrivals.length, 1, 'one focus arrival for recovery');
+    assert.deepEqual(focusCalls, [{from: route === 'body fallback' ? doc.body : send, options: {preventScroll: true}}]);
+    const [arrival] = arrivals;
+    assert.equal(arrival.target, read);
+    assert.equal(arrival.connected, true);
+    assert.deepEqual(arrival.describedBy, expectedDescription);
+    assert.equal(arrival.description, answerText + ' ' + warningText);
+    assert.equal(arrival.parent, parent);
+    assert.equal(arrival.next, sibling);
+    assert.equal(arrival.listener, listener);
+    assert.equal(arrival.disabled, 'false');
+    assert.deepEqual(arrival.connectedReads, [read]);
+    assert.equal(arrival.warning, warningText);
+    assert.equal(arrival.warningVisible, true);
+    assert.equal(arrival.status, '');
+    assert.equal(arrival.hiddenContext, '');
+    assert.equal(read.parentElement, parent);
+    assert.equal(read.nextElementSibling, sibling);
+    assert.equal(parent.children[parent.children.indexOf(read) - 1], warning);
+    assert.equal(read.listeners.get('click'), listener);
+    assert.equal(read.closest('[hidden]'), null);
+    assert.deepEqual(connected().filter(node => node.id === 'read'), [read]);
+    assert.deepEqual(connected().filter(node => node.text === warningText), [warning]);
+    assert.equal(warning.getAttribute('role'), null);
+    assert.equal(warning.getAttribute('aria-live'), null);
+    assert.equal(send.closest('[hidden]') !== null, true);
+    assert.equal(elements.get('preview').hidden, true);
+    assert.equal(permissionRequests, 0);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+    // Require a genuine observed change before testing its connectivity. The
+    // unchanged application already supplies the complete answer at focus;
+    // its failure is that it writes the new context while Read is connected.
+    assert.ok(changes.some(change => change.kind === 'relation' && change.value === expectedDescription.join(' ')));
+    assert.ok(changes.some(change => change.kind === 'text' && change.id === warning.id && change.value === warningText));
+    assert.deepEqual(changes.filter(change => change.connected), [],
+      'Read context changes must not target a connected native Read before focus');
+  });
+});
+
+test('changed-page Read retains its exact native slot through preparation and failure', async t => {
+  for (const fails of [false, true]) await t.test(fails ? 'feedback throws' : 'successful preparation', async subtest => {
+    const added = event();
+    const popup = await mountDeliveryPopup(subtest, {}, {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, onAdded: added,
+      async request() { assert.fail('recovering Read cannot request permission'); },
+    }});
+    const {elements, doc, events} = popup;
+    const [read, send, status, warning] = ['read', 'send', 'status', 'changed-page-warning'].map(id => elements.get(id));
+    const parent = read.parentNode, context = read.nextElementSibling, listener = read.listeners.get('click');
+    // Real HTML also has intervening text nodes, which are not element siblings.
+    const whitespace = doc.createTextNode('\n      ');
+    parent.insertBefore(whitespace, context);
+    assert.equal(read.nextSibling, whitespace);
+    assert.equal(read.nextElementSibling, context);
+    let removals = 0;
+    const remove = read.remove;
+    read.remove = function () { removals++; remove.call(this); };
+    send.focus();
+    if (fails) {
+      const text = Object.getOwnPropertyDescriptor(status, 'textContent');
+      Object.defineProperty(status, 'textContent', {...text, set(value) {
+        if (value === '') throw new Error('feedback interrupted');
+        text.set.call(this, value);
+      }});
+      try {
+        assert.throws(() => events.updated.emit(5, {status: 'loading'}), /feedback interrupted/);
+      } finally {
+        Object.defineProperty(status, 'textContent', text);
+      }
+      assert.equal(doc.activeElement, send);
+    } else {
+      events.updated.emit(5, {status: 'loading'});
+      popup.reveal();
+      assert.equal(doc.activeElement, read);
+    }
+    assert.equal(removals, 1);
+    assert.equal(read.isConnected, true);
+    assert.equal(read.parentNode, parent);
+    assert.equal(read.nextSibling, whitespace);
+    assert.equal(read.nextElementSibling, context);
+    assert.equal(read.listeners.get('click'), listener);
+    assert.deepEqual(popup.calls, ['load']);
+    assert.equal(popup.reads.length, 1);
+    if (fails) return;
+    const writes = warning.writes, description = read.getAttribute('aria-describedby');
+    events.updated.emit(5, {status: 'loading'});
+    popup.reveal();
+    assert.equal(read.getAttribute('aria-describedby'), description);
+    assert.equal(doc.activeElement, read);
+    assert.equal(warning.writes, writes);
+    // Refresh retires the old grant. Attach its replacement only on a
+    // deliberate return so the focused warning does not play again.
+    const answer = 'Local delivery is allowed. ' + warning.textContent;
+    assert.equal(firefoxActionDescription(popup.root, read), answer);
+    added.emit(); await flush(); popup.reveal();
+    assert.equal(doc.activeElement, read);
+    assert.equal(read.getAttribute('aria-describedby'), warning.id);
+    assert.equal(firefoxActionDescription(popup.root, read), warning.textContent);
+    assert.equal(warning.writes, writes);
+    popup.tab();
+    assert.notEqual(doc.activeElement, read);
+    popup.tab('backward');
+    assert.equal(doc.activeElement, read);
+    assert.notEqual(read.getAttribute('aria-describedby'), description);
+    assert.equal(firefoxActionDescription(popup.root, read), answer);
+    assert.equal(removals, 1);
+    assert.equal(warning.writes, writes);
+    assert.equal(read.nextSibling, whitespace);
+    popup.setTitle('Revised synthetic source');
+    await popup.press('read');
+    assert.equal(popup.reads.length, 2);
+    assert.equal(warning.hidden, true);
+    assert.equal(read.listeners.get('click'), listener);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('changed-page Read preparation rechecks ownership, selection and destination after the old Send hides', async t => {
+  for (const change of ['another focus', 'selection', 'inactive', 'hidden', 'unavailable Read']) await t.test(change, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {}, {firefoxPermission: {
+      async getAll() { return firefoxGrants; }, async request() { assert.fail('recovering Read cannot request permission'); },
+    }});
+    const {elements, doc, root, events} = popup;
+    const [read, send, delivery, status, warning] = ['read', 'send', 'delivery', 'status', 'changed-page-warning'].map(id => elements.get(id));
+    const pair = root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    let removals = 0, selected = false;
+    doc.getSelection = () => ({isCollapsed: !selected});
+    const remove = read.remove;
+    read.remove = function () { removals++; remove.call(this); };
+    send.focus();
+    let hidden = delivery.hidden;
+    Object.defineProperty(delivery, 'hidden', {get: () => hidden, set(value) {
+      hidden = value;
+      if (!value) return;
+      if (change === 'another focus') pair.focus();
+      else if (change === 'selection') selected = true;
+      else if (change === 'inactive') doc.focused = false;
+      else if (change === 'hidden') doc.hidden = true;
+      else read.disabled = true;
+    }});
+    events.updated.emit(5, {status: 'loading'});
+    popup.reveal();
+    assert.equal(removals, 0);
+    assert.equal(doc.activeElement, change === 'another focus' ? pair : send);
+    assert.equal(warning.hidden, true);
+    assert.equal(status.textContent, 'The page changed. Open the listing you want and read it again.');
+    assert.equal(read.isConnected, true);
+    if (change === 'selection') assert.equal(doc.getSelection().isCollapsed, false);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
 
 test('a paired Firefox page replacement explains the focused Send handoff once before Read', async t => {
   const removed = event(), added = event();
