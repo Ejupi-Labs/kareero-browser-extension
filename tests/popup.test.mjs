@@ -4996,6 +4996,353 @@ test('an unidentified reverse key cannot authorize the narrow changed-page warni
   assert.deepEqual(popup.calls, ['load']);
 });
 
+// The browser supplies the default summary activation, its trusted click and
+// subsequent toggle notice. Neither the mounted product nor the fixture asks
+// the summary to take focus again.
+function nativeNodeEvent(popup, target, type, properties = {}) {
+  const notice = popup.dispatch(type, {target, isTrusted: true, ...properties});
+  const listener = target.listeners.get(type);
+  if (listener) {
+    Object.defineProperty(notice, 'currentTarget', {value: target});
+    listener.call(target, notice);
+  }
+  return notice;
+}
+
+function keyboardHelp(popup, pair, key, {cancel = false, contract = () => {}} = {}) {
+  const details = pair.parentElement;
+  const old = details.open;
+  const properties = {key, code: key === ' ' ? 'Space' : 'Enter', location: 0,
+    repeat: false, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false};
+  assert.equal(popup.doc.activeElement, pair);
+  const press = nativeNodeEvent(popup, pair, 'keydown', properties);
+  if (cancel) press.preventDefault();
+  const activate = () => {
+    if (!nativeNodeEvent(popup, pair, 'click', {detail: 0, button: 0}).defaultPrevented) {
+      details.open = !old;
+      contract();
+    }
+  };
+  if (key === 'Enter' && !press.defaultPrevented) activate();
+  const release = nativeNodeEvent(popup, pair, 'keyup', properties);
+  if (key === ' ' && !press.defaultPrevented && !release.defaultPrevented) activate();
+  if (details.open !== old) {
+    nativeNodeEvent(popup, details, 'toggle', {oldState: old ? 'open' : 'closed', newState: details.open ? 'open' : 'closed'});
+  }
+}
+
+async function narrowChangedReturn(t, {fractional = false, fitting = false, permission = {}} = {}) {
+  const fixture = await mountCurrentDecision(t, {permission});
+  const {popup, doc, view, scroll, read, send, destination, statement, warning, pair, box} = fixture;
+  doc.documentElement.clientWidth = 320;
+  pair.parentElement.open = false;
+  box(destination, 460, 540); box(statement, 545, 585); box(send, 716, 760);
+  read.focus(); startTab(popup); popup.travelTo(send, {nativeScroll: 529});
+  view.dispatchEvent(new Event('scroll')); releaseTab(popup, send); popup.reveal();
+  assert.equal(scroll.scrollTop, 460);
+  containsAction(send, destination, 389);
+  box(warning, 97.25, 235); box(read, 244, 307); box(statement, 318, 406.625);
+  box(pair, fitting ? 415 : 416, fitting ? 480 : fractional ? 502.09375 : 502);
+  popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(scroll.scrollTop, 97);
+  containsAction(read, warning, 389); containsAction(read, statement, 389);
+  assert.equal(firefoxActionDescription(popup.root, read), 'Local delivery is allowed. ' + warning.textContent);
+  read.focus = () => assert.fail('native travel requires no second Read focus');
+  pair.focus = () => assert.fail('native travel requires no second summary focus');
+  assert.equal(popup.nextTabTarget(), pair);
+  startTab(popup); popup.travelTo(pair, {nativeScroll: fitting ? 97 : 118});
+  view.dispatchEvent(new Event('scroll')); releaseTab(popup, pair); popup.reveal();
+  assert.equal(doc.activeElement, pair);
+  return fixture;
+}
+
+test('a fractional last edge of the pairing summary is included on completed forward travel', async t => {
+  const {popup, scroll, pair} = await narrowChangedReturn(t, {fractional: true});
+  assert.equal(scroll.scrollTop, 119, 'outward rounding includes the fractional last edge of the outline');
+  containsAction(pair, pair, 389);
+  popup.reveal(); assert.equal(scroll.scrollTop, 119);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('physical shifted Tab returns from the collapsed pairing summary only with its matching named release', async t => {
+  const routes = ['Shift released first', 'Tab released first after help', 'already fitting group', 'wrong physical code',
+    'wrong location', 'untrusted press', 'modified press', 'composing', 'repeat', 'prevented press', 'unlinked arrival',
+    'untrusted arrival', 'late arrival', 'mismatched release', 'prevented release', 'later key', 'selection then collapse',
+    'independent scroll', 'reopened help', 'lost permission'];
+  for (const route of routes) await t.test(route, async subtest => {
+    const removed = event();
+    let grants = firefoxGrants;
+    const fitting = route === 'already fitting group';
+    const {popup, doc, view, scroll, read, warning, pair, statement} = await narrowChangedReturn(subtest, {fitting, permission: {
+      onRemoved: removed, async getAll() { return grants; },
+    }});
+    assert.equal(scroll.scrollTop, fitting ? 97 : 118);
+    containsAction(pair, pair, 389);
+    if (route === 'Tab released first after help') {
+      keyboardHelp(popup, pair, 'Enter'); popup.reveal();
+      assert.equal(pair.parentElement.open, true);
+      scroll.scrollTop = 119; view.dispatchEvent(new Event('scroll')); popup.reveal();
+      keyboardHelp(popup, pair, ' '); popup.reveal();
+      assert.equal(pair.parentElement.open, false);
+      assert.equal(scroll.scrollTop, 119, 'a fitting keyboard collapse keeps the position after help');
+    }
+    const initial = scroll.scrollTop;
+    assert.equal(popup.nextTabTarget('backward'), read);
+    popup.dispatch('keydown', {key: 'Shift', code: 'ShiftLeft', location: 1, shiftKey: true, target: pair, isTrusted: true});
+    const location = route === 'wrong location' ? 1 : 0;
+    const press = popup.tabKey('backward', {key: 'Unidentified', code: route === 'wrong physical code' ? 'KeyT' : 'Tab',
+      location, repeat: route === 'repeat', isTrusted: route !== 'untrusted press',
+      altKey: route === 'modified press', ctrlKey: false, metaKey: false, isComposing: route === 'composing'});
+    if (route === 'prevented press') press.preventDefault();
+    popup.reveal();
+    assert.equal(scroll.scrollTop, initial, 'the physical press alone must never move the warning');
+    if (route === 'late arrival') await nextTask();
+    popup.travelTo(read, {related: route !== 'unlinked arrival', trusted: route !== 'untrusted arrival'});
+    if (route === 'Shift released first') {
+      popup.reveal();
+      assert.equal(scroll.scrollTop, initial, 'reciprocal arrival still needs its matching release');
+    }
+    const shiftUp = () => popup.dispatch('keyup', {key: 'Shift', code: 'ShiftLeft', location: 1,
+      shiftKey: false, target: read, isTrusted: true});
+    if (route !== 'Tab released first after help') shiftUp();
+    const release = releaseTab(popup, read, route === 'Tab released first after help', {
+      location: route === 'mismatched release' ? 2 : location,
+    });
+    if (route === 'Tab released first after help') shiftUp();
+    if (route === 'prevented release') release.preventDefault();
+    if (route === 'later key') popup.dispatch('keydown', {key: 'PageDown', code: 'PageDown', target: read, isTrusted: true});
+    if (route === 'selection then collapse') {
+      doc.getSelection = () => ({isCollapsed: false}); doc.dispatchEvent(new Event('selectionchange'));
+      doc.getSelection = () => ({isCollapsed: true}); doc.dispatchEvent(new Event('selectionchange'));
+    }
+    if (route === 'independent scroll') { scroll.scrollTop += 12; view.dispatchEvent(new Event('scroll')); }
+    if (route === 'reopened help') {
+      pair.parentElement.open = true;
+      nativeNodeEvent(popup, pair.parentElement, 'toggle', {oldState: 'closed', newState: 'open'});
+    }
+    if (route === 'lost permission') { grants = {permissions: [], data_collection: []}; removed.emit(); await flush(); }
+    const beforePaint = scroll.scrollTop;
+    popup.reveal();
+    const completed = route === 'Shift released first' || route === 'Tab released first after help' || fitting;
+    if (completed) {
+      assert.equal(scroll.scrollTop, 97, 'the completed native reverse journey restores only the clipped warning group');
+      containsAction(read, warning, 389); containsAction(read, statement, 389);
+      assert.equal(firefoxActionDescription(popup.root, read), 'Local delivery is allowed. ' + warning.textContent);
+    } else assert.equal(scroll.scrollTop, beforePaint, 'an unidentified or interrupted journey confers no reveal authority');
+    const settled = scroll.scrollTop;
+    popup.reveal(); assert.equal(scroll.scrollTop, settled);
+    assert.equal(doc.activeElement, read);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('a forward physical unidentified Tab cannot reveal the ordinary Send context', async t => {
+  const {popup, doc, view, scroll, read, send, destination, statement, box} = await mountCurrentDecision(t);
+  box(destination, 460, 540); box(statement, 545, 585); box(send, 716, 760);
+  read.focus();
+  popup.tabKey('forward', {key: 'Unidentified', code: 'Tab', location: 0});
+  popup.travelTo(send, {nativeScroll: 529}); view.dispatchEvent(new Event('scroll'));
+  releaseTab(popup, send); popup.reveal();
+  assert.equal(doc.activeElement, send);
+  assert.equal(scroll.scrollTop, 529);
+  assert.ok(destination.getBoundingClientRect().top < 0);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('the unidentified reverse journey before a changed-page recovery cannot reveal other Read context', async t => {
+  const {popup, doc, view, scroll, read, pair, warning, statement, box} = await mountCurrentDecision(t);
+  box(read, 240, 300); box(statement, 100, 150); box(pair, 455, 515);
+  pair.parentElement.open = false;
+  read.focus(); startTab(popup); popup.travelTo(pair, {nativeScroll: 131});
+  view.dispatchEvent(new Event('scroll')); releaseTab(popup, pair); popup.reveal();
+  assert.equal(scroll.scrollTop, 131);
+  assert.equal(popup.nextTabTarget('backward'), read);
+  popup.tabKey('backward', {key: 'Unidentified', code: 'Tab', location: 0});
+  popup.travelTo(read); releaseTab(popup, read, true); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(scroll.scrollTop, 131);
+  assert.ok(statement.getBoundingClientRect().top < 0);
+  assert.equal(warning.hidden, true);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
+test('a real keyboard collapse reveals only its still focused summary after scrolling open help before Read', async t => {
+  for (const route of ['Enter opens, Space closes', 'Space opens, Enter closes', 'already fits', 'prevented close',
+    'scripted close', 'reopened', 'later wheel and scroll', 'selection then collapse', 'focus and back']) await t.test(route, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {}, {readInitially: false, flow: false, firefoxPermission: {
+      async getAll() { return firefoxGrants; }, async request() { assert.fail('reading help cannot request permission'); },
+    }});
+    const {doc, view, scroll, elements} = popup;
+    doc.documentElement.clientWidth = 352;
+    doc.documentElement.clientHeight = view.visualViewport.height = 389;
+    const read = elements.get('read');
+    const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+    const details = pair.parentElement;
+    details.open = false;
+    Object.defineProperty(scroll, 'scrollHeight', {get: () => details.open ? 1370 : 1024});
+    scroll.clientHeight = 389;
+    documentBox(read, scroll, 165, 225);
+    documentBox(pair, scroll, 423.6875, 510.15625);
+    read.focus();
+    assert.equal(popup.nextTabTarget(), pair);
+    startTab(popup); popup.travelTo(pair, {nativeScroll: 128}); view.dispatchEvent(new Event('scroll'));
+    releaseTab(popup, pair); popup.reveal();
+    assert.equal(doc.activeElement, pair);
+    assert.equal(scroll.scrollTop, 128);
+    containsAction(pair, pair, 389);
+    pair.focus = () => assert.fail('closing details retains the existing summary focus');
+    const spaceFirst = route === 'Space opens, Enter closes';
+    keyboardHelp(popup, pair, spaceFirst ? ' ' : 'Enter'); popup.reveal();
+    assert.equal(details.open, true);
+    assert.equal(scroll.scrollTop, 128);
+    if (route !== 'already fits') for (const position of [410, 710, 981]) {
+      const pageKey = {key: 'PageDown', code: 'PageDown', location: 0, target: pair, isTrusted: true};
+      popup.dispatch('keydown', pageKey);
+      scroll.scrollTop = position; view.dispatchEvent(new Event('scroll'));
+      popup.dispatch('keyup', pageKey); popup.reveal();
+      assert.equal(scroll.scrollTop, position, 'open help remains normally scrollable');
+      assert.equal(doc.activeElement, pair);
+    }
+    const contract = () => {
+      scroll.scrollTop = Math.min(scroll.scrollTop, scroll.scrollHeight - scroll.clientHeight);
+      view.dispatchEvent(new Event('scroll'));
+    };
+    if (route === 'scripted close') {
+      details.open = false; contract();
+      nativeNodeEvent(popup, details, 'toggle', {oldState: 'open', newState: 'closed'});
+    } else keyboardHelp(popup, pair, spaceFirst ? 'Enter' : ' ', {cancel: route === 'prevented close', contract});
+    assert.equal(details.open, route === 'prevented close');
+    const native = route === 'already fits' ? 128 : route === 'prevented close' ? 981 : 635;
+    assert.equal(scroll.scrollTop, native, 'the real contraction precedes the popup reveal');
+    if (native === 635) assert.ok(pair.getBoundingClientRect().bottom < 0);
+    if (route === 'reopened') keyboardHelp(popup, pair, 'Enter');
+    if (route === 'later wheel and scroll') {
+      popup.dispatch('wheel', {target: details, isTrusted: true}); scroll.scrollTop = 621; view.dispatchEvent(new Event('scroll'));
+    }
+    if (route === 'selection then collapse') {
+      doc.getSelection = () => ({isCollapsed: false}); doc.dispatchEvent(new Event('selectionchange'));
+      doc.getSelection = () => ({isCollapsed: true}); doc.dispatchEvent(new Event('selectionchange'));
+    }
+    if (route === 'focus and back') { popup.travelTo(read); popup.travelTo(pair); }
+    const beforePaint = scroll.scrollTop;
+    popup.reveal();
+    if (route.includes('opens,')) {
+      assert.equal(scroll.scrollTop, 418, 'only reveal the missing top part of the summary and outline');
+      containsAction(pair, pair, 389);
+    } else assert.equal(scroll.scrollTop, beforePaint, 'a fitting, cancelled or superseded collapse never changes a reading position');
+    const settled = scroll.scrollTop;
+    popup.reveal(); assert.equal(scroll.scrollTop, settled);
+    assert.equal(doc.activeElement, pair);
+    assert.equal(elements.get('changed-page-warning').hidden, true);
+    assert.equal(elements.get('preview').hidden, true);
+    assert.equal(popup.reads.length, 0);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+function nativeFreshIdentity(popup, {nativePosition = 0, longSource = false} = {}) {
+  const {elements, scroll} = popup;
+  const panel = elements.get('read-panel'), setAttribute = panel.setAttribute;
+  let published = 0;
+  panel.setAttribute = function (attribute, value) {
+    setAttribute.call(this, attribute, value);
+    if (attribute === 'data-preview' && value === 'true') {
+      published++;
+      for (const [id, top, bottom] of [['read', 95.25, 155.25], ['role', 166, 232], ['company', 241, 290],
+        ['origin', 300, longSource ? 570 : 394.296875]]) documentBox(elements.get(id), scroll, top, bottom);
+      // Publication contracts the header. Observe the actual native offset,
+      // including its delayed notification, rather than adding a second shift.
+      scroll.scrollTop = nativePosition;
+    }
+  };
+  return () => published;
+}
+
+test('the first fresh Chromium Read includes the complete fitting source before any later reading input', async t => {
+  for (const route of ['fractional source edge', 'partial native adjustment', 'native already fits', 'overlong source',
+    'later wheel', 'independent scroll', 'selection then collapse', 'newer key', 'superseded']) await t.test(route, async subtest => {
+    const {popup, doc, view, scroll, read, send, destination, role, company, origin, warning, elements, box} =
+      await mountCurrentDecision(subtest, {firefox: false});
+    doc.documentElement.clientWidth = 320;
+    const status = elements.get('status');
+    const originalSource = origin.textContent;
+    box(destination, 450, 530); box(send, 666, 710);
+    read.focus(); startTab(popup); popup.travelTo(send, {nativeScroll: 484});
+    view.dispatchEvent(new Event('scroll')); releaseTab(popup, send); popup.reveal();
+    assert.equal(scroll.scrollTop, 450);
+    containsAction(send, destination, 389);
+    box(read, 79, 139); box(status, 146, 250);
+    popup.setDocument('document-b');
+    popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
+    assert.equal(doc.activeElement, read);
+    assert.equal(scroll.scrollTop, 74);
+    assert.equal(warning.hidden, true);
+    assert.equal(status.textContent, 'The page changed. Open the listing you want and read it again.');
+    assert.equal(elements.get('preview').hidden, true);
+    read.focus = () => assert.fail('refreshing an explicitly chosen Read needs no second focus');
+    const nativePosition = route === 'native already fits' ? 6 : route === 'partial native adjustment' ? 3 : 0;
+    const published = nativeFreshIdentity(popup, {nativePosition, longSource: route === 'overlong source'});
+    popup.setListing({...observation, title: 'Water Quality Analyst', employer: 'Cedar River Lab', excerpt: 'A new synthetic excerpt.'});
+    await popup.press('read');
+    assert.equal(published(), 1);
+    assert.equal(role.textContent, 'Water Quality Analyst');
+    assert.equal(company.textContent, 'Cedar River Lab');
+    assert.equal(origin.textContent, originalSource);
+    assert.equal(elements.get('preview').hidden, false);
+    assert.equal(scroll.scrollTop, nativePosition);
+    view.dispatchEvent(new Event('scroll'));
+    if (route === 'later wheel') popup.dispatch('wheel', {target: role, isTrusted: true});
+    if (route === 'independent scroll') { scroll.scrollTop = 2; view.dispatchEvent(new Event('scroll')); }
+    if (route === 'selection then collapse') {
+      const selected = {isCollapsed: false, anchorNode: role, anchorOffset: 9, focusNode: role, focusOffset: 1};
+      doc.getSelection = () => selected; doc.dispatchEvent(new Event('selectionchange'));
+      assert.equal(role.textContent.slice(selected.focusOffset, selected.anchorOffset), 'ater Qua');
+      doc.getSelection = () => ({isCollapsed: true}); doc.dispatchEvent(new Event('selectionchange'));
+    }
+    if (route === 'newer key') popup.dispatch('keydown', {key: 'PageDown', code: 'PageDown', target: read, isTrusted: true});
+    if (route === 'superseded') { popup.setDocument('document-c'); popup.events.updated.emit(5, {status: 'loading'}); }
+    const beforePaint = scroll.scrollTop;
+    popup.reveal();
+    if (['fractional source edge', 'partial native adjustment', 'native already fits'].includes(route)) {
+      assert.equal(scroll.scrollTop, 6, 'include the whole source with the smallest outward-rounded residual movement');
+      for (const node of [role, company, origin]) containsAction(read, node, 389);
+    } else if (route === 'overlong source') {
+      assert.equal(scroll.scrollTop, beforePaint, 'an overlong source must not displace a fitting action and role');
+      containsAction(read, role, 389); containsAction(read, company, 389);
+      assert.ok(origin.getBoundingClientRect().bottom > 389);
+    } else assert.equal(scroll.scrollTop, beforePaint, 'later reading input or a replacement document retires the pending reveal');
+    const settled = scroll.scrollTop;
+    view.dispatchEvent(new Event('scroll')); popup.reveal(); assert.equal(scroll.scrollTop, settled);
+    assert.equal(doc.activeElement, read);
+    assert.equal(warning.hidden, true);
+    assert.equal(elements.get('preview').hidden, route === 'superseded');
+    assert.equal(popup.reads.length, 2);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('the first ordinary Chromium Read retains its original action position without a changed-page identity reveal', async t => {
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false, flow: false});
+  const {doc, view, scroll, elements} = popup;
+  doc.documentElement.clientWidth = 320;
+  doc.documentElement.clientHeight = view.visualViewport.height = 389;
+  const read = elements.get('read'), origin = elements.get('origin');
+  read.focus();
+  nativeFreshIdentity(popup);
+  await popup.press('read'); popup.reveal();
+  assert.equal(scroll.scrollTop, 0);
+  containsAction(read, read, 389);
+  assert.ok(origin.getBoundingClientRect().bottom > 389);
+  assert.equal(doc.activeElement, read);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
 // Join the real popup controller and delivery broker through the same mocked
 // Firefox message boundary. Native replies are controlled data, not a native
 // host or an installed Firefox background lifecycle.
