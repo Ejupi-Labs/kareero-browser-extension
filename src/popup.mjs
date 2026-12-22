@@ -387,13 +387,30 @@ function focusBounds(doc, focus, status) {
   return bottom - top <= viewportHeight(doc) ? {top, bottom} : action;
 }
 
-function revealDeliveryResult(doc, focus, status) {
+function includeBounds(doc, bounds, nodes, outlined = null, clearance = 0) {
+  let result = bounds;
+  for (const node of nodes) {
+    if (!node || node.hidden || node.closest?.('[hidden]')) continue;
+    const rect = node.getBoundingClientRect();
+    if (!(rect.bottom > rect.top)) continue;
+    const outline = node === outlined ? Math.max(clearance, outlineExtent(doc, node)) : 0;
+    const combined = {top: Math.min(result.top, rect.top - outline), bottom: Math.max(result.bottom, rect.bottom + outline)};
+    if (combined.bottom - combined.top <= viewportHeight(doc)) result = combined;
+    else break;
+  }
+  return result;
+}
+
+function revealBounds(doc, {top, bottom}) {
   const viewport = viewportHeight(doc);
   const scroller = doc.scrollingElement;
-  if (!viewport || !scroller || !focus.getBoundingClientRect) return;
-  const {top, bottom} = focusBounds(doc, focus, status);
+  if (!viewport || !scroller) return;
   if (top < 0) scroller.scrollTop += Math.floor(top);
   else if (bottom > viewport) scroller.scrollTop += Math.ceil(bottom - viewport);
+}
+
+function revealDeliveryResult(doc, focus, status) {
+  if (focus.getBoundingClientRect) revealBounds(doc, focusBounds(doc, focus, status));
 }
 
 function fitsViewport(doc, bounds) {
@@ -402,9 +419,9 @@ function fitsViewport(doc, bounds) {
 
 // Reading moves the same button into a compact header. The toolbar can grow
 // after that paint, shifting its scroll position even while Read keeps focus.
-function followRead(doc, button, status) {
+function followRead(doc, button, status, replacement) {
   const win = doc.defaultView, scroller = doc.scrollingElement;
-  const owns = () => doc.activeElement === button && doc.hasFocus?.() !== false &&
+  const owns = () => !doc.hidden && doc.activeElement === button && doc.hasFocus?.() !== false &&
     doc.getSelection?.()?.isCollapsed !== false;
   if (!scroller || !win.requestAnimationFrame || !owns()) return null;
   const listeners = new AbortController();
@@ -422,7 +439,11 @@ function followRead(doc, button, status) {
       frame = null;
       if (!owns() || button.hidden || scroller.scrollTop !== top) return cancel();
       const bounds = button.getBoundingClientRect();
-      if (bounds.bottom > bounds.top) revealDeliveryResult(doc, button, feedback);
+      if (bounds.bottom > bounds.top) {
+        const action = focusBounds(doc, button, feedback);
+        const identity = replacement && settled && !feedback ? ['role', 'company', 'origin'].map(id => doc.getElementById(id)) : [];
+        revealBounds(doc, includeBounds(doc, action, identity));
+      }
       top = scroller.scrollTop;
     });
   }
@@ -433,14 +454,20 @@ function followRead(doc, button, status) {
       reveal();
     } else if (scroller.scrollTop !== top) cancel();
   }
-  for (const type of ['keydown', 'pointerdown', 'focusin', 'wheel', 'touchmove']) {
+  for (const type of ['keydown', 'pointerdown', 'focusin', 'wheel', 'touchmove', 'dragstart']) {
     doc.addEventListener(type, cancel, {capture: true, passive: true, signal});
   }
+  doc.addEventListener('selectionchange', () => { if (!owns()) cancel(); }, {signal});
+  doc.addEventListener('visibilitychange', () => { if (doc.hidden) cancel(); }, {signal});
   win.addEventListener('blur', cancel, {signal});
   win.addEventListener('scroll', moved, {passive: true, signal});
   win.addEventListener('resize', moved, {signal});
   win.visualViewport?.addEventListener('resize', moved, {signal});
-  return {cancel, settle(preview) {
+  return {cancel, beforeLayout() {
+    if (!owns() || scroller.scrollTop !== top) cancel();
+  }, afterLayout() {
+    if (!signal.aborted && owns()) top = scroller.scrollTop;
+  }, settle(preview) {
     if (signal.aborted || !owns() || scroller.scrollTop !== top) return cancel();
     settled = true;
     feedback = preview ? null : status;
@@ -480,26 +507,73 @@ function restorePopupLayout(doc, preview, anchor) {
   if (movement) scroller.scrollTop += movement;
 }
 
-function mountDeliveryPresentation(doc, controls, status, read, readStatus, consent) {
+function mountDeliveryPresentation(doc, controls, status, read, readStatus, consent, destination, warning) {
   const win = doc.defaultView;
   const actions = Object.values(controls);
-  const pair = consent?.pair, allow = consent?.allow;
+  const pair = consent?.pair, allow = consent?.allow, disclosure = pair?.parentElement;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
+  const decisionNodes = () => [destination, consent?.feedback].filter(Boolean);
+  const decisionBounds = target => includeBounds(doc, focusBounds(doc, target), decisionNodes());
+  const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
+  const recoveryBounds = target => {
+    // Both controls use the same keyboard outline. Reserve the currently
+    // measured clearance for the other control before its next Tab arrival.
+    const clearance = Math.max(outlineExtent(doc, read), outlineExtent(doc, pair));
+    const rect = read.getBoundingClientRect();
+    const readBounds = {top: rect.top - clearance, bottom: rect.bottom + clearance};
+    const group = includeBounds(doc, readBounds, [warning, consent.feedback]);
+    if (pair.parentElement?.open) return target === read ? group : focusBounds(doc, pair);
+    const combined = includeBounds(doc, group, [pair], pair, clearance);
+    if (target === read || combined !== group && combined.bottom >= focusBounds(doc, pair).bottom) return combined;
+    return focusBounds(doc, pair);
+  };
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
   let tab = null, tabExpiry = null, pairWasVisible = false, sendPositionOwned = false;
   let travel = null, travelFrame = null;
+  let collapse = null, collapseFrame = null;
   const cancelTravel = () => {
+    if (travel?.immediate && travel.target === controls.send) sendPositionOwned = false;
     travel = null;
     if (travelFrame !== null) { win.cancelAnimationFrame(travelFrame); travelFrame = null; }
+  };
+  const cancelCollapse = () => {
+    collapse = null;
+    if (collapseFrame !== null) { win.cancelAnimationFrame(collapseFrame); collapseFrame = null; }
   };
   const rememberPairVisibility = () => {
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
   };
+  const travelNodes = target => target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
+  const geometry = (nodes, position) => nodes.map(node => {
+    if (!node || node.hidden || node.closest?.('[hidden]')) return null;
+    const {top, bottom} = node.getBoundingClientRect();
+    return [top + position, bottom + position];
+  });
+  const unchanged = (before, after) => before.every((box, index) => box === null ? after[index] === null :
+    after[index] && box.every((edge, side) => Math.abs(edge - after[index][side]) <= 0.5));
+  const acceptTravelScroll = position => {
+    if (!travel?.immediate || !travel.departed || !unchanged(travel.geometry, geometry(travel.nodes, position)) ||
+        viewportHeight(doc) !== travel.height) return false;
+    if (position === travel.position) return true;
+    if (travel.closed || travel.position !== travel.startScroll) return false;
+    const {initial, height} = travel;
+    const targetBounds = focusBounds(doc, travel.target);
+    // Sequential focus can stop at an integer offset just short of the
+    // measured fractional bottom edge of the collapsed recovery summary.
+    const fractionalSummary = travel.target === pair && travel.from === read && !disclosure?.open && recoveryVisible() &&
+      targetBounds.top >= 0 && targetBounds.bottom > height && targetBounds.bottom < height + 1;
+    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary ||
+        !(initial.top < 0 && position < travel.startScroll || initial.bottom > height && position > travel.startScroll)) return false;
+    travel.position = position;
+    return true;
+  };
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
     if (scrollTop !== position) {
+      if (acceptTravelScroll(position) || acceptCollapseScroll(position)) { scrollTop = position; return; }
       cancelTravel();
+      cancelCollapse();
       scrollTop = position;
       interaction++;
       sendPositionOwned = false;
@@ -515,12 +589,22 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   };
   const presentsResult = element => element === status || actions.includes(element);
   const changedReadPosition = position => position?.element === read && !position.permission && position.feedback !== readStatus;
+  const recoveringReadPosition = position => changedReadPosition(position) || position?.permissionFallback;
   const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
+    // A selection may be observable at paint or readback before its event.
+    // Retire this permission handoff even if that selection later collapses.
+    if (position?.permissionFallback && selectingText()) {
+      if (current === position) {
+        interaction++;
+        clear();
+      }
+      return false;
+    }
     return position && position.interaction === interaction &&
-      doc.activeElement === position.element && doc.hasFocus?.() !== false &&
-      (!presentsResult(position.element) && !changedReadPosition(position) || !selectingText());
+      !doc.hidden && doc.activeElement === position.element && doc.hasFocus?.() !== false &&
+      (!presentsResult(position.element) && !recoveringReadPosition(position) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -533,7 +617,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (current !== position || !owns(position)) return;
       const target = position.element;
       if (target.hidden || target.closest?.('[hidden]')) return;
-      revealDeliveryResult(doc, target, position.feedback);
+      if (position.decision) {
+        if (!available(target) || !immediateTarget(read, target, false)) return;
+        revealBounds(doc, decisionBounds(target));
+      } else if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
+      else revealDeliveryResult(doc, target, position.feedback);
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
     });
@@ -542,15 +630,20 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     tab = null;
     if (tabExpiry !== null) { win.clearTimeout(tabExpiry); tabExpiry = null; }
   };
+  const expireTab = () => {
+    if (travel?.physicalReverse && !travel.arrived) cancelTravel();
+    forgetTab();
+  };
   // Selection can precede selectionchange. Check it at settlement and paint
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     cancelTravel();
+    cancelCollapse();
     forgetTab();
     if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
     // its original position. Invalidate that position as well.
-    if (presentsResult(doc.activeElement) || changedReadPosition(current) && current.element === doc.activeElement) {
+    if (presentsResult(doc.activeElement) || recoveringReadPosition(current) && current.element === doc.activeElement) {
       interaction++;
       clear();
     }
@@ -567,39 +660,172 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   };
   const travelTargetUsable = target => consent?.allowed() && actions.includes(target) &&
     usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
+  const immediateTarget = (from, target, backward) =>
+    (!backward && from === read && target === controls.send && destination && !destination.hidden && (!consent || consent.allowed())) ||
+    (recoveryVisible() && (backward ? from === pair && target === read : from === read && target === pair));
+  const available = target => target && usable(target) && !target.disabled && !(target.tabIndex < 0) &&
+    !target.closest('[hidden]') && target.isConnected;
+  const plainKey = event => event.isTrusted && !event.defaultPrevented && !event.isComposing &&
+    !event.altKey && !event.ctrlKey && !event.metaKey;
+  const scrollLimit = () => {
+    const scroller = doc.scrollingElement;
+    return scroller?.scrollHeight - (scroller?.clientHeight ?? doc.documentElement?.clientHeight);
+  };
+  const ownsCollapse = ticket => doc.activeElement === pair && doc.hasFocus?.() && !doc.hidden && !selectingText() &&
+    pair.parentElement === disclosure && available(pair) && viewportHeight(doc) === ticket.height &&
+    consent.description().id === ticket.grant && !ticket.press.defaultPrevented &&
+    !ticket.release?.defaultPrevented && !ticket.click?.defaultPrevented;
+  const acceptCollapseScroll = position => {
+    if (!collapse?.click || disclosure.open || !ownsCollapse(collapse) || collapse.position !== collapse.startScroll) return false;
+    // Closing a long disclosure can clamp the document to its new maximum
+    // before either the toggle or the corresponding scroll notice arrives.
+    const maximum = scrollLimit();
+    if (!(maximum >= 0 && maximum < collapse.maximum && position < collapse.startScroll && Math.abs(position - maximum) < 1)) return false;
+    collapse.position = position;
+    return true;
+  };
+  const beginCollapse = (event, from) => {
+    const activation = event.key === 'Enter' && (event.code === 'Enter' && event.location === 0 ||
+      event.code === 'NumpadEnter' && event.location === 3) || event.key === ' ' && event.code === 'Space' && event.location === 0;
+    if (!activation || event.repeat || event.shiftKey || !disclosure?.open || from !== pair || event.target !== pair ||
+        doc.hidden || selectingText() || !available(pair) || !doc.scrollingElement || !win.requestAnimationFrame) return false;
+    readScroll();
+    clear();
+    collapse = {press: event, startScroll: scrollTop, position: scrollTop, maximum: scrollLimit(), height: viewportHeight(doc),
+      grant: consent.description().id};
+    return true;
+  };
+  const scheduleCollapse = () => {
+    if (!collapse?.release || !collapse.toggled || collapseFrame !== null) return;
+    const ticket = collapse;
+    collapseFrame = win.requestAnimationFrame(() => {
+      collapseFrame = null;
+      readScroll();
+      if (collapse !== ticket) return;
+      collapse = null;
+      if (disclosure.open || !ownsCollapse(ticket) || scrollTop !== ticket.position) return;
+      const bounds = pair.getBoundingClientRect();
+      if (bounds.bottom > bounds.top) revealBounds(doc, focusBounds(doc, pair));
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    });
+  };
+  const releaseCollapse = event => {
+    if (!collapse) return;
+    const {press} = collapse;
+    if (collapse.release || !plainKey(event) || event.repeat || event.shiftKey || event.target !== pair ||
+        event.key !== press.key || event.code !== press.code || event.location !== press.location || !ownsCollapse(collapse)) return cancelCollapse();
+    collapse.release = event;
+    scheduleCollapse();
+  };
+  const disclosureClick = event => {
+    if (travel?.physicalReverse) cancelTravel();
+    if (!collapse) return;
+    if (collapse.click || !event.isTrusted || event.defaultPrevented || event.target !== pair || event.detail !== 0 ||
+        event.button !== 0 || !disclosure.open || !ownsCollapse(collapse)) return cancelCollapse();
+    collapse.click = event;
+  };
+  const disclosureToggled = event => {
+    if (event.target !== disclosure) return;
+    if (travel?.physicalReverse) cancelTravel();
+    if (!collapse) return;
+    if (collapse.toggled || !collapse.click || !event.isTrusted || disclosure.open || !ownsCollapse(collapse) ||
+        event.oldState && event.oldState !== 'open' || event.newState && event.newState !== 'closed') return cancelCollapse();
+    collapse.toggled = true;
+    readScroll();
+    scheduleCollapse();
+  };
+  const physicalRecovery = () => recoveryVisible() && warning.isConnected && !warning.closest('[hidden]') &&
+    consent.feedback.isConnected && !consent.feedback.closest('[hidden]') && consent.description().state === 'allowed' &&
+    pair.parentElement === disclosure && !disclosure?.open && available(pair) && available(read) && localTabTarget(pair, true) === read;
+  const validTarget = ticket => ticket.immediate ? available(ticket.target) &&
+    immediateTarget(ticket.from, ticket.target, ticket.event.shiftKey) && (!ticket.physicalReverse ||
+      physicalRecovery() && consent.description().id === ticket.grant && warning.textContent === ticket.warningText) :
+    travelTargetUsable(ticket.target);
+  const finishImmediate = ticket => {
+    if (travel !== ticket) return;
+    readScroll();
+    if (travel !== ticket || !acceptTravelScroll(ticket.position) || ticket.event.defaultPrevented ||
+        ticket.release?.defaultPrevented || ticket.shiftRelease?.defaultPrevented || doc.activeElement !== ticket.target ||
+        !doc.hasFocus?.() || doc.hidden || selectingText() || !validTarget(ticket)) return cancelTravel();
+    ticket.closed = true;
+    if (!ticket.release) return;
+    travel = null;
+    const target = ticket.target;
+    if (target === controls.send) {
+      revealBounds(doc, decisionBounds(target));
+      sendPositionOwned = true;
+      // Only a completed immediate travel owns this decision on later reflow.
+      current = {...snapshot(target), decision: true};
+    } else revealBounds(doc, recoveryBounds(target));
+    scrollTop = doc.scrollingElement?.scrollTop;
+    rememberPairVisibility();
+  };
   const keyDown = event => {
-    cancelTravel();
-    forgetTab();
-    if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
-        event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
-    tab = {event, from: doc.activeElement};
-    if (consent && !event.repeat && event.code === 'Tab' && event.target === tab.from && !doc.hidden && !selectingText()) {
-      const target = localTabTarget(tab.from, event.shiftKey);
-      if (travelTargetUsable(target)) travel = {event, from: tab.from, target, startScroll: doc.scrollingElement?.scrollTop};
+    // Any newer key retires the previous automatic position, even when its
+    // default action is prevented. A genuine Tab can start new travel below.
+    cancelCollapse();
+    if (current?.decision || recoveringReadPosition(current)) leaveAction();
+    else {
+      cancelTravel();
+      forgetTab();
+    }
+    if (!plainKey(event) || !doc.hasFocus?.()) return;
+    const from = doc.activeElement;
+    if (beginCollapse(event, from)) return;
+    const physicalReverse = event.key === 'Unidentified' && event.shiftKey && event.code === 'Tab' && event.location === 0 &&
+      !event.repeat && from === pair && event.target === from && doc.querySelectorAll && physicalRecovery();
+    if (event.key !== 'Tab' && !physicalReverse) return;
+    // An ambiguous press never enters the general native Tab marker.
+    if (!physicalReverse) tab = {event, from};
+    if (!event.repeat && event.code === 'Tab' && event.target === from && !doc.hidden && !selectingText() &&
+        doc.querySelectorAll && win.requestAnimationFrame) {
+      const target = localTabTarget(from, event.shiftKey);
+      const startScroll = doc.scrollingElement?.scrollTop;
+      if (available(target) && immediateTarget(from, target, event.shiftKey)) {
+        const nodes = travelNodes(target);
+        travel = {event, from, target, startScroll, position: startScroll, immediate: true,
+          nodes, geometry: geometry(nodes, startScroll), initial: focusBounds(doc, target), height: viewportHeight(doc)};
+        if (physicalReverse) Object.assign(travel, {physicalReverse: true, grant: consent.description().id, warningText: warning.textContent});
+      } else if (!physicalReverse && consent && travelTargetUsable(target)) travel = {event, from, target, startScroll};
     }
     // Native sequential focus can follow key dispatch, but a later task must
     // not use this key to explain an unrelated focus restoration.
-    tabExpiry = win.setTimeout(forgetTab, 0);
+    tabExpiry = win.setTimeout(expireTab, 0);
   };
   const focusDeparted = event => {
+    cancelCollapse();
     if (!travel) return;
     if (travel.departed || !event.isTrusted || event.target !== travel.from || event.relatedTarget !== travel.target ||
         !doc.hasFocus?.() || doc.hidden || selectingText() || travel.event.defaultPrevented) cancelTravel();
     else travel.departed = true;
   };
   const keyUp = event => {
+    releaseCollapse(event);
     if (travel) {
       if (event.key === 'Shift' && travel.event.shiftKey && !travel.shiftRelease && event.isTrusted &&
-          !event.defaultPrevented && event.target === doc.activeElement) {
+          !event.defaultPrevented && event.target === doc.activeElement && (!travel.physicalReverse ||
+            plainKey(event) && !event.repeat && (event.code === 'ShiftLeft' || event.code === 'ShiftRight') &&
+              travel.arrived && event.target === travel.target && validTarget(travel))) {
         // Reverse travel can release Shift before releasing Tab.
         travel.shiftRelease = event;
       } else if (event.key === 'Tab' && event.code === travel.event.code && event.location === travel.event.location &&
           event.isTrusted && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          (!travel.physicalReverse || !event.repeat) &&
           event.shiftKey === (travel.event.shiftKey && !travel.shiftRelease) && !travel.shiftRelease?.defaultPrevented && !travel.release && travel.arrived &&
           event.target === travel.target && doc.activeElement === travel.target && doc.hasFocus?.() && !doc.hidden &&
-          !selectingText() && !travel.event.defaultPrevented && travelTargetUsable(travel.target) && win.requestAnimationFrame) {
+          !selectingText() && !travel.event.defaultPrevented && validTarget(travel) && win.requestAnimationFrame) {
         const completed = travel;
         completed.release = event;
+        if (completed.immediate) {
+          readScroll();
+          if (travel === completed) {
+            completed.closed = true;
+            if (travelFrame === null) travelFrame = win.requestAnimationFrame(() => { travelFrame = null; finishImmediate(completed); });
+          }
+          forgetTab();
+          return;
+        }
         travelFrame = win.requestAnimationFrame(() => {
           travelFrame = null;
           if (travel !== completed) return;
@@ -619,27 +845,37 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (event.key === 'Tab') forgetTab();
   };
   const focusChanged = event => {
+    cancelCollapse();
     const target = doc.activeElement;
     const navigated = tab && !tab.event.defaultPrevented && event.isTrusted &&
       event.target === target && target !== tab.from && doc.hasFocus?.();
+    const immediateCandidate = travel?.immediate;
     if (travel) {
-      if (navigated || !travel.departed || travel.arrived || !event.isTrusted || event.target !== travel.target ||
+      // Firefox's later sequential arrival retains its existing button-only
+      // reveal. It never acquires the immediate decision's position ownership.
+      if (travel.immediate && !navigated && consent && travel.target === controls.send) travel.immediate = false;
+      if ((travel.immediate ? !navigated && !travel.physicalReverse : navigated) || !travel.departed || travel.arrived || !event.isTrusted || event.target !== travel.target ||
           event.relatedTarget !== travel.from || target !== travel.target || !doc.hasFocus?.() || doc.hidden ||
-          selectingText() || travel.event.defaultPrevented || !travelTargetUsable(target)) cancelTravel();
+          selectingText() || travel.event.defaultPrevented || !validTarget(travel)) cancelTravel();
       else {
         travel.arrived = true;
         // Native focus can scroll synchronously before focusin; its subsequent
         // scroll event does not represent a second reading gesture.
         travel.nativeScrollPending = travel.startScroll !== doc.scrollingElement?.scrollTop;
+        if (travel.immediate) {
+          const arrived = travel;
+          if (!acceptTravelScroll(doc.scrollingElement?.scrollTop)) cancelTravel();
+          else travelFrame = win.requestAnimationFrame(() => { travelFrame = null; finishImmediate(arrived); });
+        }
       }
     }
     forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
-    sendPositionOwned = target === controls.send;
+    sendPositionOwned = target === controls.send && !immediateCandidate;
     rememberPairVisibility();
     clear();
-    if (navigated && (actions.includes(target) || target === allow || target === pair)) {
+    if (navigated && !immediateCandidate && (actions.includes(target) || target === allow || target === pair)) {
       current = snapshot(target, target === pair ? null : target === allow ? consent.feedback : status);
       schedule(current);
     }
@@ -647,10 +883,18 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const scrolled = () => {
     readScroll();
     if (!travel) return;
+    if (travel.immediate) {
+      if (travel.position !== travel.startScroll) {
+        if (travel.scrollNotified) cancelTravel();
+        else travel.scrollNotified = true;
+      }
+      return;
+    }
     if (travel.arrived && travel.nativeScrollPending) travel.nativeScrollPending = false;
     else cancelTravel();
   };
   const resize = () => {
+    if (collapse && viewportHeight(doc) !== collapse.height) cancelCollapse();
     readScroll();
     // A disclosure that fit before resize can need a reveal without a new Tab.
     if (pairWasVisible && doc.activeElement === pair) {
@@ -659,18 +903,17 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
     schedule(current);
   };
-  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; cancelTravel(); forgetTab(); clear(); };
+  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; cancelTravel(); cancelCollapse(); forgetTab(); clear(); };
   const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
   doc.addEventListener?.('pointerdown', leaveAction, true);
   doc.addEventListener?.('selectionchange', selectionChanged);
   doc.addEventListener?.('focusin', focusChanged);
-  if (consent) {
-    doc.addEventListener?.('focusout', focusDeparted);
-    doc.addEventListener?.('wheel', cancelTravel, true);
-    doc.addEventListener?.('touchmove', cancelTravel, true);
-  }
+  doc.addEventListener?.('focusout', focusDeparted);
+  doc.addEventListener?.('click', disclosureClick, true);
+  doc.addEventListener?.('toggle', disclosureToggled, true);
+  for (const type of ['wheel', 'touchmove', 'dragstart']) doc.addEventListener?.(type, leaveAction, true);
   doc.addEventListener?.('visibilitychange', visibilityChanged);
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', scrolled, {passive: true});
@@ -679,6 +922,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   return {
     started(kind) {
       cancelTravel();
+      cancelCollapse();
       readScroll();
       const element = controls[kind];
       current = !doc.hidden && doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
@@ -688,6 +932,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     },
     beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
       cancelTravel();
+      cancelCollapse();
       let focus = null;
       const target = doc.activeElement;
       if (layoutChange === 'document-change' && consent && (doc.hidden || selectingText())) {
@@ -727,7 +972,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
       if (focus.permissionLoss) {
         if (focus.reveal) {
-          current = moveFocus(read, focus.feedback, true);
+          current = {...moveFocus(read, focus.feedback, true), permissionFallback: true};
           schedule(current);
         } else read.focus({preventScroll: true});
         return;
@@ -752,12 +997,14 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     },
     permissionStarted(target) {
       cancelTravel();
+      cancelCollapse();
       readScroll();
       return doc.activeElement === target && doc.hasFocus?.() !== false ? snapshot(target) : null;
     },
     ownsPermission: owns,
     permissionPending(position, feedback) {
       cancelTravel();
+      cancelCollapse();
       if (!owns(position)) return;
       current = snapshot(position.element, feedback, true);
       schedule(current);
@@ -765,6 +1012,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     ownsFocused(target) { return current?.element === target && owns(current); },
     permissionReturned(target, feedback, reveal) {
       cancelTravel();
+      cancelCollapse();
       if (reveal) {
         current = moveFocus(target, feedback, true);
         schedule(current);
@@ -774,6 +1022,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     },
     dispose() {
       cancelTravel();
+      cancelCollapse();
       forgetTab();
       clear();
       doc.removeEventListener?.('keydown', keyDown, true);
@@ -781,11 +1030,10 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       doc.removeEventListener?.('pointerdown', leaveAction, true);
       doc.removeEventListener?.('selectionchange', selectionChanged);
       doc.removeEventListener?.('focusin', focusChanged);
-      if (consent) {
-        doc.removeEventListener?.('focusout', focusDeparted);
-        doc.removeEventListener?.('wheel', cancelTravel, true);
-        doc.removeEventListener?.('touchmove', cancelTravel, true);
-      }
+      doc.removeEventListener?.('focusout', focusDeparted);
+      doc.removeEventListener?.('click', disclosureClick, true);
+      doc.removeEventListener?.('toggle', disclosureToggled, true);
+      for (const type of ['wheel', 'touchmove', 'dragstart']) doc.removeEventListener?.(type, leaveAction, true);
       doc.removeEventListener?.('visibilitychange', visibilityChanged);
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', scrolled);
@@ -936,8 +1184,9 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const progress = {send: 'Sending this listing to Kareero…', retry: 'Retrying this send…', check: 'Checking review status…'};
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
-    ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
-  let displayedObservation, readPosition, lastReadState, changedHandoff = false;
+    ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent, destination, changedWarning) : null;
+  let displayedObservation, readPosition, lastReadState, changedHandoff = false, replacementIdentity = false;
+  let lastPermissionAllowed = consent?.allowed();
   const plainReadFeedback = consent && doc.createElement('span');
   if (plainReadFeedback) {
     plainReadFeedback.id = 'read-permission-context';
@@ -979,15 +1228,27 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     // Starting a new action renders without a layout change. Any reply that
     // keeps this exact preview can leave its existing Read reveal alone.
     const sameRead = preservesPreview && !!layoutChange;
-    if (lastReadState !== state && state === 'reading') {
+    const startedRead = lastReadState !== state && state === 'reading';
+    const finishedRead = lastReadState === 'reading' && state !== 'reading' && state !== 'changed';
+    if (lastPermissionAllowed && !consent?.allowed()) readPosition?.cancel();
+    lastPermissionAllowed = consent?.allowed();
+    if (startedRead) {
       readPosition?.cancel();
-      readPosition = followRead(doc, button, status);
-    } else if (lastReadState === 'reading' && state !== 'reading' && state !== 'changed') {
-      readPosition?.settle(!!observation);
-    } else if (state !== 'reading' && !sameRead) {
+      readPosition = followRead(doc, button, status, replacementIdentity);
+    } else if (!finishedRead && state !== 'reading' && !sameRead) {
       readPosition?.cancel();
       readPosition = null;
     }
+    if (state !== 'changed') replacementIdentity = false;
+    // Measure both sides of the synchronous owned render. Native anchoring
+    // from publication belongs to this render; a position already displaced
+    // before entering it belongs to another reader or layout.
+    const ownsReadLayout = startedRead || finishedRead;
+    if (ownsReadLayout) readPosition?.beforeLayout();
+    const readLayoutComplete = () => {
+      if (ownsReadLayout) readPosition?.afterLayout();
+      if (finishedRead) readPosition?.settle(!!observation);
+    };
     lastReadState = state;
     const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
     // Paired Firefox already has Pair after the result. A stale preview needs Read first.
@@ -1010,7 +1271,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     if (scope && state !== 'reading') scope.hidden = state !== 'initial';
-    const permission = consent?.description();
+    let permission = consent?.description();
     const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
     const changedSend = changedWarning && consent && firefoxFeedback && layoutChange === 'document-change' &&
       state === 'changed' && consent.allowed() && !delivery.visible && !delivery.earlierReceipt &&
@@ -1056,10 +1317,12 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     };
     if (!changedSend) updateReadFeedback();
     if (observation !== displayedObservation) {
+      if (ownsReadLayout) { readPosition?.afterLayout(); readPosition?.beforeLayout(); }
       displayedObservation = observation;
       showObservation(observation);
+      if (ownsReadLayout) readPosition?.afterLayout();
     }
-    if (!hasDeliveryControls) return;
+    if (!hasDeliveryControls) { readLayoutComplete(); return; }
     deliverySection.hidden = sectionHidden;
     deliverySection.setAttribute('data-previous', String(delivery.previous && !sectionHidden));
     // Showing a sibling inside a live region can announce the receipt twice.
@@ -1089,8 +1352,31 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
-    const next = presentation?.replacement(deliveryFocus, sectionHidden);
-    if (changedSend) updateReadFeedback(next);
+    let next = presentation?.replacement(deliveryFocus, sectionHidden);
+    const ownsChangedRead = () => {
+      const grant = consent?.description();
+      return consent?.allowed() && grant?.state === 'allowed' && grant.id === permission?.id &&
+        !doc.hidden && doc.hasFocus?.() !== false && doc.getSelection?.()?.isCollapsed !== false &&
+        (doc.activeElement === send || doc.body && doc.activeElement === doc.body) &&
+        button.isConnected && button.parentNode && !button.hidden && !button.disabled &&
+        !(button.tabIndex < 0) && button.getAttribute('aria-disabled') !== 'true' && !button.closest('[hidden]');
+    };
+    if (changedSend) {
+      if (next === button && !ownsChangedRead()) next = null;
+      permission = consent.description();
+      if (!changedHandoff && next === button) {
+        // Finish the recovery before Firefox can queue a description event on
+        // the connected Read. Preserve the native object and its actual slot,
+        // including text nodes and the hidden permission context.
+        const parent = button.parentNode, sibling = button.nextSibling;
+        button.remove();
+        try {
+          updateReadFeedback(next);
+        } finally {
+          parent.insertBefore(button, sibling);
+        }
+      } else updateReadFeedback(next);
+    }
     const owner = next ?? (doc.hasFocus?.() !== false ? doc.activeElement : null);
     const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
     const cue = 'role company origin read-time destination';
@@ -1149,7 +1435,15 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
+    if (changedSend && next === button && !ownsChangedRead()) next = null;
     if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange, changedHandoff ? changedWarning : null);
+    // Both delivery popups can return from an unsent, replaced listing. The
+    // paired warning's placement and accessible description stay independent
+    // of whether the next explicit Read reveals its refreshed identity.
+    if (state === 'changed' && (changedHandoff || enabled && !consent && layoutChange === 'document-change' &&
+        !delivery.visible && !delivery.earlierReceipt && deliveryFocus?.element === send && next === button &&
+        doc.activeElement === button && !doc.hidden && doc.hasFocus?.() !== false)) replacementIdentity = true;
+    readLayoutComplete();
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });
