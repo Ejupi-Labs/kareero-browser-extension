@@ -123,6 +123,12 @@ button.secondary:hover { filter: brightness(.92); }
 .listing-preview #previous-send, .listing-preview #details-heading { font-size: 1.08rem; line-height: 1.35; }
 .listing-preview #previous-send { margin-bottom: 4px; }
 .listing-preview #local-delivery-status { line-height: 1.35; }
+/* Fit the changed-page decision beside collapsed pairing help even when
+   the browser cannot identify a key release on the way back to Read. */
+.listing-preview:has(#changed-page-warning:not([hidden])):has(#local-delivery-status[data-allowed="true"])
+  :is(#changed-page-warning, #read, #local-delivery-status) { line-height: 1.25; }
+.listing-preview:has(#changed-page-warning:not([hidden])):has(#local-delivery-status[data-allowed="true"])
+  #read { padding-block: 4px; }
 .listing-preview .delivery-status { margin-top: 8px; line-height: 1.4; }
 .listing-preview #delivery-message { white-space: pre-line; }
 .listing-preview .delivery-actions { display: flex; flex-wrap: wrap; gap: 0 10px; }
