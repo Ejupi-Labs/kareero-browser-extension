@@ -513,6 +513,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const pair = consent?.pair, allow = consent?.allow;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
   const decisionNodes = () => [destination, consent?.feedback].filter(Boolean);
+  const decisionBounds = target => includeBounds(doc, focusBounds(doc, target), decisionNodes());
   const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
   const recoveryBounds = target => {
     // Both controls use the same keyboard outline. Reserve the currently
@@ -595,7 +596,10 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (current !== position || !owns(position)) return;
       const target = position.element;
       if (target.hidden || target.closest?.('[hidden]')) return;
-      if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
+      if (position.decision) {
+        if (!available(target) || !immediateTarget(read, target, false)) return;
+        revealBounds(doc, decisionBounds(target));
+      } else if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
       else revealDeliveryResult(doc, target, position.feedback);
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
@@ -648,15 +652,22 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     travel = null;
     const target = ticket.target;
     if (target === controls.send) {
-      revealBounds(doc, includeBounds(doc, focusBounds(doc, target), decisionNodes()));
+      revealBounds(doc, decisionBounds(target));
       sendPositionOwned = true;
+      // Only a completed immediate travel owns this decision on later reflow.
+      current = {...snapshot(target), decision: true};
     } else revealBounds(doc, recoveryBounds(target));
     scrollTop = doc.scrollingElement?.scrollTop;
     rememberPairVisibility();
   };
   const keyDown = event => {
-    cancelTravel();
-    forgetTab();
+    // Any newer key retires the previous automatic position, even when its
+    // default action is prevented. A genuine Tab can start new travel below.
+    if (current?.decision || changedReadPosition(current)) leaveAction();
+    else {
+      cancelTravel();
+      forgetTab();
+    }
     if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
         event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
     tab = {event, from: doc.activeElement};
