@@ -4790,6 +4790,123 @@ test('explicit replacement Read accounts for observed layout displacement and re
   });
 });
 
+test('completed immediate Send keeps owned resize and permission recovery until intervening reading input', async t => {
+  for (const transition of ['resize', 'permission loss']) for (const interruption of ['none', 'wheel', 'scroll']) {
+    await t.test(`${transition}, ${interruption}`, async subtest => {
+      const removed = event();
+      let grants = firefoxGrants;
+      const {popup, doc, view, scroll, read, send, destination, statement, box} = await mountCurrentDecision(subtest, {
+        permission: {onRemoved: removed, async getAll() { return grants; }},
+      });
+      const resizing = transition === 'resize';
+      box(destination, resizing ? 180 : 460, resizing ? 260 : 540);
+      box(statement, resizing ? 265 : 545, resizing ? 280 : 585);
+      box(send, resizing ? 286 : 716, resizing ? 330 : 760);
+      read.focus();
+      assert.equal(popup.nextTabTarget(), send);
+      startTab(popup); popup.travelTo(send);
+      if (!resizing) { scroll.scrollTop = 529; view.dispatchEvent(new Event('scroll')); }
+      releaseTab(popup, send); popup.reveal();
+      assert.equal(scroll.scrollTop, resizing ? 0 : 460);
+      containsAction(send, destination, 389);
+      if (interruption === 'wheel') popup.dispatch('wheel', {isTrusted: true});
+      if (interruption === 'scroll') { scroll.scrollTop += 12; view.dispatchEvent(new Event('scroll')); }
+      const priorPosition = scroll.scrollTop;
+      if (resizing) {
+        doc.documentElement.clientHeight = view.visualViewport.height = 300;
+        view.dispatchEvent(new Event('resize'));
+        assert.equal(doc.activeElement, send);
+      } else {
+        // The permission explanation now follows the remaining Read action.
+        box(statement, 160, 220);
+        grants = {permissions: [], data_collection: []};
+        removed.emit(); await flush();
+        assert.equal(send.closest('[hidden]') !== null, true);
+        assert.equal(doc.activeElement, read);
+      }
+      popup.reveal();
+      if (interruption === 'none') {
+        assert.equal(scroll.scrollTop, resizing ? 35 : 90);
+        if (resizing) containsAction(send, destination, 300);
+        else containsAction(read, statement, 389);
+      } else assert.equal(scroll.scrollTop, priorPosition, 'deliberate reading retires the completed action position');
+      const settled = scroll.scrollTop;
+      view.dispatchEvent(new Event('scroll')); popup.reveal();
+      assert.equal(scroll.scrollTop, settled);
+      assert.equal(popup.reads.length, 1);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
+test('an intervening key retires the queued automatic changed-page reveal through resize and permission refresh', async t => {
+  for (const key of ['Shift', 'prevented Tab']) await t.test(key, async subtest => {
+    const added = event();
+    const {popup, doc, view, scroll, read, send, destination, warning, pair, statement, box} = await mountCurrentDecision(subtest, {
+      permission: {onAdded: added},
+    });
+    box(destination, 460, 540); box(statement, 545, 585); box(send, 716, 760);
+    read.focus(); startTab(popup); popup.travelTo(send);
+    scroll.scrollTop = 529; view.dispatchEvent(new Event('scroll'));
+    releaseTab(popup, send); popup.reveal();
+    assert.equal(scroll.scrollTop, 460);
+    box(warning, 100, 230); box(read, 240, 300); box(statement, 310, 405); box(pair, 425, 470);
+    popup.events.updated.emit(5, {status: 'loading'});
+    assert.equal(doc.activeElement, read);
+    assert.equal(warning.hidden, false);
+    const beforePaint = scroll.scrollTop;
+    assert.ok(warning.getBoundingClientRect().top < 0, 'the queued reveal still has visible work to do');
+    if (key === 'Shift') {
+      popup.dispatch('keydown', {key: 'Shift', code: 'ShiftLeft', target: read, shiftKey: true, isTrusted: true});
+      popup.dispatch('keyup', {key: 'Shift', code: 'ShiftLeft', target: read, isTrusted: true});
+    } else {
+      const prevented = startTab(popup);
+      prevented.preventDefault();
+      releaseTab(popup, read);
+    }
+    assert.equal(doc.activeElement, read);
+    popup.reveal();
+    assert.equal(scroll.scrollTop, beforePaint, 'no late reveal after the newer key');
+    doc.documentElement.clientHeight = view.visualViewport.height = 600;
+    view.dispatchEvent(new Event('resize')); popup.reveal();
+    assert.equal(scroll.scrollTop, beforePaint);
+    added.emit(); await flush(); popup.reveal();
+    assert.equal(scroll.scrollTop, beforePaint, 'a passive reply cannot revive the cancelled position');
+    assert.equal(doc.activeElement, read);
+    assert.equal(warning.hidden, false);
+    assert.equal(popup.nextTabTarget(), pair);
+    startTab(popup); popup.travelTo(pair, {nativeScroll: 100}); releaseTab(popup, pair); popup.reveal();
+    assert.equal(doc.activeElement, pair);
+    containsAction(pair, warning, 600);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
+test('an unidentified reverse key cannot authorize the narrow changed-page warning reveal', async t => {
+  const {popup, doc, view, scroll, read, send, warning, pair, statement, box} = await mountCurrentDecision(t);
+  doc.documentElement.clientWidth = 320;
+  box(send, 160, 204); send.focus();
+  box(warning, 100, 230); box(read, 240, 300); box(statement, 310, 415); box(pair, 455, 515);
+  popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(popup.nextTabTarget(), pair);
+  startTab(popup); popup.travelTo(pair);
+  scroll.scrollTop = 131; view.dispatchEvent(new Event('scroll'));
+  releaseTab(popup, pair); popup.reveal();
+  assert.equal(scroll.scrollTop, 131);
+  assert.equal(popup.nextTabTarget('backward'), read);
+  popup.tabKey('backward', {key: 'Unidentified', code: 'Tab', location: 0});
+  popup.travelTo(read);
+  releaseTab(popup, read, true, {key: 'Unidentified'}); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(scroll.scrollTop, 131);
+  assert.ok(warning.getBoundingClientRect().top < 0, 'retain the literal incomplete outcome');
+  assert.ok(read.getBoundingClientRect().top >= 5);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
 // Join the real popup controller and delivery broker through the same mocked
 // Firefox message boundary. Native replies are controlled data, not a native
 // host or an installed Firefox background lifecycle.
