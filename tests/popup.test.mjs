@@ -5057,6 +5057,121 @@ async function narrowChangedReturn(t, {fractional = false, fitting = false, perm
   return fixture;
 }
 
+test('the retained changed-page decision reflects only the current allowed Firefox answer after pairing help', async t => {
+  const added = event(), removed = event();
+  const off = {permissions: [], data_collection: []};
+  let grants = firefoxGrants, unavailable = false;
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    onAdded: added, onRemoved: removed,
+    async getAll() {
+      if (unavailable) throw new Error('permission read unavailable');
+      return grants;
+    },
+    async request() { assert.fail('help and passive changes must not request permission'); },
+  }});
+  const {elements, root} = popup;
+  const [read, send, warning] = ['read', 'send', 'changed-page-warning'].map(id => elements.get(id));
+  const [allow, statement] = root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  const pair = root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+  send.focus();
+  popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
+  assert.equal(popup.doc.activeElement, read);
+  const reason = warning.textContent;
+  assert.equal(reason, 'The page changed. Open the listing you want and read it again.');
+  const observed = [];
+  const observe = (step, answer, allowHidden) => {
+    assert.equal(warning.hidden, false);
+    assert.equal(warning.textContent, reason);
+    assert.match(statement.textContent, answer);
+    assert.equal(allow.hidden, allowHidden);
+    assert.notEqual(send.closest('[hidden]'), null, 'the changed listing still needs to be read again');
+    assert.equal(read.getAttribute('aria-disabled'), 'false');
+    observed.push([step, statement.getAttribute('data-allowed')]);
+  };
+
+  observe('changed page', /^Local delivery is allowed\.$/, true);
+  pair.focus();
+  keyboardHelp(popup, pair, 'Enter'); popup.reveal();
+  assert.equal(pair.parentElement.open, true);
+  keyboardHelp(popup, pair, ' '); popup.reveal();
+  assert.equal(pair.parentElement.open, false);
+  observe('after help', /^Local delivery is allowed\.$/, true);
+  assert.equal(firefoxActionDescription(popup.root, read), 'Local delivery is allowed. ' + reason);
+
+  grants = off;
+  removed.emit();
+  observe('revocation readback', /^Checking Firefox delivery permission/, true);
+  await flush(); popup.reveal();
+  observe('revoked', /^Local delivery is off/, false);
+
+  unavailable = true;
+  removed.emit();
+  await flush(); popup.reveal();
+  observe('unavailable', /^Firefox delivery permission is unavailable/, true);
+
+  unavailable = false; grants = firefoxGrants;
+  added.emit();
+  observe('renewal readback', /^Checking Firefox delivery permission/, true);
+  await flush(); popup.reveal();
+  observe('renewed', /^Local delivery is allowed\.$/, true);
+  assert.equal(firefoxActionDescription(popup.root, read), 'Local delivery is allowed. ' + reason);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+  assert.deepEqual(observed, [
+    ['changed page', 'true'], ['after help', 'true'], ['revocation readback', null], ['revoked', null],
+    ['unavailable', null], ['renewal readback', null], ['renewed', 'true'],
+  ]);
+});
+
+test('changing the Firefox presentation hint cannot grant delivery or change the permission dismissal', async t => {
+  const added = event();
+  const off = {permissions: [], data_collection: []};
+  let grants = off, requests = 0;
+  const popup = await mountDeliveryPopup(t, {}, {firefoxPermission: {
+    onAdded: added, async getAll() { return grants; },
+    async request() { requests++; throw new Error('dialog closed'); },
+  }});
+  const {elements, root} = popup;
+  const [allow, statement] = root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  const send = elements.get('send');
+  assert.equal(statement.getAttribute('data-allowed'), null);
+  assert.match(statement.textContent, /^Local delivery is off/);
+  statement.setAttribute('data-allowed', 'true');
+  assert.notEqual(send.closest('[hidden]'), null);
+  assert.equal(allow.hidden, false);
+  await popup.press('send');
+  assert.deepEqual(popup.calls, ['load'], 'forging the hint cannot pass the mounted Send guard');
+
+  allow.focus();
+  allow.listeners.get('click')({isTrusted: true});
+  await flush(); popup.reveal();
+  assert.equal(requests, 1);
+  assert.equal(popup.doc.activeElement, allow);
+  assert.equal(allow.hidden, false);
+  assert.equal(allow.disabled, false);
+  assert.match(statement.textContent, /^Local delivery is off\. You can still read listings/);
+  assert.notEqual(send.closest('[hidden]'), null);
+  const afterDismissal = statement.getAttribute('data-allowed');
+
+  grants = firefoxGrants;
+  added.emit(); await flush(); popup.reveal();
+  assert.equal(allow.hidden, true);
+  assert.equal(send.closest('[hidden]'), null);
+  assert.equal(statement.textContent, 'Local delivery is allowed.');
+  const afterRenewal = statement.getAttribute('data-allowed');
+  statement.removeAttribute('data-allowed');
+  send.focus();
+  assert.equal(allow.hidden, true);
+  assert.equal(send.closest('[hidden]'), null);
+  assert.match(firefoxActionDescription(root, send), /^Local delivery is allowed\./);
+  popup.view.dispatchEvent(new Event('pagehide'));
+  assert.equal(added.size(), 0);
+  assert.equal(requests, 1);
+  assert.equal(popup.reads.length, 1);
+  assert.deepEqual(popup.calls, ['load']);
+  assert.deepEqual([afterDismissal, afterRenewal], [null, 'true']);
+});
+
 test('a fractional last edge of the pairing summary is included on completed forward travel', async t => {
   const {popup, scroll, pair} = await narrowChangedReturn(t, {fractional: true});
   assert.equal(scroll.scrollTop, 119, 'outward rounding includes the fractional last edge of the outline');
