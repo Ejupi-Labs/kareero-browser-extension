@@ -124,3 +124,9 @@ A person who has just read pairing help can close it from the keyboard, see wher
 - When keyboard activation collapses help after scrolling, reveal the focused summary's outline if it has left the viewport. Preserve ordinary reading when help is open. Do not move focus, open help, clear a selection or change permission.
 - Honor completed native reverse navigation from the collapsed summary to Read even when a browser labels the shifted Tab press as unidentified. Require corroborating physical input, reciprocal focus travel and the matching named Tab release. An ambiguous key alone never permits movement. No other shortcut, action or delivery gains this exception.
 - Keep the entire source label with an explicitly refreshed identity when the complete group fits, including fractional text bounds. Preserve the existing priority for longer identities and the user's later input.
+
+## Keep the reason for rereading beside the action
+
+After a change at the same address, the person returning from pairing help needs to read why the previous listing is gone. In the measured paired Firefox layout at 320 × 389 and doubled text, keep the full warning, Read, permission answer and collapsed summary together, including the complete active outline. Verify the initial recovery, the collapsed guide after scrolling and both reverse release orders in both themes. This is the existing [changed-page return](#recover-the-focused-action-after-reading-pairing-help). A release the browser cannot identify still authorizes no scripted movement.
+
+Keep all wording, text size, normal scaling, selection, margins between controls, minimum targets, focus clearance and the original disclosure. Longer content still scrolls in the document. Preserve the existing priority when a group genuinely cannot fit. Keep ordinary first use, other permission states, the refreshed identity and the decision to Send unchanged.

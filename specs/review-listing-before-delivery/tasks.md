@@ -72,3 +72,5 @@ T001 precedes source work. Complete T002 before baseline comparison and T003–T
 
 - [ ] T030 [US1] [US2] Reproduce the [narrow return and scrolled help cases](quickstart.md#return-from-scrolled-pairing-help) in mounted tests, including adverse cancellation, and retain the failing paired and Chromium package frames.
 - [ ] T031 [US1] [US2] Apply the [focused return correction](plan.md#verify-the-return-from-a-scrolled-disclosure) in the existing popup presentation, refresh the Safari package check, then repeat both packaged, installed and assistive checks from T029.
+
+- [ ] T032 [US1] [US2] Reproduce the two clipped returns and check [the paired decision](spec.md#keep-the-reason-for-rereading-beside-the-action) by changing only its spacing. Update the Safari resource digest for the changed stylesheet. Compare rebuilt, matched packages using [both release orders](quickstart.md#check-the-reason-for-rereading-after-help). Keep installed, speech and independent visual and functional acceptance separate.
