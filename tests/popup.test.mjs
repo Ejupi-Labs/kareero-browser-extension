@@ -4839,6 +4839,95 @@ test('completed immediate Send keeps owned resize and permission recovery until 
   }
 });
 
+test('new reading input retires the permission handoff after completed Send travel', async t => {
+  const routes = ['none', 'Shift', 'prevented Tab', 'wheel', 'pointerdown', 'dragstart', 'touchmove',
+    'selection at paint', 'selection then collapse', 'blur and return', 'hide and return', 'scroll and return'];
+  for (const [route, delayed] of [...routes.map(route => [route, false]),
+    ...['none', 'Shift', 'selection then collapse'].map(route => [route, true])]) {
+    await t.test(`${route}${delayed ? ', delayed permission readback' : ''}`, async subtest => {
+      const removed = event(), added = event(), readback = deferred();
+      const off = {permissions: [], data_collection: []};
+      subtest.after(() => readback.resolve(off));
+      let withdrawing = false;
+      const {popup, doc, view, scroll, read, send, destination, statement, box} = await mountCurrentDecision(subtest, {
+        permission: {onRemoved: removed, onAdded: added,
+          async getAll() { return withdrawing ? delayed ? readback.promise : off : firefoxGrants; }},
+      });
+      box(destination, 460, 540); box(statement, 545, 585); box(send, 716, 760);
+      read.focus();
+      assert.equal(popup.nextTabTarget(), send);
+      startTab(popup); popup.travelTo(send);
+      scroll.scrollTop = 529; view.dispatchEvent(new Event('scroll'));
+      releaseTab(popup, send); popup.reveal();
+      assert.equal(scroll.scrollTop, 460);
+      containsAction(send, destination, 389);
+
+      const focusCalls = [], focusRead = read.focus;
+      read.focus = function (options) { focusCalls.push(options); focusRead.call(this, options); };
+      box(statement, 160, 220);
+      withdrawing = true; removed.emit(); await flush();
+      assert.equal(doc.activeElement, read);
+      assert.notEqual(send.closest('[hidden]'), null);
+      assert.deepEqual(focusCalls, [{preventScroll: true}]);
+      assert.match(statement.textContent, delayed ? /Checking Firefox delivery permission/ : /^Local delivery is off/);
+      assert.equal(scroll.scrollTop, 460);
+      assert.ok(read.getBoundingClientRect().bottom < 0, 'the permission reveal still has visible work to do');
+
+      let selected = false;
+      doc.getSelection = () => ({isCollapsed: !selected});
+      if (route === 'Shift') {
+        popup.dispatch('keydown', {key: 'Shift', code: 'ShiftLeft', target: read, shiftKey: true, isTrusted: true});
+        popup.dispatch('keyup', {key: 'Shift', code: 'ShiftLeft', target: read, isTrusted: true});
+      } else if (route === 'prevented Tab') {
+        const prevented = startTab(popup);
+        prevented.preventDefault(); releaseTab(popup, read);
+      } else if (['wheel', 'pointerdown', 'dragstart', 'touchmove'].includes(route)) {
+        popup.dispatch(route, {target: statement, isTrusted: true});
+      } else if (route === 'selection at paint' || route === 'selection then collapse') {
+        selected = true;
+        if (route === 'selection then collapse') {
+          doc.dispatchEvent(new Event('selectionchange'));
+          selected = false; doc.dispatchEvent(new Event('selectionchange'));
+        }
+      } else if (route === 'blur and return') {
+        doc.focused = false; view.dispatchEvent(new Event('blur'));
+        doc.focused = true;
+      } else if (route === 'hide and return') {
+        doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange'));
+        doc.hidden = false; doc.dispatchEvent(new Event('visibilitychange'));
+      } else if (route === 'scroll and return') {
+        scroll.scrollTop += 12; view.dispatchEvent(new Event('scroll'));
+        scroll.scrollTop -= 12; view.dispatchEvent(new Event('scroll'));
+      }
+      assert.equal(doc.activeElement, read);
+      assert.equal(scroll.scrollTop, 460, 'the interruption leaves the same position before paint');
+      if (delayed) { readback.resolve(off); await flush(); }
+      assert.match(statement.textContent, /^Local delivery is off/);
+      const description = read.getAttribute('aria-describedby');
+      popup.reveal();
+      const expected = route === 'none' ? 90 : 460;
+      assert.equal(scroll.scrollTop, expected, 'only uninterrupted permission recovery may reveal Read');
+      if (route === 'none') containsAction(read, statement, 389);
+      if (route === 'selection at paint') {
+        assert.equal(doc.getSelection().isCollapsed, false);
+        selected = false; doc.dispatchEvent(new Event('selectionchange'));
+      }
+      doc.documentElement.clientHeight = view.visualViewport.height = 600;
+      view.dispatchEvent(new Event('resize')); popup.reveal();
+      assert.equal(scroll.scrollTop, expected, 'resize cannot revive a retired permission reveal');
+      added.emit(); await flush(); popup.reveal();
+      assert.equal(scroll.scrollTop, expected, 'a later passive permission readback cannot revive it');
+      assert.equal(doc.activeElement, read);
+      assert.deepEqual(focusCalls, [{preventScroll: true}], 'the original handoff is the only focus assignment');
+      assert.equal(read.getAttribute('aria-describedby'), description);
+      assert.match(statement.textContent, /^Local delivery is off/);
+      assert.notEqual(send.closest('[hidden]'), null);
+      assert.equal(popup.reads.length, 1);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
 test('an intervening key retires the queued automatic changed-page reveal through resize and permission refresh', async t => {
   for (const key of ['Shift', 'prevented Tab']) await t.test(key, async subtest => {
     const added = event();
