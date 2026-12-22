@@ -578,12 +578,22 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   };
   const presentsResult = element => element === status || actions.includes(element);
   const changedReadPosition = position => position?.element === read && !position.permission && position.feedback !== readStatus;
+  const recoveringReadPosition = position => changedReadPosition(position) || position?.permissionFallback;
   const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
+    // A selection may be observable at paint or readback before its event.
+    // Retire this permission handoff even if that selection later collapses.
+    if (position?.permissionFallback && selectingText()) {
+      if (current === position) {
+        interaction++;
+        clear();
+      }
+      return false;
+    }
     return position && position.interaction === interaction &&
       !doc.hidden && doc.activeElement === position.element && doc.hasFocus?.() !== false &&
-      (!presentsResult(position.element) && !changedReadPosition(position) || !selectingText());
+      (!presentsResult(position.element) && !recoveringReadPosition(position) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -617,7 +627,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
     // its original position. Invalidate that position as well.
-    if (presentsResult(doc.activeElement) || changedReadPosition(current) && current.element === doc.activeElement) {
+    if (presentsResult(doc.activeElement) || recoveringReadPosition(current) && current.element === doc.activeElement) {
       interaction++;
       clear();
     }
@@ -663,7 +673,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const keyDown = event => {
     // Any newer key retires the previous automatic position, even when its
     // default action is prevented. A genuine Tab can start new travel below.
-    if (current?.decision || changedReadPosition(current)) leaveAction();
+    if (current?.decision || recoveringReadPosition(current)) leaveAction();
     else {
       cancelTravel();
       forgetTab();
@@ -853,7 +863,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
       if (focus.permissionLoss) {
         if (focus.reveal) {
-          current = moveFocus(read, focus.feedback, true);
+          current = {...moveFocus(read, focus.feedback, true), permissionFallback: true};
           schedule(current);
         } else read.focus({preventScroll: true});
         return;
