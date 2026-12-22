@@ -116,3 +116,11 @@ This is the separate presentation follow-up to the [short-toolbar layout](#keep-
 - On the existing automatic paired return to Read, show the whole warning, Read, permission answer and collapsed pairing summary together at 352 px. Keep them visible on Tab to the summary and Shift+Tab back, including after closing help. If the group is too tall at 320 px, show the warning through the permission answer with the whole Read outline. Show the complete summary outline on Tab and restore the Read group on reverse travel. Keep open help normally scrollable.
 - On a fresh explicit Read after the change, show the retained Read control and new role, employer and source together where they fit. Prioritize Read with its full outline and the start of the role for a longer identity. Keep all original values accessible and selectable in document order.
 - Use only the smallest necessary movement. An intentional reading gesture or newer action takes priority. Never restore an old position solely because focus returned. Preserve one focus handoff, the existing description and announcement paths, and all current limits on reading, delivery and permissions.
+
+## Recover the focused action after reading pairing help
+
+A person who has just read pairing help can close it from the keyboard, see where focus remains and return to Read to understand why another reading is needed. Keep the existing [changed-page requirements](#keep-the-current-action-and-its-answer-together), including the visible warning and permission answer at 320 px.
+
+- When keyboard activation collapses help after scrolling, reveal the focused summary's outline if it has left the viewport. Preserve ordinary reading when help is open. Do not move focus, open help, clear a selection or change permission.
+- Honor completed native reverse navigation from the collapsed summary to Read even when a browser labels the shifted Tab press as unidentified. Require corroborating physical input, reciprocal focus travel and the matching named Tab release. An ambiguous key alone never permits movement. No other shortcut, action or delivery gains this exception.
+- Keep the entire source label with an explicitly refreshed identity when the complete group fits, including fractional text bounds. Preserve the existing priority for longer identities and the user's later input.
