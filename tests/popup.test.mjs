@@ -5014,7 +5014,7 @@ function keyboardHelp(popup, pair, key, {cancel = false, contract = () => {}} = 
   const old = details.open;
   const properties = {key, code: key === ' ' ? 'Space' : 'Enter', location: 0,
     repeat: false, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false};
-  assert.equal(popup.doc.activeElement, pair);
+  assert.ok(popup.doc.activeElement === pair, 'keyboard help begins on its actual focused summary');
   const press = nativeNodeEvent(popup, pair, 'keydown', properties);
   if (cancel) press.preventDefault();
   const activate = () => {
@@ -5044,16 +5044,16 @@ async function narrowChangedReturn(t, {fractional = false, fitting = false, perm
   box(warning, 97.25, 235); box(read, 244, 307); box(statement, 318, 406.625);
   box(pair, fitting ? 415 : 416, fitting ? 480 : fractional ? 502.09375 : 502);
   popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
-  assert.equal(doc.activeElement, read);
+  assert.ok(doc.activeElement === read, 'the changed page returns to Read');
   assert.equal(scroll.scrollTop, 97);
   containsAction(read, warning, 389); containsAction(read, statement, 389);
   assert.equal(firefoxActionDescription(popup.root, read), 'Local delivery is allowed. ' + warning.textContent);
   read.focus = () => assert.fail('native travel requires no second Read focus');
   pair.focus = () => assert.fail('native travel requires no second summary focus');
-  assert.equal(popup.nextTabTarget(), pair);
+  assert.ok(popup.nextTabTarget() === pair, 'pairing is the adjacent enabled target');
   startTab(popup); popup.travelTo(pair, {nativeScroll: fitting ? 97 : 118});
   view.dispatchEvent(new Event('scroll')); releaseTab(popup, pair); popup.reveal();
-  assert.equal(doc.activeElement, pair);
+  assert.ok(doc.activeElement === pair, 'native Tab reaches the pairing summary');
   return fixture;
 }
 
@@ -5089,7 +5089,7 @@ test('physical shifted Tab returns from the collapsed pairing summary only with 
       assert.equal(scroll.scrollTop, 119, 'a fitting keyboard collapse keeps the position after help');
     }
     const initial = scroll.scrollTop;
-    assert.equal(popup.nextTabTarget('backward'), read);
+    assert.ok(popup.nextTabTarget('backward') === read, 'Read is the adjacent reverse target');
     popup.dispatch('keydown', {key: 'Shift', code: 'ShiftLeft', location: 1, shiftKey: true, target: pair, isTrusted: true});
     const location = route === 'wrong location' ? 1 : 0;
     const press = popup.tabKey('backward', {key: 'Unidentified', code: route === 'wrong physical code' ? 'KeyT' : 'Tab',
@@ -5133,7 +5133,7 @@ test('physical shifted Tab returns from the collapsed pairing summary only with 
     } else assert.equal(scroll.scrollTop, beforePaint, 'an unidentified or interrupted journey confers no reveal authority');
     const settled = scroll.scrollTop;
     popup.reveal(); assert.equal(scroll.scrollTop, settled);
-    assert.equal(doc.activeElement, read);
+    assert.ok(doc.activeElement === read, 'native reverse travel retains Read focus');
     assert.equal(popup.reads.length, 1);
     assert.deepEqual(popup.calls, ['load']);
   });
@@ -5146,7 +5146,7 @@ test('a forward physical unidentified Tab cannot reveal the ordinary Send contex
   popup.tabKey('forward', {key: 'Unidentified', code: 'Tab', location: 0});
   popup.travelTo(send, {nativeScroll: 529}); view.dispatchEvent(new Event('scroll'));
   releaseTab(popup, send); popup.reveal();
-  assert.equal(doc.activeElement, send);
+  assert.ok(doc.activeElement === send, 'the ordinary browser travel keeps Send focused');
   assert.equal(scroll.scrollTop, 529);
   assert.ok(destination.getBoundingClientRect().top < 0);
   assert.equal(popup.reads.length, 1);
@@ -5154,20 +5154,40 @@ test('a forward physical unidentified Tab cannot reveal the ordinary Send contex
 });
 
 test('the unidentified reverse journey before a changed-page recovery cannot reveal other Read context', async t => {
-  const {popup, doc, view, scroll, read, pair, warning, statement, box} = await mountCurrentDecision(t);
-  box(read, 240, 300); box(statement, 100, 150); box(pair, 455, 515);
+  const popup = await mountDeliveryPopup(t, {}, {readInitially: false, flow: false, firefoxPermission: {
+    async getAll() { return firefoxGrants; }, async request() { assert.fail('reading help cannot request permission'); },
+  }});
+  const {doc, view, scroll, elements} = popup;
+  doc.documentElement.clientHeight = view.visualViewport.height = 389;
+  doc.documentElement.clientWidth = 352;
+  const read = elements.get('read'), warning = elements.get('changed-page-warning');
+  const pair = popup.root.children.find(node => node.className === 'local-delivery-disclosure').children[0].children[0];
+  const statement = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission')
+    .children.find(node => node.id === 'local-delivery-status');
+  assert.ok(elements.get('send').closest('[hidden]') !== null, 'there is no enabled Send before the first Read');
+  documentBox(read, scroll, 165, 225); documentBox(statement, scroll, 395, 450); documentBox(pair, scroll, 455, 515);
   pair.parentElement.open = false;
-  read.focus(); startTab(popup); popup.travelTo(pair, {nativeScroll: 131});
+  read.focus();
+  assert.ok(popup.nextTabTarget() === pair, 'the pre-Read pairing summary is adjacent');
+  startTab(popup); popup.travelTo(pair, {nativeScroll: 131});
   view.dispatchEvent(new Event('scroll')); releaseTab(popup, pair); popup.reveal();
   assert.equal(scroll.scrollTop, 131);
-  assert.equal(popup.nextTabTarget('backward'), read);
+  assert.ok(doc.activeElement === pair, 'ordinary Tab reaches the summary before Read');
+  // A later deliberate Page Up leaves the summary below the viewport while
+  // Read is already visible. The next native reverse journey is stationary.
+  popup.dispatch('keydown', {key: 'PageUp', code: 'PageUp', target: pair, isTrusted: true});
+  scroll.scrollTop = 0; view.dispatchEvent(new Event('scroll'));
+  popup.dispatch('keyup', {key: 'PageUp', code: 'PageUp', target: pair, isTrusted: true}); popup.reveal();
+  assert.equal(scroll.scrollTop, 0);
+  assert.ok(doc.activeElement === pair, 'deliberate reading retains the summary focus');
+  assert.ok(popup.nextTabTarget('backward') === read, 'the pre-Read reverse target is adjacent');
   popup.tabKey('backward', {key: 'Unidentified', code: 'Tab', location: 0});
   popup.travelTo(read); releaseTab(popup, read, true); popup.reveal();
-  assert.equal(doc.activeElement, read);
-  assert.equal(scroll.scrollTop, 131);
-  assert.ok(statement.getBoundingClientRect().top < 0);
+  assert.ok(doc.activeElement === read, 'native reverse travel reaches Read');
+  assert.equal(scroll.scrollTop, 0);
+  assert.ok(statement.getBoundingClientRect().top > 389);
   assert.equal(warning.hidden, true);
-  assert.equal(popup.reads.length, 1);
+  assert.equal(popup.reads.length, 0);
   assert.deepEqual(popup.calls, ['load']);
 });
 
@@ -5189,10 +5209,10 @@ test('a real keyboard collapse reveals only its still focused summary after scro
     documentBox(read, scroll, 165, 225);
     documentBox(pair, scroll, 423.6875, 510.15625);
     read.focus();
-    assert.equal(popup.nextTabTarget(), pair);
+    assert.ok(popup.nextTabTarget() === pair, 'pairing is adjacent before Read');
     startTab(popup); popup.travelTo(pair, {nativeScroll: 128}); view.dispatchEvent(new Event('scroll'));
     releaseTab(popup, pair); popup.reveal();
-    assert.equal(doc.activeElement, pair);
+    assert.ok(doc.activeElement === pair, 'native Tab reaches the summary');
     assert.equal(scroll.scrollTop, 128);
     containsAction(pair, pair, 389);
     pair.focus = () => assert.fail('closing details retains the existing summary focus');
@@ -5206,7 +5226,7 @@ test('a real keyboard collapse reveals only its still focused summary after scro
       scroll.scrollTop = position; view.dispatchEvent(new Event('scroll'));
       popup.dispatch('keyup', pageKey); popup.reveal();
       assert.equal(scroll.scrollTop, position, 'open help remains normally scrollable');
-      assert.equal(doc.activeElement, pair);
+      assert.ok(doc.activeElement === pair, 'reading open help retains the focus owner');
     }
     const contract = () => {
       scroll.scrollTop = Math.min(scroll.scrollTop, scroll.scrollHeight - scroll.clientHeight);
@@ -5237,7 +5257,7 @@ test('a real keyboard collapse reveals only its still focused summary after scro
     } else assert.equal(scroll.scrollTop, beforePaint, 'a fitting, cancelled or superseded collapse never changes a reading position');
     const settled = scroll.scrollTop;
     popup.reveal(); assert.equal(scroll.scrollTop, settled);
-    assert.equal(doc.activeElement, pair);
+    assert.ok(doc.activeElement === pair, 'the summary retains focus after collapse');
     assert.equal(elements.get('changed-page-warning').hidden, true);
     assert.equal(elements.get('preview').hidden, true);
     assert.equal(popup.reads.length, 0);
@@ -5279,7 +5299,7 @@ test('the first fresh Chromium Read includes the complete fitting source before 
     box(read, 79, 139); box(status, 146, 250);
     popup.setDocument('document-b');
     popup.events.updated.emit(5, {status: 'loading'}); popup.reveal();
-    assert.equal(doc.activeElement, read);
+    assert.ok(doc.activeElement === read, 'the changed Chromium page returns to Read');
     assert.equal(scroll.scrollTop, 74);
     assert.equal(warning.hidden, true);
     assert.equal(status.textContent, 'The page changed. Open the listing you want and read it again.');
@@ -5318,7 +5338,7 @@ test('the first fresh Chromium Read includes the complete fitting source before 
     } else assert.equal(scroll.scrollTop, beforePaint, 'later reading input or a replacement document retires the pending reveal');
     const settled = scroll.scrollTop;
     view.dispatchEvent(new Event('scroll')); popup.reveal(); assert.equal(scroll.scrollTop, settled);
-    assert.equal(doc.activeElement, read);
+    assert.ok(doc.activeElement === read, 'the explicit new Read retains focus');
     assert.equal(warning.hidden, true);
     assert.equal(elements.get('preview').hidden, route === 'superseded');
     assert.equal(popup.reads.length, 2);
@@ -5338,7 +5358,7 @@ test('the first ordinary Chromium Read retains its original action position with
   assert.equal(scroll.scrollTop, 0);
   containsAction(read, read, 389);
   assert.ok(origin.getBoundingClientRect().bottom > 389);
-  assert.equal(doc.activeElement, read);
+  assert.ok(doc.activeElement === read, 'ordinary first Read retains focus');
   assert.equal(popup.reads.length, 1);
   assert.deepEqual(popup.calls, ['load']);
 });
