@@ -128,6 +128,8 @@ button.secondary:hover { filter: brightness(.92); }
 .listing-preview:has(#changed-page-warning:not([hidden])):has(#local-delivery-status[data-allowed="true"])
   :is(#changed-page-warning, #read, #local-delivery-status) { line-height: 1.25; }
 .listing-preview:has(#changed-page-warning:not([hidden])):has(#local-delivery-status[data-allowed="true"])
+  #changed-page-warning { padding-block-start: 3px; }
+.listing-preview:has(#changed-page-warning:not([hidden])):has(#local-delivery-status[data-allowed="true"])
   #read { padding-block: 4px; }
 .listing-preview .delivery-status { margin-top: 8px; line-height: 1.4; }
 .listing-preview #delivery-message { white-space: pre-line; }
