@@ -45,7 +45,8 @@ button.secondary:hover { filter: brightness(.92); }
 }
 .listing-preview .brand img { grid-row: span 2; }
 .listing-preview h1 { font-size: .9rem; font-weight: 500; color: var(--muted); }
-.listing-preview #read-scope { margin-top: 16px; }
+.listing-preview #read-scope { margin-top: 16px; line-height: 1.35; }
+.listing-preview #changed-page-warning { line-height: 1.35; }
 .listing-preview button {
   display: block;
   margin: 12px 0 0;
@@ -55,6 +56,8 @@ button.secondary:hover { filter: brightness(.92); }
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
+.listing-preview #read { margin-top: 8px; }
+.listing-preview :is(#read, summary) { scroll-margin-block: 5px; }
 .listing-preview button.secondary { border-color: var(--control-border); }
 .listing-preview button[aria-disabled="true"] { background: transparent; color: var(--muted); border-color: var(--border); }
 .listing-preview #delivery[data-previous="true"] #send[aria-disabled="true"] { cursor: default; }
@@ -119,6 +122,7 @@ button.secondary:hover { filter: brightness(.92); }
 }
 .listing-preview #previous-send, .listing-preview #details-heading { font-size: 1.08rem; line-height: 1.35; }
 .listing-preview #previous-send { margin-bottom: 4px; }
+.listing-preview #local-delivery-status { line-height: 1.35; }
 .listing-preview .delivery-status { margin-top: 8px; line-height: 1.4; }
 .listing-preview #delivery-message { white-space: pre-line; }
 .listing-preview .delivery-actions { display: flex; flex-wrap: wrap; gap: 0 10px; }
@@ -134,9 +138,10 @@ button.secondary:hover { filter: brightness(.92); }
 .listing-preview:has(#delivery[data-previous="true"]) #local-delivery-status { margin-top: 0; }
 .listing-preview #delivery[data-previous="true"] button { margin-top: 8px; }
 .listing-preview #delivery[data-previous="true"] #previous-send { margin-top: 10px; padding-top: 6px; }
-.listing-preview .local-delivery-disclosure, .listing-preview #transfer-info { margin-top: 12px; }
+.listing-preview .local-delivery-disclosure { margin-top: 8px; }
+.listing-preview #transfer-info { margin-top: 12px; }
 .listing-preview details { border-top: 1px solid var(--rule); }
-.listing-preview summary { min-height: 44px; padding: 11px 0; font-size: .94rem; font-weight: 600; cursor: pointer; }
+.listing-preview summary { min-height: 44px; padding: 8px 0; font-size: .94rem; font-weight: 600; line-height: 1.25; cursor: pointer; }
 .listing-preview summary:hover { color: var(--action); }
 .listing-preview details p, .listing-preview #local-delivery-disclosure, .listing-preview .note {
   font-size: .9rem;
