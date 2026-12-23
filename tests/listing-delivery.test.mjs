@@ -1310,6 +1310,146 @@ const leverCapture = {
 const supportFor = sent => ({ version: 1, kind: 'LISTING_SUPPORT_RESULT', exchangeId: sent.exchangeId,
   schemaVersion: 2, sourceKind: 'lever-posting' });
 
+function pairedFirefoxLever({ pauseAt = null, retry = false } = {}) {
+  const addon = 'listing-inbox@kareero.org', popup = 'moz-extension://' + id(87) + '/popup.html';
+  const previous = {
+    version: 1, operationId, attemptExchangeId: attempt, approvedAt: Date.now(), initialRefused: false,
+    payloadSha256: retry ? 'a3c5a45b90dd31379afe92b2d99553819cb9e5965fcef23638c7f30b6d6708a0' : digest,
+    receipt: retry ? null : commit, priorReceipt: null, prepared: false,
+  };
+  let stored = structuredClone(previous), allowed = true, focused = true, activeId = capture.binding.tabId;
+  const paused = latch(), resume = latch(), sent = [], writes = [];
+  let listener, didPause = false;
+  async function pause(boundary) {
+    if (didPause || pauseAt !== boundary) return;
+    didPause = true;
+    paused.open();
+    await resume.wait;
+  }
+  const tabs = { onActivated: browserEvent(), onUpdated: browserEvent(), onRemoved: browserEvent(),
+    query: async () => [{ id: activeId, windowId: 3, active: true, url: leverCapture.observation.source.originalUrl }] };
+  const windows = { onFocusChanged: browserEvent(), get: async id => ({ id, focused }) };
+  const permissions = { onRemoved: browserEvent(), onAdded: browserEvent(),
+    getAll: async () => allowed ? { permissions: ['nativeMessaging'], data_collection: ['browsingActivity', 'websiteContent'] } : {} };
+  const runtime = {
+    id: addon, getURL: () => popup, onMessage: { addListener: fn => { listener = fn; } },
+    sendMessage: request => listener(request, { id: addon, url: popup }),
+    async sendNativeMessage(host, request) {
+      assert.equal(host, HOST_NAME);
+      sent.push(request);
+      if (request.kind === 'STATUS') return retry
+        ? answer(request, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: freshEmpty(), retryExchangeId: id(62) })
+        : answer(request, 'RECORDED_FOR_THIS_SEND', { ...commit, currentSlot: freshEmpty() });
+      if (request.kind === 'LISTING_SUPPORT') {
+        await pause('support');
+        return supportFor(request);
+      }
+      return answer(request, 'COMMITTED', { commitReceiptId: id(91), committedExchangeId: request.exchangeId });
+    },
+  };
+  const api = {
+    runtime, tabs, windows, permissions,
+    storage: { local: {
+      get: async () => stored ? { listingDelivery: structuredClone(stored) } : {},
+      set: async value => {
+        stored = structuredClone(value.listingDelivery);
+        writes.push(structuredClone(stored));
+        if (stored.operationId !== previous.operationId || retry) await pause(stored.prepared ? 'prepare' : 'promote');
+      },
+      remove: async () => { stored = null; writes.push(null); },
+    } },
+    scripting: { executeScript: async () => [{ frameId: 0, documentId: capture.binding.documentId,
+      result: { kind: 'preview', observation: leverCapture.observation } }] },
+  };
+  installDelivery(api, hasFirefoxTransfer);
+  const client = createDeliveryClient(api, true);
+  return {
+    client, sent, writes, previous, stored: () => stored, paused, resume,
+    listeners: () => [tabs.onActivated, tabs.onUpdated, tabs.onRemoved, windows.onFocusChanged, permissions.onRemoved]
+      .reduce((sum, event) => sum + event.size, 0),
+    async start() {
+      const checked = await client.check(operationId);
+      assert.equal(retry ? checked.canRetry : checked.canSend, true);
+      return { result: retry ? client.retry(leverCapture, checked.retryToken) : client.send(leverCapture, id(10)) };
+    },
+    switchTabAndReturn() {
+      activeId = 8;
+      tabs.onActivated.emit({ tabId: activeId, windowId: 3 });
+      activeId = capture.binding.tabId;
+      tabs.onActivated.emit({ tabId: activeId, windowId: 3 });
+    },
+    removeAndRestorePermission() {
+      allowed = false;
+      permissions.onRemoved.emit({ permissions: ['nativeMessaging'] });
+      allowed = true;
+      permissions.onAdded.emit({ permissions: ['nativeMessaging'] });
+    },
+    loseAndRestoreWindowFocus() {
+      focused = false;
+      windows.onFocusChanged.emit(-1);
+      focused = true;
+      windows.onFocusChanged.emit(3);
+    },
+    reloadSameAddress() {
+      tabs.onUpdated.emit(activeId, { status: 'loading' });
+      tabs.onUpdated.emit(activeId, { status: 'complete' });
+    },
+  };
+}
+
+for (const [label, change] of [
+  ['tab switches away and back', h => h.switchTabAndReturn()],
+  ['permission is removed and restored', h => h.removeAndRestorePermission()],
+  ['window focus leaves and returns', h => h.loseAndRestoreWindowFocus()],
+  ['the same address reloads', h => h.reloadSameAddress()],
+]) test(`Firefox withholds the public posting when ${label} during support`, async () => {
+  const h = pairedFirefoxLever({ pauseAt: 'support' });
+  const { result } = await h.start();
+  await h.paused.wait;
+  change(h);
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+for (const boundary of ['prepare', 'promote']) test(`Firefox restores the previous receipt when approval changes during ${boundary} write`, async () => {
+  const h = pairedFirefoxLever({ pauseAt: boundary });
+  const { result } = await h.start();
+  await h.paused.wait;
+  h.removeAndRestorePermission();
+  h.switchTabAndReturn();
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+test('Firefox preserves the original granted Lever retry when permission is restored during support', async () => {
+  const h = pairedFirefoxLever({ pauseAt: 'support', retry: true });
+  const { result } = await h.start();
+  await h.paused.wait;
+  h.removeAndRestorePermission();
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+test('Firefox completes a still-current public posting and releases its attempt listeners', async () => {
+  const h = pairedFirefoxLever();
+  const { result } = await h.start();
+  assert.equal((await result).outcome, 'COMMITTED');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT', 'SUBMIT']);
+  assert.deepEqual(h.stored().receipt, { commitReceiptId: id(91), committedExchangeId: h.sent.at(-1).exchangeId });
+  assert.equal(h.listeners(), 0);
+});
+
 test('asks the paired receiver without content, then recovers one lost Lever receipt on Check', async () => {
   const h = harness();
   h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : null);
