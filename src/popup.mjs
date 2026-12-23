@@ -532,7 +532,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const compatibility = doc.getElementById('inbox-compatibility');
   const decisionNodes = () => [destination, consent?.feedback,
     compatibility && !compatibility.hidden ? doc.getElementById('identity') : null].filter(Boolean);
-  const decisionBounds = target => includeBounds(doc, focusBounds(doc, target), decisionNodes());
+  const decisionBounds = (target, feedback) => {
+    const action = focusBounds(doc, target);
+    const decision = includeBounds(doc, action, decisionNodes());
+    // On a very short Odoo popup the permission answer sits between the
+    // destination and Send. It can still fit even when the full group cannot.
+    return decision === action && feedback ? focusBounds(doc, target, feedback) : decision;
+  };
   const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
   const recoveryBounds = target => {
     // Both controls use the same keyboard outline. Reserve the currently
@@ -638,7 +644,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (target.hidden || target.closest?.('[hidden]')) return;
       if (position.decision) {
         if (!available(target) || !immediateTarget(read, target, false)) return;
-        revealBounds(doc, decisionBounds(target));
+        revealBounds(doc, decisionBounds(target, position.permission ? position.feedback : null));
       } else if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
       else revealDeliveryResult(doc, target, position.feedback);
       scrollTop = doc.scrollingElement?.scrollTop;
