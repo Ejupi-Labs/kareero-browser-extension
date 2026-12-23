@@ -22,7 +22,11 @@ For a profile dedicated to reading approved listings and inspecting official app
 
 ## Kareero Listing Preview
 
-Kareero Listing Preview reads and displays one supported synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The supported test page is the owned local fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`. The original tab stays available. Reading needs no desktop host or account.
+Kareero Listing Preview reads and displays a supported public Lever job or one synthetic Odoo job listing. Opening the popup leaves the page unread. Select **Read this listing** to request a preview. The original tab stays available. Reading needs no desktop host or account and does not send an application or listing.
+
+For Lever, the address must be exactly `https://jobs.lever.co/<site>/<posting-id>`: the site is 1–80 ASCII letters, digits, hyphens or underscores, starting with a letter or digit; the posting ID is a nonzero, lowercase, hyphenated UUID. Queries, fragments, extra slashes and application paths are not supported. The job header must contain one visible, plain job heading and one visible link to that same job's application form. The extension checks the link without opening it. Other page structures may not be verifiable.
+
+The Lever preview captures the title, full original address, source, posting ID and read time. It does not capture the employer or description, or read the application form. For a local example, use the owned Odoo fixture at `http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1`.
 
 | Test package | Scope |
 | --- | --- |
@@ -55,7 +59,9 @@ The desktop native host `com.ejupilabs.kareero.listing` must be registered for t
 
 In Chrome, choose **Send to Kareero** from the toolbar popup on the tab where you reviewed the listing. Keep the popup open and focused until it shows the result. If you switch tabs or windows before delivery, return to the listing and read it again. A confirmed send places the listing in the desktop inbox for review.
 
-Native messaging supports **Send to Kareero** and **Check review status**. The popup retains the operation identity, payload digest and receipt evidence needed for recovery across popup closure. The raw preview and browser tab or document identifiers stay out of that record. Checking can confirm an earlier receipt and report whether it was waiting at the last check. Retry is a separate action using the original preview in the same popup after Kareero confirms it is safe. If Kareero confirms that it refused the first attempt before recording it, read the listing again to start a new send.
+A compatible paired desktop and host are required to send a Lever job. On the first accepted Lever send, the inbox is upgraded; older desktop versions cannot open it. Update or reconnect the desktop and paired host to a compatible version to regain access. Existing Odoo delivery remains available with a compatible receiver.
+
+Native messaging supports **Send to Kareero** and **Check review status**. The popup retains the operation identity, payload digest and receipt evidence needed for recovery across popup closure. The raw preview and browser tab or document identifiers stay out of that record. After a lost or uncertain response, **Check review status** checks the original operation without sending again; it can confirm an earlier receipt and report whether it was waiting at the last check. In Browser inbox, choose the original saved goal when linking the listing. Retry is a separate action using the original preview in the same popup after Kareero confirms it is safe. If Kareero confirms that it refused the first attempt before recording it, read the listing again to start a new send.
 
 Delivery was verified with the Chromium package in Chrome 158 and the paired XPI in Firefox 161 on Linux ARM64. In each browser, **Read this listing** displayed the six preview fields for the supported synthetic Odoo listing. Selecting **Send to Kareero** once produced one listing. In the Windows ARM64 desktop app, **Browser inbox** showed one card for that delivery, and the same single card was visible after quitting and reopening Kareero. [Kareero desktop inbox](https://github.com/Ejupi-Labs/kareero-harness#what-you-can-do)
 
