@@ -5805,6 +5805,64 @@ const leverPage = {
 const leverRead = job => request => [{ frameId: 0, documentId: 'public-job', result: request.args
   ? { kind: 'preview', observation: { ...job, observedAt: request.args[1] } } : true }];
 
+test('granting local delivery keeps the full destination above the focused Send when it fits', async t => {
+  for (const route of ['direct grant', 'onAdded readback', 'short toolbar', 'later scroll', 'selection']) {
+    await t.test(route, async subtest => {
+      const pending = deferred(), added = event();
+      subtest.after(() => pending.resolve(true));
+      let effective = {permissions: [], data_collection: []}, requests = 0;
+      const popup = await mountDeliveryPopup(subtest, leverPage, {flow: false, firefoxPermission: {
+        async getAll() { return effective; },
+        request() { requests++; return pending.promise; },
+        onAdded: added,
+      }});
+      const {doc, view, scroll, elements} = popup;
+      const [allow, answer] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+      const send = elements.get('send'), destination = elements.get('destination');
+      const height = route === 'short toolbar' ? 260 : 389;
+      doc.documentElement.clientHeight = view.visualViewport.height = height;
+      doc.documentElement.clientWidth = 320;
+      // The toolbar has already scrolled to Allow at doubled text. After
+      // permission, Send fits but the first line naming the inbox is above it.
+      documentBox(allow, scroll, 700, 758);
+      documentBox(answer, scroll, 547.3, 620.2);
+      documentBox(destination, scroll, 626.2, 884.4);
+      documentBox(send, scroll, 892.4, 950.9);
+      scroll.scrollTop = 680;
+      view.dispatchEvent(new Event('scroll'));
+      allow.focus();
+      await allow.listeners.get('click')({isTrusted: true});
+      effective = firefoxGrants;
+      if (route === 'onAdded readback') { added.emit(); await flush(); }
+      pending.resolve(true);
+      await flush();
+      assert.equal(doc.activeElement, send);
+      assert.equal(elements.get('inbox-compatibility').hidden, false);
+      assert.match(send.getAttribute('aria-describedby'), /role company origin read-time destination/);
+      if (route === 'later scroll') {
+        scroll.scrollTop = 720;
+        view.dispatchEvent(new Event('scroll'));
+      } else if (route === 'selection') {
+        doc.getSelection = () => ({isCollapsed: false});
+        doc.dispatchEvent(new Event('selectionchange'));
+      }
+      popup.reveal();
+      if (route === 'short toolbar') containsAction(send, send, height);
+      else if (route === 'later scroll') assert.equal(scroll.scrollTop, 720);
+      else if (route === 'selection') assert.equal(scroll.scrollTop, 680);
+      else {
+        containsAction(send, destination, height);
+        assert.equal(scroll.scrollTop, 626, 'only reveal the missing edge');
+        view.dispatchEvent(new Event('scroll'));
+        popup.reveal();
+        assert.equal(scroll.scrollTop, 626);
+      }
+      assert.equal(requests, 1);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
 test('the public posting starts unread and shows only the reviewed identity before a separate Send', async t => {
   const popup = await mountDeliveryPopup(t, leverPage, { readInitially: false });
   const node = id => popup.elements.get(id);
