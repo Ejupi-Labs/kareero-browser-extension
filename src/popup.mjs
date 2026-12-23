@@ -139,7 +139,8 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
     view.render({state: readState, message: messages[readState], observation,
       delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
-        previous, result, earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
+        previous, result, inboxNextStep: arrived ? '' : 'Open Browser inbox in Kareero.',
+        earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
         send, check, retry, sendDisabled: previousCheck, earlierActionPending: !!deliveryBusy && deliveryGeneration !== generation,
         busy: deliveryBusy}}, presentation, layoutChange);
   };
@@ -528,7 +529,9 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const actions = Object.values(controls);
   const pair = consent?.pair, allow = consent?.allow, disclosure = pair?.parentElement;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
-  const decisionNodes = () => [destination, consent?.feedback].filter(Boolean);
+  const compatibility = doc.getElementById('inbox-compatibility');
+  const decisionNodes = () => [destination, consent?.feedback,
+    compatibility && !compatibility.hidden ? doc.getElementById('identity') : null].filter(Boolean);
   const decisionBounds = target => includeBounds(doc, focusBounds(doc, target), decisionNodes());
   const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
   const recoveryBounds = target => {
@@ -1350,8 +1353,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     // Keep this send and its next step in one update. An earlier receipt
     // cannot tell someone to review a newer, unsent listing.
     const openInbox = delivery.received && !delivery.busy && !(delivery.previous && observation);
-    const result = progress[delivery.busy] ?? (openInbox
-      ? delivery.result + '\nOpen Browser inbox in Kareero.' : delivery.result);
+    const result = progress[delivery.busy] ?? (openInbox && delivery.inboxNextStep
+      ? delivery.result + '\n' + delivery.inboxNextStep : delivery.result);
     deliveryStatus.hidden = !result;
     if (previous) previous.hidden = !delivery.previous;
     if (earlier) earlier.hidden = !delivery.earlierReceipt;

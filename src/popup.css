@@ -135,6 +135,33 @@ button.secondary:hover { filter: brightness(.92); }
   #read { padding-block: 4px; }
 .listing-preview .delivery-status { margin-top: 8px; line-height: 1.4; }
 .listing-preview #delivery-message { white-space: pre-line; }
+/* Keep the destination and compatibility warning next to the current Lever
+   Send. With permission settled its noninteractive statement can sit above
+   that decision, leaving the full identity and details earlier in reading. */
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])) #destination {
+  margin-top: 6px;
+  padding-top: 4px;
+  line-height: 1.25;
+}
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])) #inbox-compatibility {
+  margin-top: 2px;
+}
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])) #send {
+  margin-top: 8px;
+}
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])):has(#local-delivery-status[data-allowed="true"]) {
+  display: flex;
+  flex-direction: column;
+}
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])):has(#local-delivery-status[data-allowed="true"]) > #read-panel { order: -4; }
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])):has(#local-delivery-status[data-allowed="true"]) > #identity { order: -3; }
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])):has(#local-delivery-status[data-allowed="true"]) > section[aria-label="Local delivery permission"] { order: -2; }
+.listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])):has(#local-delivery-status[data-allowed="true"]) > #destination { order: -1; }
+/* Reopening has no preview to qualify. Keep the recovered result together
+   with its heading and Check, allowing the desktop direction to share a line. */
+.listing-preview:has(#identity[hidden]) #delivery[data-previous="true"] .delivery-status { line-height: 1.25; }
+.listing-preview:has(#identity[hidden]) #delivery[data-previous="true"] #delivery-message { white-space: normal; }
+.listing-preview:has(#identity[hidden]) #delivery[data-previous="true"] #previous-send { line-height: 1.25; margin-bottom: 2px; }
 .listing-preview .delivery-actions { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .listing-preview .delivery-actions button { flex: 1 1 auto; width: auto; max-width: 100%; }
 /* Two independent operations share a short toolbar. Keep the destination
