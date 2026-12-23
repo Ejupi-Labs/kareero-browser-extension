@@ -35,7 +35,7 @@ The fixture listens on loopback. If port 18669 is already in use, stop and ident
 
 Use the keyboard to read and traverse the popup, and record visible focus and readability. No transfer or external application is sent by reading.
 
-The same Read action also supports a public Lever job at exactly `https://jobs.lever.co/<site>/<posting-id>`. The site is 1–80 ASCII letters, digits, hyphens or underscores, starting with a letter or digit; the posting ID is a nonzero, lowercase, hyphenated UUID. The address cannot include a query, fragment, extra slash or application path. The job header must contain one visible, plain job heading and one visible link to the same job's application form. The extension checks the link without opening it; other structures may not be verifiable. The preview captures the title, full address, source, posting ID and read time, but not the employer or description. It does not read or submit an application. Reading does not send the listing.
+The same Read action also supports a public Lever job at exactly `https://jobs.lever.co/<site>/<posting-id>`. The site name starts with a letter or digit and contains 1–80 ASCII letters, digits, hyphens or underscores. The posting ID is a nonzero, lowercase, hyphenated UUID. The address cannot include a query, fragment, extra slash or application path. The job header must contain one visible, plain job heading and one visible link to the same job's application form. The extension checks the link without opening it. The preview contains the title, full address, source, posting ID and read time. The employer and description are left blank. Reading keeps the job in your browser and leaves the application form untouched.
 
 ## Check safe failure and recovery
 
