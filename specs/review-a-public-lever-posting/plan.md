@@ -6,3 +6,7 @@
 4. Update initial scope, unsupported, preview, permission, delivery, compatibility and arrival copy. Make the compact summary identify Lever and the current job. Keep the full URL and source details available, with long text wrapping. Explain that sending saves locally, that the first Lever job updates the inbox and that older desktops cannot read it. Give one clear next action on each outcome. Reuse the existing focus and announcement behavior, package boundaries and synthetic Odoo support.
 
 Verify using synthetic content only. Independent review precedes implementation and installed acceptance. A source change, identity mismatch or incomplete check remains a hold for that claim.
+
+## Keep the local decision together after permission
+
+The focused Send may already fit while the preceding destination has scrolled above the popup. Use the existing decision bounds for the owned permission handoff to an enabled current Send. Respect the existing reading, selection, blur and permission interruption rules. Keep the action reachable when its surrounding information is taller than the viewport. Preserve the existing text, single scroll surface, details, tab order, consent scope and recovery paths.
