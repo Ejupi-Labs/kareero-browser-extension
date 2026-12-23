@@ -28,7 +28,7 @@ const refused = [
   url.replace(job.source.listingId, '00000000-0000-0000-0000-000000000000'),
 ];
 
-function read({ page = url, expected = url, title = job.title, link = page + '/apply', hidden = false,
+function read({ page = url, expected = url, title = job.title, link = page + '/apply', base = page, hidden = false,
   editable = false, ambiguous = false, hiddenLink = false, visibilityState = 'visible', extraLink = false,
   nested = false, form = false, missing = false, timestamp = job.observedAt } = {}) {
   const saved = ['document', 'location', 'getComputedStyle'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
@@ -44,6 +44,7 @@ function read({ page = url, expected = url, title = job.title, link = page + '/a
   const text = { nodeType: 3, nodeValue: title };
   titleNode.childNodes = nested ? [Object.assign(element('BUTTON', titleNode), { childNodes: [text] })] : [text];
   const apply = element('A', header, { href: link });
+  Object.defineProperty(apply, 'href', { get: () => new URL(link, base).href });
   apply.hidden = hiddenLink;
   const headings = ambiguous ? [titleNode, element('H2', header)] : [titleNode];
   const links = extraLink ? [apply, element('A', header, { href: unrelated + '/apply' })] : [apply];
@@ -73,6 +74,14 @@ test('reads only the visible public title and the reviewed Lever posting identit
   assert.equal(read({ link: new URL(url).pathname + '/apply' }).kind, 'preview');
   assert.equal(read({ page: unrelated }).kind, 'changed');
   assert.equal(read({ page: unrelated, expected: unrelated }).observation.source.listingId, secondId);
+});
+
+test('a root-relative apply link must resolve to the reviewed posting on the same origin', () => {
+  const link = new URL(url).pathname + '/apply';
+  const base = 'https://other.invalid/jobs/';
+  assert.equal(read({ link, base }).kind, 'unverifiable');
+  assert.equal(read({ link, base: 'https://jobs.lever.co/other/' }).kind, 'preview');
+  assert.equal(read({ link: url + '/apply', base }).kind, 'preview');
 });
 
 test('withholds applications, private address components and ambiguous headings', () => {
