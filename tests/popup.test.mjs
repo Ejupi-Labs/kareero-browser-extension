@@ -5827,7 +5827,7 @@ test('the public posting starts unread and shows only the reviewed identity befo
   assert.deepEqual(popup.calls, ['load']);
   await popup.controller.send(); await flush();
   assert.deepEqual(popup.calls, ['load', 'send']);
-  assert.match(node('delivery-message').textContent, /Browser inbox/);
+  assert.equal(node('delivery-message').textContent, 'Listing saved. Open Browser inbox in Kareero to choose a goal.');
   assert.equal(node('destination').hidden, true);
 });
 
