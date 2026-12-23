@@ -1034,6 +1034,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       cancelCollapse();
       if (reveal) {
         current = moveFocus(target, feedback, true);
+        // The permission prompt can leave Send visible while the local inbox
+        // and upgrade warning are just above the viewport.
+        if (target === controls.send && available(target) && immediateTarget(read, target, false)) {
+          current.decision = true;
+        }
         schedule(current);
       } else {
         target.focus({preventScroll: true});
