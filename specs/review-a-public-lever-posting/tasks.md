@@ -1,0 +1,7 @@
+# Ordered checks and delivery
+
+- [ ] T001 Confirm independent review of the two contracts and shared examples. Preserve the previous package and controlled screenshots for comparison.
+- [ ] T002 Reproduce the unsupported job in extraction and review. Cover observer scope, malformed URLs, visible and hidden headings, changed job and application link. Add the supported reader and exact canonicalization. (FR-01, FR-02)
+- [ ] T003 Add missing and stale compatibility, malformed replies, timeout, lost response, retry and permission tests before extending background delivery. Demonstrate the original recovery record survives. (FR-04)
+- [ ] T004 Exercise the actual popup with both sources, missing fields, another job with the same title and changed content. Update presentation and focus. Verify the supported package boundaries and instructions. (FR-03, FR-05)
+- [ ] T005 Execute [the walkthrough](quickstart.md) and obtain independent functional, visual and code review. Record the exact host, packages and platform and preserve unverified pairings as open.
