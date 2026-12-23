@@ -1298,3 +1298,93 @@ test('Retry after contention separates grant use, occupied result and later rece
     assert.equal(/reached Kareero/.test(view().delivery.message), lost);
   });
 });
+
+const leverCapture = {
+  ...capture, observation: {
+    schemaVersion: 2, title: 'Technicienne de laboratoire – Genève', employer: null, excerpt: null,
+    observedAt: '2026-04-20T08:30:45.123Z',
+    source: { origin: 'https://jobs.lever.co', kind: 'lever-posting', listingId: '46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d',
+      originalUrl: 'https://jobs.lever.co/linden-lab/46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d' },
+  },
+};
+const supportFor = sent => ({ version: 1, kind: 'LISTING_SUPPORT_RESULT', exchangeId: sent.exchangeId,
+  schemaVersion: 2, sourceKind: 'lever-posting' });
+
+test('asks the paired receiver without content, then recovers one lost Lever receipt on Check', async () => {
+  const h = harness();
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : null);
+  await h.broker(message('load'));
+  assert.equal(h.outbound.length, 0);
+  const lost = await h.broker(message('send', leverCapture));
+  assert.equal(lost.outcome, 'UNCONFIRMED');
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT']);
+  const [probe, submit] = h.outbound;
+  assert.deepEqual(probe, { kind: 'LISTING_SUPPORT', version: 1, exchangeId: probe.exchangeId });
+  assert.equal(new Set([probe.exchangeId, submit.exchangeId, submit.operationId]).size, 3);
+  assert.equal(submit.payloadSha256, 'a3c5a45b90dd31379afe92b2d99553819cb9e5965fcef23638c7f30b6d6708a0');
+  assert.deepEqual(submit.payload, leverCapture.observation);
+  assert.doesNotMatch(JSON.stringify(h.dataWrites), /Technicienne|jobs\.lever|linden-lab/);
+  const reopened = h.create();
+  h.host(sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { commitReceiptId: receiptId,
+    committedExchangeId: submit.exchangeId, currentSlot: { state: 'MATCHING_CURRENT', checkedAt: observedCheck } }));
+  assert.equal((await reopened(message('check'))).received, true);
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT', 'STATUS']);
+  assert.equal(h.outbound[2].operationId, submit.operationId);
+  assert.equal(h.outbound[2].payloadSha256, submit.payloadSha256);
+});
+
+test('missing or contradictory support never replaces a previous receipt or sends a public job', async () => {
+  for (const respond of [() => null, () => { throw new Error('Older host'); },
+    () => new Promise(() => {}), sent => ({ ...supportFor(sent), exchangeId: id(87) }),
+    sent => ({ ...supportFor(sent), schemaVersion: 1 }), sent => ({ ...supportFor(sent), version: 2 }),
+    sent => ({ ...supportFor(sent), kind: 'STATUS_RESULT' }), sent => ({ ...supportFor(sent), sourceKind: 'other' }),
+    sent => ({ ...supportFor(sent), received: true })]) {
+    const h = harness();
+    h.host(sent => answer(sent, 'COMMITTED', commit));
+    assert.equal((await h.broker(message('send', capture))).received, true);
+    h.host(sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { ...commit, currentSlot: empty }));
+    assert.equal((await h.broker(message('check'))).canSend, true);
+    const previous = structuredClone(h.share()), writes = h.dataWrites.length;
+    h.host(respond);
+    const withheld = await h.broker(message('send', leverCapture, null, id(10)));
+    assert.equal(withheld.outcome, 'SUPPORT_UNAVAILABLE');
+    assert.equal(withheld.operationToken, previous.operationId);
+    assert.equal(withheld.received, true);
+    assert.equal(withheld.canCheck, true);
+    assert.equal(h.dataWrites.length, writes);
+    assert.deepEqual(h.share(), previous);
+    assert.deepEqual(h.outbound.map(item => item.kind), ['SUBMIT', 'STATUS', 'LISTING_SUPPORT']);
+  }
+});
+
+test('checks the exact page on each side of the capability wait without reserving the send', async () => {
+  const h = harness();
+  h.current(false);
+  assert.equal((await h.broker(message('send', leverCapture))).outcome, 'STALE_PREVIEW');
+  assert.equal(h.outbound.length, 0);
+  h.current(true);
+  h.host(sent => { h.current(false); return supportFor(sent); });
+  assert.equal((await h.broker(message('send', leverCapture))).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT']);
+  assert.deepEqual(h.dataWrites, []);
+});
+
+test('a later deliberate Lever retry rechecks support and preserves the exact granted operation', async () => {
+  const h = harness();
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : null);
+  await h.broker(message('send', leverCapture));
+  h.host(sent => answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: empty, retryExchangeId: id(62) }));
+  const status = await h.broker(message('check'));
+  assert.equal(status.canRetry, true);
+  const saved = structuredClone(h.share());
+  h.host(() => null);
+  assert.equal((await h.broker(message('retry', leverCapture, status.retryToken))).outcome, 'SUPPORT_UNAVAILABLE');
+  assert.deepEqual(h.share(), saved);
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : answer(sent, 'COMMITTED', {
+    commitReceiptId: receiptId, committedExchangeId: sent.exchangeId }));
+  const confirmed = await h.broker(message('retry', leverCapture, status.retryToken));
+  assert.equal(confirmed.received, true);
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT', 'STATUS', 'LISTING_SUPPORT', 'LISTING_SUPPORT', 'SUBMIT']);
+  assert.equal(h.outbound.at(-1).operationId, operationId);
+  assert.equal(h.outbound.at(-1).exchangeId, status.retryToken);
+});
