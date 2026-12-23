@@ -5791,3 +5791,106 @@ test('Firefox permission denial before a recovery Check sends no status or listi
   assert.equal(actions.length, actionCount);
   assert.deepEqual(f.snapshot(), before);
 });
+
+const leverPreview = {
+  schemaVersion: 2, title: 'Technicienne de laboratoire – Genève', employer: null, excerpt: null, observedAt: timestamp,
+  source: { kind: 'lever-posting', listingId: '46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d', origin: 'https://jobs.lever.co',
+    originalUrl: 'https://jobs.lever.co/linden-lab/46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d' },
+};
+const publicTab = { ...tab, url: leverPreview.source.originalUrl };
+const leverPage = {
+  query: () => [publicTab],
+  read: listing => ({ kind: 'preview', observation: { ...leverPreview, observedAt: listing.observation.observedAt } }),
+};
+const leverRead = job => request => [{ frameId: 0, documentId: 'public-job', result: request.args
+  ? { kind: 'preview', observation: { ...job, observedAt: request.args[1] } } : true }];
+
+test('the public posting starts unread and shows only the reviewed identity before a separate Send', async t => {
+  const popup = await mountDeliveryPopup(t, leverPage, { readInitially: false });
+  const node = id => popup.elements.get(id);
+  assert.match(node('read-scope').textContent, /Lever/);
+  assert.match(node('read-scope').textContent, /Odoo/);
+  assert.deepEqual(popup.reads, []);
+  assert.deepEqual(popup.calls, ['load']);
+  await popup.controller.read();
+  assert.equal(node('send').hidden, false);
+  assert.equal(node('role').textContent, leverPreview.title);
+  assert.equal(node('url').textContent, publicTab.url);
+  assert.match(node('origin').textContent, /Lever/);
+  assert.doesNotMatch(node('origin').textContent, /Odoo/);
+  assert.match(node('source').textContent, /Lever/);
+  assert.ok(node('source').textContent.includes(leverPreview.source.listingId));
+  assert.match(node('company').textContent, /not captured/i);
+  assert.match(node('excerpt').textContent, /not captured/i);
+  assert.equal(node('inbox-compatibility').hidden, false);
+  assert.match(node('send').getAttribute('aria-describedby'), /destination/);
+  assert.deepEqual(popup.calls, ['load']);
+  await popup.controller.send(); await flush();
+  assert.deepEqual(popup.calls, ['load', 'send']);
+  assert.match(node('delivery-message').textContent, /Browser inbox/);
+  assert.equal(node('destination').hidden, true);
+});
+
+test('the read-only package previews the public job without a delivery offer or upgrade warning', async t => {
+  const popup = await mountDeliveryPopup(t, leverPage, { firefoxPreview: true });
+  assert.equal(popup.elements.get('role').textContent, leverPreview.title);
+  assert.equal(popup.elements.get('destination').hidden, true);
+  assert.equal(popup.elements.get('delivery').hidden, true);
+  assert.deepEqual(popup.calls, []);
+});
+
+test('a same-title job, mixed version or decorated address cannot supply another tab’s preview', async () => {
+  const otherId = '93e73c1c-8812-49e2-b1d2-dbe5e31fbd68';
+  const other = { ...leverPreview, source: { ...leverPreview.source,
+    listingId: otherId, originalUrl: publicTab.url.replace(leverPreview.source.listingId, otherId) } };
+  for (const [page, job] of [[publicTab, other], [publicTab, observation], [tab, leverPreview],
+    [publicTab, { ...leverPreview, employer: 'From site name' }], [publicTab, { ...leverPreview, source: { ...leverPreview.source, token: 'extra' } }]]) {
+    const f = setup({ query: () => [page], execute: leverRead(job) });
+    await f.controller.read();
+    assert.equal(f.states.at(-1).state, 'unverifiable');
+    assert.equal(f.states.at(-1).observation, null);
+    f.controller.dispose();
+  }
+  for (const suffix of ['?private=test', '/apply', '#fragment', '/']) {
+    const f = setup({ query: () => [{ ...publicTab, url: publicTab.url + suffix }] });
+    await f.controller.read();
+    assert.deepEqual(scripts(f.calls), []);
+    assert.match(f.states.at(-1).message, /Lever/);
+    f.controller.dispose();
+  }
+});
+
+test('a missing compatible desktop explains the next step without inventing a pending send', async () => {
+  const d = deliveryFixture({ send: async () => deliveryState('SUPPORT_UNAVAILABLE', { operationToken: null, canSend: true }) });
+  const f = setup({ query: leverPage.query, execute: leverRead(leverPreview), delivery: d.client });
+  await flush(); await f.controller.read(); await f.controller.send();
+  const result = f.states.at(-1);
+  assert.match(result.delivery.message, /update|compatible/i);
+  assert.match(result.delivery.message, /not sent|wasn’t sent|didn’t send/i);
+  assert.equal(result.delivery.received, false);
+  assert.equal(result.delivery.check, false);
+  assert.equal(result.delivery.retry, false);
+  assert.equal(result.delivery.send, true);
+  assert.equal(result.observation.title, leverPreview.title);
+  f.controller.dispose();
+});
+
+test('an unsupported desktop leaves Check attached to the original receipt', async () => {
+  const earlier = { operationToken: previousOperation, canCheck: true, received: true, canSend: true };
+  const checked = [];
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', earlier),
+    send: async () => deliveryState('SUPPORT_UNAVAILABLE', earlier),
+    check: async token => { checked.push(token); return deliveryState('RECORDED_FOR_THIS_SEND', earlier); },
+  });
+  const f = setup({ query: leverPage.query, execute: leverRead(leverPreview), delivery: d.client });
+  await flush(); await f.controller.read(); await f.controller.send();
+  const state = f.states.at(-1).delivery;
+  assert.equal(state.previous, true);
+  assert.equal(state.check, true);
+  assert.match(state.message, /compatible|update/i);
+  assert.match(state.message, /earlier|previous/i);
+  await f.controller.check();
+  assert.deepEqual(checked, [previousOperation]);
+  f.controller.dispose();
+});
