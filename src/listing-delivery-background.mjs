@@ -30,33 +30,68 @@ function sameStoredAttempt(record, expected) {
     record.approvedAt === expected.approvedAt;
 }
 
+function validBinding(binding) {
+  return exactObject(binding, ['tabId', 'windowId', 'documentId']) &&
+    [binding.tabId, binding.windowId].every(value => Number.isSafeInteger(value) && value >= 0) &&
+    typeof binding.documentId === 'string' && binding.documentId.length > 0 && binding.documentId.length <= 256;
+}
+
 function comparableCapture(capture) {
-  if (!exactObject(capture, ['observation', 'binding'])) return null;
+  if (!exactObject(capture, ['observation', 'binding']) || !validBinding(capture.binding)) return null;
   const binding = capture.binding;
-  if (!exactObject(binding, ['tabId', 'windowId', 'documentId']) ||
-    ![binding.tabId, binding.windowId].every(value => Number.isSafeInteger(value) && value >= 0) ||
-    typeof binding.documentId !== 'string' || binding.documentId.length === 0 || binding.documentId.length > 256) return null;
   const listing = canonicalListing(capture.observation);
   return listing ? { ...listing, binding } : null;
 }
 
-export async function captureIsCurrent(api, { binding, payload, bytes }, signal, firefoxPermission = null, popupFocus = null) {
-  let invalidated = !!signal?.aborted;
+function captureInvalidationEvents(api, binding, invalidate, firefox) {
   const bindings = [
     [api.tabs?.onActivated, ({ tabId, windowId }) => {
-      if (windowId === binding.windowId && tabId !== binding.tabId) invalidated = true;
+      if (windowId === binding.windowId && tabId !== binding.tabId) invalidate();
     }],
     [api.windows?.onFocusChanged, windowId => {
-      if (windowId !== binding.windowId) invalidated = true;
+      if (windowId !== binding.windowId) invalidate();
     }],
   ];
-  if (firefoxPermission) bindings.push(
-    [api.permissions?.onRemoved, () => { invalidated = true; }],
-    [api.tabs?.onRemoved, tabId => { if (tabId === binding.tabId) invalidated = true; }],
+  if (firefox) bindings.push(
+    [api.permissions?.onRemoved, invalidate],
+    [api.tabs?.onRemoved, tabId => { if (tabId === binding.tabId) invalidate(); }],
     [api.tabs?.onUpdated, (tabId, change) => {
-      if (tabId === binding.tabId && (change?.status === 'loading' || 'url' in (change ?? {}))) invalidated = true;
+      if (tabId === binding.tabId && (change?.status === 'loading' || 'url' in (change ?? {}))) invalidate();
     }],
   );
+  return bindings;
+}
+
+function firefoxApprovalLifetime(api, binding) {
+  const lifetime = new AbortController();
+  const listening = [];
+  function dispose() {
+    for (const [event, listener] of listening.splice(0)) {
+      try { event.removeListener(listener); } catch { /* Continue retiring the other witnesses. */ }
+    }
+  }
+  function invalidate() {
+    lifetime.abort();
+    dispose();
+  }
+  const bindings = captureInvalidationEvents(api, binding, invalidate, true);
+  try {
+    if (bindings.some(([event]) => typeof event?.addListener !== 'function' || typeof event.removeListener !== 'function')) {
+      invalidate();
+    } else {
+      for (const [event, listener] of bindings) {
+        if (lifetime.signal.aborted) break;
+        listening.push([event, listener]);
+        event.addListener(listener);
+      }
+    }
+  } catch { invalidate(); }
+  return { signal: lifetime.signal, dispose };
+}
+
+export async function captureIsCurrent(api, { binding, payload, bytes }, signal, firefoxPermission = null, popupFocus = null) {
+  let invalidated = !!signal?.aborted;
+  const bindings = captureInvalidationEvents(api, binding, () => { invalidated = true; }, firefoxPermission);
   if (invalidated || typeof api.windows?.get !== 'function' ||
       bindings.some(([event]) => typeof event?.addListener !== 'function' ||
       typeof event.removeListener !== 'function')) return false;
@@ -205,11 +240,11 @@ export function createDeliveryBroker({
     return value;
   }
 
-  async function exchange(request) {
+  async function exchange(request, beforeDispatch = null) {
     if (request.kind === 'STATUS' && checkStatusPermission &&
         !await bounded(checkStatusPermission, timeoutMs, false)) return null;
     const startedAt = now();
-    const reply = await bounded(() => sendNative(request), timeoutMs, null);
+    const reply = await bounded(() => beforeDispatch?.() === false ? null : sendNative(request), timeoutMs, null);
     return decodeReply(reply, request, startedAt, now());
   }
 
@@ -224,7 +259,7 @@ export function createDeliveryBroker({
     await Promise.resolve().then(() => writeRecord(record)).catch(() => {});
   }
 
-  async function submit(action, capture, previous, operationToken, retryToken, popupFocus) {
+  async function submit(action, capture, previous, operationToken, retryToken, lifetime) {
     const approval = comparableCapture(capture);
     const held = retainedOutcome(previous);
     const retry = action === 'retry';
@@ -259,13 +294,15 @@ export function createDeliveryBroker({
     };
     const publicPosting = approval.payload.schemaVersion === 2;
     const deadline = now() + timeoutMs;
+    const attemptSignal = lifetime?.signal;
+    const popupFocus = lifetime?.sample ? lifetime : null;
     const current = async () => {
-      if (publicPosting && now() >= deadline) return false;
+      if (attemptSignal?.aborted || (publicPosting && now() >= deadline)) return false;
       const witness = new AbortController();
-      const signal = popupFocus ? AbortSignal.any([witness.signal, popupFocus.signal]) : witness.signal;
+      const signal = attemptSignal ? AbortSignal.any([witness.signal, attemptSignal]) : witness.signal;
       try {
         const limit = publicPosting ? Math.min(deadline - now(), timeoutMs / (retry ? 4 : 5)) : timeoutMs / (retry ? 2 : 3);
-        return await bounded(() => checkCapture(approval, signal, popupFocus), limit, false);
+        return await bounded(() => checkCapture(approval, signal, popupFocus), limit, false) === true && !attemptSignal?.aborted;
       } finally {
         witness.abort();
       }
@@ -273,10 +310,11 @@ export function createDeliveryBroker({
     if (publicPosting) {
       // An older host rejects this source before it can record an operation.
       // Establish support without disclosing the page or changing recovery.
-      if (await current() !== true || popupFocus?.signal.aborted) return projection('STALE_PREVIEW', previous);
+      if (await current() !== true || attemptSignal?.aborted) return projection('STALE_PREVIEW', previous);
       const probe = { version: 1, kind: 'LISTING_SUPPORT', exchangeId: id([operationId, exchangeId, ...usedIds]) };
-      const reply = await bounded(() => sendNative(probe), Math.min(timeoutMs / 4, deadline - now()), null);
-      if (popupFocus?.signal.aborted) return projection('STALE_PREVIEW', previous);
+      const reply = await bounded(() => attemptSignal?.aborted || now() >= deadline ? null : sendNative(probe),
+        Math.min(timeoutMs / 4, deadline - now()), null);
+      if (attemptSignal?.aborted) return projection('STALE_PREVIEW', previous);
       if (!exactObject(reply, ['version', 'kind', 'exchangeId', 'schemaVersion', 'sourceKind']) ||
           reply.version !== 1 || reply.kind !== 'LISTING_SUPPORT_RESULT' || reply.exchangeId !== probe.exchangeId ||
           reply.schemaVersion !== 2 || reply.sourceKind !== 'lever-posting') {
@@ -285,23 +323,29 @@ export function createDeliveryBroker({
     }
     const prepared = retry ? null : { ...record, prepared: true };
     if (prepared) {
-      if (await current() !== true) return projection('STALE_PREVIEW', previous);
+      if (await current() !== true || attemptSignal?.aborted) return projection('STALE_PREVIEW', previous);
       try { await writeRecord(prepared); } catch { return recoverWrite(previous, record); }
       pendingReadback = null;
     }
     status = null;
-    if (await current() !== true) {
+    if (await current() !== true || attemptSignal?.aborted) {
       return prepared ? restoreAfterStale(previous, record) : projection('STALE_PREVIEW', previous);
     }
     // A successful write is required for dispatch. Rejoin the reviewed fields
     // afterward because they may have changed while that write was pending.
     try { await writeRecord(record); } catch { return recoverWrite(previous, record); }
     pendingReadback = null;
-    if (await current() !== true || popupFocus?.signal.aborted || (publicPosting && now() >= deadline)) {
+    if (await current() !== true || attemptSignal?.aborted || (publicPosting && now() >= deadline)) {
       return restoreAfterStale(previous, record);
     }
     const request = { version: 1, kind: 'SUBMIT', exchangeId, operationId, payloadSha256, payload: approval.payload };
-    const result = await exchange(request).catch(() => null);
+    let dispatched = false;
+    const result = await exchange(request, () => {
+      if (attemptSignal?.aborted || (publicPosting && now() >= deadline)) return false;
+      dispatched = true;
+      return true;
+    }).catch(() => null);
+    if (!dispatched) return restoreAfterStale(previous, record);
     if (!result || result.outcome === 'UNAVAILABLE' ||
       (result.receipt && result.receipt.committedExchangeId !== exchangeId)) return projection('UNCONFIRMED', record);
     if (result.receipt) await rememberReceipt(record, result.receipt);
@@ -350,7 +394,7 @@ export function createDeliveryBroker({
     return projection(result.outcome, record, result.currentSlot);
   }
 
-  async function perform(message, popupFocus) {
+  async function perform(message, lifetime) {
     const required = ['channel', 'action'];
     const action = message?.action;
     if (message?.channel !== 'listing-delivery' || !['load', 'send', 'check', 'retry'].includes(action)) return unavailable();
@@ -368,13 +412,13 @@ export function createDeliveryBroker({
         canSend: !record || !!(record.initialRefused || record.prepared), canRetry: false, retryToken: null,
       };
       case 'send':
-      case 'retry': return submit(action, message.capture, record, message.operationToken, message.retryToken, popupFocus);
+      case 'retry': return submit(action, message.capture, record, message.operationToken, message.retryToken, lifetime);
       case 'check': return check(record, message.operationToken);
     }
   }
 
-  return (message, popupFocus) => {
-    const next = queue.then(() => perform(message, popupFocus)).catch(unavailable);
+  return (message, lifetime) => {
+    const next = queue.then(() => perform(message, lifetime)).catch(unavailable);
     queue = next;
     return next;
   };
@@ -464,7 +508,13 @@ export function installDelivery(api, firefoxPermission = null, windowClients = g
   });
   runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.channel !== 'listing-delivery' || !fromPopup(sender)) return false;
-    if (firefoxPermission) return broker(message);
+    if (firefoxPermission) {
+      if (!['send', 'retry'].includes(message.action) || !validBinding(message.capture?.binding)) return broker(message);
+      // Firefox uses a one-shot popup message. Keep its foreground and permission
+      // witnesses across the broker queue, compatibility probe and storage waits.
+      const lifetime = firefoxApprovalLifetime(api, message.capture.binding);
+      return broker(message, lifetime).finally(lifetime.dispose);
+    }
     if (message.action !== 'load' && message.action !== 'check') return false;
     void broker(message).then(sendResponse);
     return true;
