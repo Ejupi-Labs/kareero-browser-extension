@@ -1388,3 +1388,28 @@ test('a later deliberate Lever retry rechecks support and preserves the exact gr
   assert.equal(h.outbound.at(-1).operationId, operationId);
   assert.equal(h.outbound.at(-1).exchangeId, status.retryToken);
 });
+
+test('rechecks the actual Lever address and visible content in the reviewed document and top frame', async () => {
+  const { binding, observation: job } = leverCapture;
+  const approved = { ...canonicalListing(job), binding };
+  const page = { id: 7, windowId: 3, active: true, url: job.source.originalUrl };
+  const reads = [];
+  let top = job;
+  const api = {
+    tabs: { query: async () => [page], onActivated: browserEvent() },
+    windows: { onFocusChanged: browserEvent(), get: async id => ({ id, focused: true }) },
+    scripting: { executeScript: async ({ target, args }) => {
+      reads.push(args);
+      return [{ frameId: 0, documentId: binding.documentId,
+        result: { kind: 'preview', observation: target.documentIds ? job : top } }];
+    } },
+  };
+  assert.equal(await captureIsCurrent(api, approved), true);
+  assert.deepEqual(reads, Array(2).fill([page.url, job.observedAt, true]));
+  top = { ...job, title: 'Other position' };
+  assert.equal(await captureIsCurrent(api, approved), false);
+  page.url += '/apply';
+  const before = reads.length;
+  assert.equal(await captureIsCurrent(api, approved), false);
+  assert.equal(reads.length, before);
+});
