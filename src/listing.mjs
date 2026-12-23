@@ -71,11 +71,12 @@ export function extractListing(expectedUrl, observedAt, requireVisible = false) 
       const { text: title, cut } = safeText(headings[0]);
       if (cut || !title || title.length > 200 || badUnicode(title) || /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(title)) return {kind: 'unverifiable'};
 
-      // Only inspect the local link attribute. Never follow it or read a form.
+      // A document base can redirect a root-relative link. Inspect both values without following it.
       const links = header.querySelectorAll('a[href]');
       if (links.length !== 1 || !visible(links[0])) return {kind: 'unverifiable'};
       const href = links[0].getAttribute('href');
-      if (href !== expectedUrl + '/apply' && href !== new URL(expectedUrl).pathname + '/apply') return {kind: 'unverifiable'};
+      if ((href !== expectedUrl + '/apply' && href !== new URL(expectedUrl).pathname + '/apply') ||
+          links[0].href !== expectedUrl + '/apply') return {kind: 'unverifiable'};
       if (location.href !== expectedUrl || (requireVisible && document.visibilityState !== 'visible')) return {kind: 'changed'};
       return { kind: 'preview', observation: {
         schemaVersion: 2, title, employer: null, excerpt: null, observedAt,
