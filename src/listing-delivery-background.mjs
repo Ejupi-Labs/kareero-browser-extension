@@ -1,4 +1,4 @@
-import { extractListing, FIXTURE_URL } from './listing.mjs';
+import { extractListing } from './listing.mjs';
 import { canonicalListing, decodeReply, digestValue, exactObject, HOST_NAME, listingDigest, uuid } from './listing-delivery-protocol.mjs';
 
 const STORAGE_KEY = 'listingDelivery';
@@ -72,7 +72,7 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal,
     if (invalidated) return false;
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     const t = Array.isArray(tabs) && tabs.length === 1 ? tabs[0] : null;
-    if (invalidated || t?.active !== true || t.id !== binding.tabId || t.windowId !== binding.windowId || t.url !== FIXTURE_URL) return false;
+    if (invalidated || t?.active !== true || t.id !== binding.tabId || t.windowId !== binding.windowId || t.url !== payload.source.originalUrl) return false;
     const window = await api.windows.get(binding.windowId);
     if (invalidated || window?.id !== binding.windowId || typeof window.focused !== 'boolean') return false;
     if (!popupFocus) return window.focused;
@@ -83,7 +83,7 @@ export async function captureIsCurrent(api, { binding, payload, bytes }, signal,
   const stillReviewed = async target => {
     if (invalidated) return false;
     const extracted = await api.scripting.executeScript({
-      target: { tabId: binding.tabId, ...target }, func: extractListing, args: [FIXTURE_URL, payload.observedAt, true],
+      target: { tabId: binding.tabId, ...target }, func: extractListing, args: [payload.source.originalUrl, payload.observedAt, true],
     });
     if (invalidated || !exactFrame(extracted) || !exactObject(extracted[0].result, ['kind', 'observation']) ||
       extracted[0].result.kind !== 'preview') return false;
@@ -257,15 +257,32 @@ export function createDeliveryBroker({
       version: 1, operationId, payloadSha256, attemptExchangeId: exchangeId,
       approvedAt: retry ? previous.approvedAt : now(), receipt: null, initialRefused: false, priorReceipt, prepared: false,
     };
+    const publicPosting = approval.payload.schemaVersion === 2;
+    const deadline = now() + timeoutMs;
     const current = async () => {
+      if (publicPosting && now() >= deadline) return false;
       const witness = new AbortController();
       const signal = popupFocus ? AbortSignal.any([witness.signal, popupFocus.signal]) : witness.signal;
       try {
-        return await bounded(() => checkCapture(approval, signal, popupFocus), timeoutMs / (retry ? 2 : 3), false);
+        const limit = publicPosting ? Math.min(deadline - now(), timeoutMs / (retry ? 4 : 5)) : timeoutMs / (retry ? 2 : 3);
+        return await bounded(() => checkCapture(approval, signal, popupFocus), limit, false);
       } finally {
         witness.abort();
       }
     };
+    if (publicPosting) {
+      // An older host rejects this source before it can record an operation.
+      // Establish support without disclosing the page or changing recovery.
+      if (await current() !== true || popupFocus?.signal.aborted) return projection('STALE_PREVIEW', previous);
+      const probe = { version: 1, kind: 'LISTING_SUPPORT', exchangeId: id([operationId, exchangeId, ...usedIds]) };
+      const reply = await bounded(() => sendNative(probe), Math.min(timeoutMs / 4, deadline - now()), null);
+      if (popupFocus?.signal.aborted) return projection('STALE_PREVIEW', previous);
+      if (!exactObject(reply, ['version', 'kind', 'exchangeId', 'schemaVersion', 'sourceKind']) ||
+          reply.version !== 1 || reply.kind !== 'LISTING_SUPPORT_RESULT' || reply.exchangeId !== probe.exchangeId ||
+          reply.schemaVersion !== 2 || reply.sourceKind !== 'lever-posting') {
+        return { ...projection('SUPPORT_UNAVAILABLE', previous), canRetry: false, retryToken: null };
+      }
+    }
     const prepared = retry ? null : { ...record, prepared: true };
     if (prepared) {
       if (await current() !== true) return projection('STALE_PREVIEW', previous);
@@ -280,7 +297,9 @@ export function createDeliveryBroker({
     // afterward because they may have changed while that write was pending.
     try { await writeRecord(record); } catch { return recoverWrite(previous, record); }
     pendingReadback = null;
-    if (await current() !== true || popupFocus?.signal.aborted) return restoreAfterStale(previous, record);
+    if (await current() !== true || popupFocus?.signal.aborted || (publicPosting && now() >= deadline)) {
+      return restoreAfterStale(previous, record);
+    }
     const request = { version: 1, kind: 'SUBMIT', exchangeId, operationId, payloadSha256, payload: approval.payload };
     const result = await exchange(request).catch(() => null);
     if (!result || result.outcome === 'UNAVAILABLE' ||
