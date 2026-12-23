@@ -5805,6 +5805,36 @@ const leverPage = {
 const leverRead = job => request => [{ frameId: 0, documentId: 'public-job', result: request.args
   ? { kind: 'preview', observation: { ...job, observedAt: request.args[1] } } : true }];
 
+test('granting access keeps the Odoo permission answer in view when the full decision is too tall', async t => {
+  const grant = deferred();
+  t.after(() => grant.resolve(true));
+  let effective = {permissions: [], data_collection: []};
+  const popup = await mountDeliveryPopup(t, {}, {flow: false, firefoxPermission: {
+    async getAll() { return effective; },
+    request() { return grant.promise; },
+  }});
+  const {doc, view, scroll, elements} = popup;
+  const [allow, answer] = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission').children;
+  const send = elements.get('send'), destination = elements.get('destination');
+  doc.documentElement.clientHeight = view.visualViewport.height = 260;
+  documentBox(allow, scroll, 300, 358);
+  documentBox(destination, scroll, 60, 235);
+  documentBox(answer, scroll, 243, 314);
+  documentBox(send, scroll, 330, 389);
+  scroll.scrollTop = 260;
+  view.dispatchEvent(new Event('scroll'));
+  allow.focus();
+  await allow.listeners.get('click')({isTrusted: true});
+  effective = firefoxGrants;
+  grant.resolve(true);
+  await flush();
+  popup.reveal();
+  assert.equal(doc.activeElement, send);
+  containsAction(send, answer, 260);
+  assert.equal(scroll.scrollTop, 243);
+  assert.deepEqual(popup.calls, ['load']);
+});
+
 test('granting local delivery keeps the full destination above the focused Send when it fits', async t => {
   for (const route of ['direct grant', 'onAdded readback', 'short toolbar', 'later scroll', 'selection']) {
     await t.test(route, async subtest => {
