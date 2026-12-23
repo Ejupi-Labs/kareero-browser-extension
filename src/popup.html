@@ -15,7 +15,7 @@
         <span>Kareero</span>
         <h1 id="page-title">Listing preview</h1>
       </header>
-      <p id="read-scope">Preview the supported Odoo listing in this tab. Reading keeps it in your browser.</p>
+      <p id="read-scope">Preview a public Lever job or the Odoo example. Reading keeps it in your browser.</p>
       <p id="changed-page-warning" class="status" hidden></p>
       <button id="read" type="button" aria-describedby="read-scope">Read this listing</button>
       <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -25,7 +25,7 @@
       <p id="company" dir="auto"></p>
       <div class="provenance"><span id="origin"></span><time id="read-time"></time></div>
     </section>
-    <p id="destination" hidden>To <strong>Browser inbox</strong> on this device. <span>No application will be sent.</span></p>
+    <p id="destination" hidden>To <strong>Browser inbox</strong> on this device. <span>No application will be sent.</span><span id="inbox-compatibility" hidden>Saving a Lever job updates your inbox. Older versions of Kareero can’t open it.</span></p>
     <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
       <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
       <div id="delivery-status" class="delivery-status" role="group" aria-label="Delivery result" aria-describedby="delivery-message" tabindex="-1" hidden>
@@ -41,7 +41,7 @@
     </section>
     <details id="transfer-info" hidden>
       <summary>What goes to Kareero</summary>
-      <p>Send passes the title, employer if listed, excerpt, original URL, source, listing ID and read time to your local Browser inbox. Use the desktop pairing for this browser profile.</p>
+      <p>Send passes the title, employer and excerpt when captured, original URL, source, listing ID and read time to your local Browser inbox. Use the desktop pairing for this browser profile.</p>
     </details>
     <section id="preview" class="preview" aria-labelledby="details-heading" hidden>
       <h2 id="details-heading">Listing details</h2>
@@ -54,7 +54,7 @@
       </dl>
       <h3>Listing excerpt</h3>
       <p id="excerpt" class="excerpt" dir="auto"></p>
-      <p class="note">Up to 1,000 characters are shown.</p>
+      <p class="note" id="excerpt-limit">Up to 1,000 characters are shown.</p>
     </section>
   </main>
 </body>

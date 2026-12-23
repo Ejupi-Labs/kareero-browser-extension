@@ -107,6 +107,8 @@ button.secondary:hover { filter: brightness(.92); }
   border-top: 1px solid var(--rule);
 }
 .listing-preview #destination { line-height: 1.4; }
+.listing-preview #inbox-compatibility:not([hidden]) { margin-top: 4px; }
+.listing-preview #source { overflow-wrap: anywhere; }
 .listing-preview #destination span { display: block; font-size: .94rem; color: var(--muted); }
 .listing-preview #read-panel[data-preview="true"] ~ section #allow-local-delivery,
 .listing-preview:has(#read[hidden]) #read-again,
@@ -142,7 +144,7 @@ button.secondary:hover { filter: brightness(.92); }
   border: 0;
   padding-top: 0;
 }
-.listing-preview:has(#delivery[data-previous="true"]) #destination span { display: none; }
+.listing-preview:has(#delivery[data-previous="true"]) #destination span:not(#inbox-compatibility) { display: none; }
 .listing-preview:has(#delivery[data-previous="true"]) #local-delivery-status { margin-top: 0; }
 .listing-preview #delivery[data-previous="true"] button { margin-top: 8px; }
 .listing-preview #delivery[data-previous="true"] #previous-send { margin-top: 10px; padding-top: 6px; }

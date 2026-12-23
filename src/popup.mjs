@@ -1,12 +1,12 @@
-import { extractListing, FIXTURE_URL } from './listing.mjs';
+import { extractListing, FIXTURE_URL, isLeverObservation, leverPostingId } from './listing.mjs';
 
 const messages = {
   initial: '',
   reading: 'Reading this listing…',
   preview: 'Listing ready to review.',
   inaccessible: 'Kareero couldn’t read this tab. Keep viewing the page, or reopen the browser action on a supported listing and try again.',
-  unsupported: 'Open a supported Odoo job listing, then try again.',
-  unverifiable: 'This listing couldn’t be verified. Open it from the Odoo jobs list and try again.',
+  unsupported: 'Open a supported Odoo job listing or a public Lever job without tracking parameters. Choose the job page before applying.',
+  unverifiable: 'This listing couldn’t be verified. Open the job from the Lever or Odoo listings and read it again.',
   changed: 'The page changed. Open the listing you want and read it again.',
   stale: 'This preview is no longer available for sending. Read the listing again before trying.',
   unavailable: 'Couldn’t read this listing right now. Try again.',
@@ -16,8 +16,10 @@ const messages = {
 function exactKeys(value, keys) {
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join('|') === [...keys].sort().join('|');
 }
-function validObservation(value, timestamp) {
+function validObservation(value, timestamp, originalUrl) {
   if (!exactKeys(value, ['schemaVersion', 'source', 'title', 'employer', 'excerpt', 'observedAt']) || !exactKeys(value.source, ['kind', 'origin', 'listingId', 'originalUrl'])) return false;
+  if (value.source.originalUrl !== originalUrl || value.observedAt !== timestamp) return false;
+  if (value.schemaVersion === 2) return isLeverObservation(value);
   const validText = (text, max) => typeof text === 'string' && text.length > 0 && text.length <= max && !/[\u0000-\u001f\u007f-\u009f]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
   return value.schemaVersion === 1 && value.source.kind === 'odoo-recruitment' && value.source.origin === 'http://127.0.0.1:18669' && value.source.listingId === '1' && value.source.originalUrl === FIXTURE_URL && validText(value.title, 200) && (value.employer === null || validText(value.employer, 200)) && (value.excerpt === null || validText(value.excerpt, 1000)) && value.observedAt === timestamp && new TextEncoder().encode(JSON.stringify(value)).length <= 16384;
 }
@@ -34,7 +36,7 @@ function boundedDelivery(promise, timeoutMs) {
   });
 }
 
-const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED']);
+const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED', 'SUPPORT_UNAVAILABLE']);
 const safeDelivery = (received = false, canCheck = false, operationToken = null) => ({outcome: 'UNCONFIRMED', currentSlot: null, received, priorReceived: false, canCheck, canRetry: false, canSend: false, retryToken: null, operationToken});
 const retryId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 function normalizedDelivery(value, fresh = false) {
@@ -44,6 +46,8 @@ function normalizedDelivery(value, fresh = false) {
   if (value.operationToken !== null && !retryId(value.operationToken)) return null;
   if ((value.received || value.canCheck || value.canRetry) && value.operationToken === null) return null;
   if (value.canRetry ? !retryId(value.retryToken) : value.retryToken !== null) return null;
+  if (value.outcome === 'SUPPORT_UNAVAILABLE' &&
+      (value.currentSlot !== null || value.canRetry || value.canCheck !== (value.operationToken !== null))) return null;
   if (value.outcome === 'PREVIOUS_CHECK_REQUIRED' && (value.operationToken === null || !value.canCheck || value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   if (value.outcome === 'NOT_DISPATCHED' && (value.operationToken === null || value.received || !value.canCheck || !value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   let slot = value.currentSlot;
@@ -56,11 +60,16 @@ function normalizedDelivery(value, fresh = false) {
   if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
   if (!fresh) slot = null;
   const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
-  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received);
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.outcome === 'SUPPORT_UNAVAILABLE' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
 function deliveryCopy(state, checked, freshPreview) {
   if (!state || state.outcome === 'EMPTY') return '';
+  if (state.outcome === 'SUPPORT_UNAVAILABLE') {
+    const earlier = state.received ? ' The earlier receipt is still available.' :
+      state.canCheck ? ' Check the original send before retrying.' : '';
+    return 'This listing wasn’t sent. Update or reconnect the Kareero desktop app to save Lever jobs.' + earlier;
+  }
   if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return state.received
     ? 'An earlier send reached Kareero. Check the previous send to continue.'
     : 'Check the previous send before sending this listing.';
@@ -114,11 +123,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
     const previous = history && (!attemptCapture || capture !== attemptCapture) && !(readState === 'stale' && !attemptToken);
     const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
-    const result = deliveryState?.outcome === 'UNAVAILABLE' && !history
+    const arrived = capture?.observation.schemaVersion === 2 && capture === attemptCapture &&
+      deliveryState?.outcome === 'COMMITTED' && deliveryState.received;
+    const result = arrived ? 'Listing saved. Open Browser inbox in Kareero to choose a goal.'
+      : deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
       : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture);
     const earlierReceipt = priorReceipt && !deliveryState?.received;
-    const summary = previous && deliveryState.outcome !== 'PREVIOUS_CHECK_REQUIRED' ? `Previous send: ${result}` : result;
+    const summary = previous && !['PREVIOUS_CHECK_REQUIRED', 'SUPPORT_UNAVAILABLE'].includes(deliveryState.outcome) ? `Previous send: ${result}` : result;
     const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;
     const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
     const sending = deliveryBusy === 'send';
@@ -173,7 +185,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     let tab;
     try { tab = await activeTab(); } catch { return {state: 'inaccessible'}; }
     if (!tab) return {state: 'inaccessible'};
-    if (tab.url !== FIXTURE_URL) return {state: 'unsupported'};
+    if (tab.url !== FIXTURE_URL && !leverPostingId(tab.url)) return {state: 'unsupported'};
     if (disposed || token !== generation) return null;
     context = tab;
     let documentId;
@@ -198,7 +210,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     if (disposed || token !== generation) return null;
     if (!sameTab(tab, afterWitness)) return {state: 'changed'};
     if (data?.kind === 'changed') return {state: 'changed'};
-    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp)) return {state: 'unverifiable'};
+    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp, tab.url)) return {state: 'unverifiable'};
     return {state: 'preview', observation: data.observation, binding: {tabId: tab.id, windowId: tab.windowId, documentId}};
   }
   async function read() {
@@ -252,7 +264,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }).catch(() => null);
     const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
       && next?.operationToken === predecessor.token
-      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW'].includes(next.outcome);
+      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW', 'SUPPORT_UNAVAILABLE'].includes(next.outcome);
     const restorePredecessor = next => {
       const saved = predecessor; predecessor = null;
       attemptCapture = saved.previousAttempt; attemptToken = saved.token;
@@ -273,8 +285,12 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       if (kind === 'check' && newerView) { render(null, layoutChange); return; }
       const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
       const previousCheck = kind === 'send' && next?.outcome === 'PREVIOUS_CHECK_REQUIRED' && previousToken !== null && next.operationToken === previousToken;
-      const correlated = !!next && (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck)
-        && (stalePrevious || previousCheck || next.operationToken === expectedOperation);
+      const unsupported = next?.outcome === 'SUPPORT_UNAVAILABLE';
+      const correlated = !!next && (unsupported
+        ? (kind === 'send' || kind === 'retry') && current?.observation.schemaVersion === 2 &&
+          next.operationToken === previousToken && next.received === state.received
+        : (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck) &&
+          (stalePrevious || previousCheck || next.operationToken === expectedOperation));
       if (!correlated) {
         deliveryState = safeDelivery(!!deliveryState?.received, !!deliveryState?.canCheck, deliveryState?.operationToken ?? null);
         if (kind === 'check') deliveryChecked = true;
@@ -282,7 +298,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
         if (kind === 'send' || kind === 'retry' || kind === 'check' && next.outcome !== 'UNCONFIRMED' && next.outcome !== 'UNAVAILABLE') predecessor = null;
         priorReceipt ||= next.priorReceived;
         if (stalePrevious) { attemptCapture = previousAttempt ?? current; attemptToken = previousToken; }
-        if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
+        if (previousCheck || unsupported) { attemptCapture = previousAttempt; attemptToken = previousToken; }
         deliveryState = next; deliveryChecked = kind === 'check';
         if (permissionAtStart !== permissionRevision) forgetRetry();
         if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
@@ -1056,13 +1072,18 @@ function mountObservation(doc, preview) {
   }
   return observation => {
     preview.hidden = !observation;
+    const lever = observation?.schemaVersion === 2;
+    const compatibility = doc.getElementById('inbox-compatibility');
+    if (compatibility) compatibility.hidden = !lever;
+    const limit = doc.getElementById('excerpt-limit');
+    if (limit) limit.hidden = lever;
     if (identity) {
       identity.hidden = !observation;
       panel.setAttribute('data-preview', String(!!observation));
       if (observation) {
         name('role', 'title', observation.title, 46);
-        name('company', 'employer', observation.employer ?? 'Employer not identified', 28);
-        cue.origin.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        name('company', 'employer', lever ? 'Employer not captured' : observation.employer ?? 'Employer not identified', 28);
+        cue.origin.textContent = lever ? 'Lever · jobs.lever.co' : `Odoo Recruitment · Job ${observation.source.listingId}`;
         cue['read-time'].setAttribute('datetime', observation.observedAt);
         cue['read-time'].textContent = `Read ${observation.observedAt.slice(11, 19)} UTC`;
       } else {
@@ -1075,11 +1096,11 @@ function mountObservation(doc, preview) {
       return;
     }
     fields.title.textContent = observation.title;
-    fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-    fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+    fields.employer.textContent = lever ? 'Employer not captured.' : observation.employer ?? 'Employer not identified on this listing.';
+    fields.source.textContent = `${lever ? 'Lever' : 'Odoo Recruitment'} · Job ${observation.source.listingId}`;
     fields.url.textContent = observation.source.originalUrl;
     fields.time.textContent = `${observation.observedAt} (UTC)`;
-    fields.excerpt.textContent = observation.excerpt ?? 'Excerpt unavailable.';
+    fields.excerpt.textContent = lever ? 'Description not captured. Return to the job page to read it.' : observation.excerpt ?? 'Excerpt unavailable.';
   };
 }
 
