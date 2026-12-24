@@ -46,6 +46,25 @@ def verify_zoom(normal, actual, layout):
             "rendered-text-size")
 
 
+def contrast(state):
+    def luminance(rgb):
+        found = re.fullmatch(r"rgb\((\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3})\)", rgb)
+        require(found and all(int(v) <= 255 for v in found.groups()), "color-context")
+        channels = [int(value) / 255 for value in found.groups()]
+        linear = [n / 12.92 if n <= .04045 else ((n + .055) / 1.055) ** 2.4 for n in channels]
+        return sum(a * b for a, b in zip(linear, (.2126, .7152, .0722)))
+
+    def ratio(one, two):
+        bright, dark = sorted((luminance(one), luminance(two)), reverse=True)
+        return (bright + .05) / (dark + .05)
+
+    surface = state["surface"]
+    background = state["background"]
+    if background.replace(" ", "") == "rgba(0,0,0,0)":
+        background = surface
+    return ratio(state["foreground"], background), ratio(state["outline"], surface)
+
+
 def read_time(state):
     stamp = state["probe"]["observedAt"]
     require(isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", stamp),
@@ -62,6 +81,8 @@ def verify(state, layout, job, popup, current, focus, stamp=None, *, scrolling=F
     require(state["focus"] == focus, "keyboard-focus")
     if focus and not scrolling:
         require(state["ring"] and state["top"] >= 0 and state["bottom"] <= layout.height, "focus-clipped")
+        text_ratio, focus_ratio = contrast(state)
+        require(text_ratio >= 4.5 and focus_ratio >= 3, "focus-contrast")
     calls = (9 if layout.profile == "paired" else 6) + (6 if stamp else 0)
     require(state["probe"] == {"ok": True, "ready": True, "reads": int(bool(stamp)), "writes": 0,
                                "grants": 0, "calls": calls, "observedAt": stamp}, "browser-boundary")
@@ -76,5 +97,6 @@ def verify(state, layout, job, popup, current, focus, stamp=None, *, scrolling=F
             and state["jobId"] == (job.job_id if current else None), "listing-source")
     require(state["review"] == state["back"] == current, "reading-actions")
     if current:
-        require(state["landing"] and state["ordered"] and not state["clipped"], "reading-path")
+        require(state["heading"] == "Listing details" and state["landing"], "reading-position")
+        require(state["ordered"] and not state["clipped"], "reading-path")
         require(state["addressLines"] > 1 and state["titleLines"] > 1, "long-text-wrap")
