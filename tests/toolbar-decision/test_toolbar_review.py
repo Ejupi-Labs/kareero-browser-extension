@@ -1,4 +1,3 @@
-import copy
 import unittest
 
 from toolbar_review import Job, Layout, Refusal, verify, verify_zoom
@@ -20,7 +19,9 @@ def example():
         "observed": STAMP, "review": True, "back": True,
         "title": JOB.title, "source": "Lever", "jobId": JOB.job_id, "url": JOB.url,
         "when": STAMP + " (UTC)", "ordered": True, "landing": True,
-        "addressLines": 4, "titleLines": 3,
+        "addressLines": 4, "titleLines": 3, "heading": "Listing details",
+        "surface": "rgb(43, 33, 28)", "foreground": "rgb(43, 33, 28)",
+        "background": "rgb(255, 209, 184)", "outline": "rgb(137, 200, 242)",
     }
 
 
@@ -40,6 +41,7 @@ class ReadAndReturn(unittest.TestCase):
             "bottom": 390, "overflow": 1, "nested": True, "clipped": True, "ordered": False,
             "sendable": False, "destination": False, "warning": False, "review": False,
             "back": False, "visible": False, "dark": False, "width": 352, "height": 388,
+            "heading": "Other job", "foreground": "rgb(255, 209, 184)", "outline": "rgb(43, 33, 28)",
         }.items():
             with self.subTest(key=key), self.assertRaises(Refusal):
                 self.accept({**view, key: value})
@@ -47,7 +49,7 @@ class ReadAndReturn(unittest.TestCase):
     def test_preserve_one_read_and_no_other_effect(self):
         for key, value in {"ok": False, "ready": False, "reads": 2, "writes": 1, "grants": 1,
                            "calls": 16, "observedAt": "2026-03-17T14:26:39.015Z"}.items():
-            view = copy.deepcopy(example())
+            view = example()
             view["probe"][key] = value
             with self.subTest(key=key), self.assertRaises(Refusal):
                 self.accept(view)
