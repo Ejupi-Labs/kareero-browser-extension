@@ -6282,8 +6282,8 @@ test('keyboard arrival reveals the whole Review and Back focus outline at either
 });
 
 test('after returning to the destination the next Tab exposes Send without delivering', async t => {
-  for (const firefox of [false, true]) for (const interrupt of [false, true]) {
-    await t.test(`Firefox permission ${firefox}, later wheel ${interrupt}`, async subtest => {
+  for (const firefox of [false, true]) for (const movement of ['before focus', 'after focus', 'later wheel']) {
+    await t.test(`Firefox permission ${firefox}, ${movement}`, async subtest => {
       const {popup, scroll, doc, box, send, destination, statement} = await mountCurrentDecision(subtest,
         {firefox, height: 389, responses: leverPage});
       doc.documentElement.clientWidth = 320;
@@ -6294,12 +6294,14 @@ test('after returning to the destination the next Tab exposes Send without deliv
       assert.equal(popup.nextTabTarget(), send);
       scroll.scrollTop = 90;
       startTab(popup);
-      popup.travelTo(send, {nativeScroll: 100});
+      popup.travelTo(send, movement === 'before focus' ? {nativeScroll: 100} : {});
+      scroll.scrollTop = 100;
+      popup.view.dispatchEvent(new Event('scroll'));
       releaseTab(popup, send);
-      if (interrupt) popup.dispatch('wheel', {target: send, isTrusted: true});
+      if (movement === 'later wheel') popup.dispatch('wheel', {target: send, isTrusted: true});
       popup.reveal();
       assert.equal(doc.activeElement, send);
-      assert.equal(scroll.scrollTop, interrupt ? 100 : 105);
+      assert.equal(scroll.scrollTop, movement === 'later wheel' ? 100 : 105);
       assert.deepEqual(popup.calls, ['load']);
       assert.equal(popup.reads.length, 1);
     });
