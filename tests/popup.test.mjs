@@ -5856,9 +5856,15 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     assert.equal(doc.activeElement, send);
     popup.tab();
     assert.equal(doc.activeElement, details);
-    localKey(popup, 'keydown', details);
-    localClick(details);
-    localKey(popup, 'keyup', heading);
+    if (name === 'Firefox') {
+      localKey(popup, 'keydown', details);
+      localClick(details);
+      localKey(popup, 'keyup', heading);
+    } else {
+      localPointer(popup, 'pointerdown', details);
+      localPointer(popup, 'pointerup', details);
+      localClick(details, 1);
+    }
     popup.reveal();
     assert.equal(doc.activeElement, heading);
     assert.ok(heading.getBoundingClientRect().top >= 0);
@@ -5872,9 +5878,15 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     assert.equal(get('time').textContent, `${popup.reads[0]} (UTC)`);
     popup.tab();
     assert.equal(doc.activeElement, back);
-    localPointer(popup, 'pointerdown', back);
-    localPointer(popup, 'pointerup', back);
-    localClick(back, 1);
+    if (name === 'Firefox') {
+      localPointer(popup, 'pointerdown', back);
+      localPointer(popup, 'pointerup', back);
+      localClick(back, 1);
+    } else {
+      localKey(popup, 'keydown', back, ' ');
+      localKey(popup, 'keyup', back, ' ');
+      localClick(back);
+    }
     popup.reveal();
     assert.equal(doc.activeElement, destination);
     containsAction(send, destination, height);
@@ -5888,7 +5900,7 @@ test('paired Lever job details return to the same decision using ordinary Tab an
 });
 
 test('older Lever detail input cannot move focus after a new capture, selection or permission loss', async t => {
-  for (const interruption of ['new same-title job', 'selection', 'permission loss', 'disposal', 'held Enter', 'held Space']) {
+  for (const interruption of ['new same-title job', 'selection', 'scroll away and back', 'permission loss', 'disposal', 'held Enter', 'held Space']) {
     await t.test(interruption, async subtest => {
       const removed = event(), off = {permissions: [], data_collection: []};
       let granted = true, current = leverPreview;
@@ -5913,6 +5925,11 @@ test('older Lever detail input cannot move focus after a new capture, selection 
         doc.getSelection = () => ({isCollapsed: false});
         popup.dispatch('selectionchange', {isTrusted: true});
         doc.getSelection = () => ({isCollapsed: true});
+      } else if (interruption === 'scroll away and back') {
+        const start = scroll.scrollTop;
+        scroll.scrollTop = start + 40;
+        popup.view.dispatchEvent(new Event('scroll'));
+        scroll.scrollTop = start;
       } else if (interruption === 'new same-title job') {
         const listingId = '93e73c1c-8812-49e2-b1d2-dbe5e31fbd68';
         current = {...leverPreview, source: {...leverPreview.source, listingId,
@@ -5942,6 +5959,23 @@ test('older Lever detail input cannot move focus after a new capture, selection 
       assert.deepEqual(popup.calls, ['load']);
     });
   }
+});
+
+test('a later focus change owns the position during local Lever navigation', async t => {
+  const popup = await mountDeliveryPopup(t, leverPage, {flow: false});
+  const {doc, elements, scroll} = popup;
+  const review = elements.get('review-job-details'), heading = elements.get('details-heading'), read = elements.get('read');
+  assert.equal(review?.hidden, false);
+  documentBox(heading, scroll, 620, 670);
+  review.focus();
+  doc.addEventListener('focusin', event => { if (event.target === heading) read.focus(); });
+  const position = scroll.scrollTop;
+  localKey(popup, 'keydown', review);
+  localClick(review);
+  popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(scroll.scrollTop, position);
+  assert.deepEqual(popup.calls, ['load']);
 });
 
 test('Odoo, read-only Lever and Lever with a previous check keep both local controls hidden', async t => {
