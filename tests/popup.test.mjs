@@ -5831,7 +5831,9 @@ const localClick = (target, detail = 0) => target.listeners.get('click')({
 
 test('paired Lever job details return to the same decision using ordinary Tab and a non-activating focus target', async t => {
   for (const [name, height] of [['Firefox', 389], ['Chromium', 600]]) await t.test(name, async subtest => {
-    const title = 'Technicienne de laboratoire – '.repeat(5) + 'Genève';
+    const title = 'Technicienne de laboratoire – '.repeat(6) + 'Genève';
+    const titleTop = 590, titleBottom = height === 389 ? 1025 : 649;
+    const extraTitleHeight = titleBottom - 649;
     const popup = await mountDeliveryPopup(subtest, {...leverPage, read: listing => {
       const read = leverPage.read(listing);
       read.observation.title = title;
@@ -5840,6 +5842,7 @@ test('paired Lever job details return to the same decision using ordinary Tab an
       getAll: async () => firefoxGrants, request: () => assert.fail('Navigation requested permission'),
     } : null});
     const {doc, view, scroll, elements} = popup;
+    doc.documentElement.clientWidth = height === 389 ? 320 : 352;
     doc.documentElement.clientHeight = view.visualViewport.height = height;
     const get = id => elements.get(id);
     const read = get('read'), send = get('send'), details = get('review-job-details');
@@ -5847,8 +5850,10 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     assert.equal(details?.hidden, false);
     assert.equal(back?.hidden, false);
     for (const [node, top, bottom] of [[read, 40, 84], [get('identity'), 94, 174], [destination, 186, 257],
-      [send, 270, 314], [details, 325, 377], [heading, 540, 576], [get('full-title'), 590, 649],
-      [get('job-identity'), 660, 704], [get('url'), 714, 772], [get('time'), 786, 816], [back, 828, 872]]) {
+      [send, 270, 314], [details, 325, 377], [heading, 540, 576], [get('full-title'), titleTop, titleBottom],
+      [get('job-identity'), 660 + extraTitleHeight, 704 + extraTitleHeight],
+      [get('url'), 714 + extraTitleHeight, 772 + extraTitleHeight],
+      [get('time'), 786 + extraTitleHeight, 816 + extraTitleHeight], [back, 828 + extraTitleHeight, 872 + extraTitleHeight]]) {
       documentBox(node, scroll, top, bottom);
     }
     if (name === 'Firefox') {
@@ -5872,7 +5877,11 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     }
     popup.reveal();
     assert.equal(doc.activeElement, heading);
-    assert.ok(heading.getBoundingClientRect().top >= 0);
+    containsAction(heading, heading, height);
+    const titleBox = get('full-title').getBoundingClientRect();
+    assert.ok(titleBox.top >= heading.getBoundingClientRect().bottom && titleBox.top + 36 <= height,
+      'the heading outline and the first line of the full title are visible together');
+    if (height === 389) assert.ok(titleBox.bottom > height, 'the doubled title exceeds the toolbar');
     assert.equal(get('full-title').hidden, false);
     assert.equal(get('title').textContent, title);
     assert.equal(get('job-id').textContent, leverPreview.source.listingId);
@@ -5884,7 +5893,16 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     popup.tab();
     assert.equal(doc.activeElement, back);
     if (name === 'Firefox') {
+      const address = get('url');
+      doc.getSelection = () => ({isCollapsed: false, anchorNode: address, focusNode: address,
+        anchorOffset: 0, focusOffset: address.textContent.length, toString: () => address.textContent});
+      popup.dispatch('selectionchange', {isTrusted: true});
+      localKey(popup, 'keydown', back, 'c', {ctrlKey: true});
+      popup.dispatch('copy', {target: address, isTrusted: true});
+      assert.equal(doc.getSelection().toString(), publicTab.url);
       localPointer(popup, 'pointerdown', back);
+      doc.getSelection = () => ({isCollapsed: true});
+      popup.dispatch('selectionchange', {isTrusted: true});
       localPointer(popup, 'pointerup', back);
       localClick(back, 1);
     } else {
@@ -5902,6 +5920,69 @@ test('paired Lever job details return to the same decision using ordinary Tab an
     assert.equal(popup.reads.length, 1);
     assert.deepEqual(['status', 'delivery-message', 'delivery-announcement'].map(id => [get(id).textContent, get(id).writes]), feedback);
   });
+});
+
+test('a previous receipt keeps its Check when a different Lever job with the same title becomes sendable', async t => {
+  const listingId = '93e73c1c-8812-49e2-b1d2-dbe5e31fbd68';
+  const newAddress = publicTab.url.replace(leverPreview.source.listingId, listingId);
+  let job = leverPreview;
+  const sends = [], checks = [];
+  const popup = await mountDeliveryPopup(t, {
+    query: () => [{...publicTab, url: job.source.originalUrl}],
+    read: listing => ({kind: 'preview', observation: {...job, observedAt: listing.observation.observedAt}}),
+    send({operationToken}) {
+      sends.push(operationToken);
+      return deliveryState('COMMITTED', {operationToken, received: true, canCheck: true});
+    },
+    check({operationToken}) {
+      checks.push(operationToken);
+      return deliveryState('RECORDED_FOR_THIS_SEND', {operationToken, received: true, canCheck: true, canSend: true,
+        currentSlot: {state: 'EMPTY', checkedAt}});
+    },
+  }, {flow: false, firefoxPermission: {
+    getAll: async () => firefoxGrants, request: () => assert.fail('Navigation requested permission'),
+  }});
+  const get = id => popup.elements.get(id);
+  await popup.press('send');
+  assert.equal(sends.length, 1);
+  job = {...leverPreview, source: {...leverPreview.source, listingId, originalUrl: newAddress}};
+  popup.setDocument('document-b');
+  popup.events.updated.emit(publicTab.id, {status: 'loading'});
+  await popup.controller.read();
+  assert.equal(get('title').textContent, leverPreview.title);
+  assert.equal(get('send').hidden, true);
+  assert.equal(get('review-job-details').hidden, true);
+  await popup.press('check');
+  assert.equal(get('check').getAttribute('aria-label'), 'Check review status for previous send');
+  assert.equal(get('check').getAttribute('aria-describedby'), 'previous-send delivery-message');
+  assert.equal(get('previous-send').hidden, false);
+  assert.match(get('delivery-message').textContent, /This send reached Kareero/);
+  assert.equal(get('send').getAttribute('aria-disabled'), 'false');
+  assert.equal(get('send').hidden, false);
+  assert.match(get('send').getAttribute('aria-describedby'), /role company origin read-time destination/);
+  assert.doesNotMatch(get('send').getAttribute('aria-describedby'), /previous-send|delivery-message/);
+  assert.equal(get('review-job-details').hidden, false);
+  get('read').focus();
+  popup.tab();
+  assert.equal(popup.doc.activeElement, get('send'));
+  popup.tab();
+  assert.equal(popup.doc.activeElement, get('review-job-details'));
+  localKey(popup, 'keydown', get('review-job-details'));
+  localClick(get('review-job-details'));
+  localKey(popup, 'keyup', get('details-heading'));
+  assert.equal(popup.doc.activeElement, get('details-heading'));
+  assert.equal(get('job-id').textContent, listingId);
+  assert.equal(get('url').textContent, newAddress);
+  popup.tab();
+  localPointer(popup, 'pointerdown', get('back-to-decision'));
+  localPointer(popup, 'pointerup', get('back-to-decision'));
+  localClick(get('back-to-decision'), 1);
+  assert.equal(popup.doc.activeElement, get('destination'));
+  popup.tab();
+  assert.equal(popup.doc.activeElement, get('send'));
+  assert.deepEqual(checks, sends);
+  assert.deepEqual(popup.calls, ['load', 'send', 'check']);
+  assert.equal(popup.reads.length, 2);
 });
 
 test('older Lever detail input cannot move focus after a new capture, selection or permission loss', async t => {
