@@ -6255,3 +6255,26 @@ test('an unsupported desktop leaves Check attached to the original receipt', asy
   assert.deepEqual(checked, [previousOperation]);
   f.controller.dispose();
 });
+
+test('keyboard arrival reveals the whole Review and Back focus outline at either viewport edge', async t => {
+  for (const [id, backward, top, bottom, expected] of [
+    ['review-job-details', true, 0, 44, 95],
+    ['back-to-decision', false, 556, 600, 105],
+    ['back-to-decision', false, 556, 600, 100],
+  ]) await t.test(id + ' at ' + top + ' to ' + expected, async subtest => {
+    const {popup, scroll, elements, box} = await mountCurrentDecision(subtest, {firefox: false, height: 600});
+    const target = elements.get(id);
+    const from = elements.get(backward ? 'back-to-decision' : 'details-heading');
+    from.focus();
+    scroll.scrollTop = backward ? 110 : 90;
+    box(target, top + 100, bottom + 100);
+    startTab(popup, backward);
+    popup.travelTo(target, {nativeScroll: 100});
+    releaseTab(popup, target, backward);
+    if (expected === 100) popup.dispatch('wheel', {target, isTrusted: true});
+    popup.reveal();
+    assert.equal(popup.doc.activeElement, target);
+    assert.equal(scroll.scrollTop, expected);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});

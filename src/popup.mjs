@@ -569,7 +569,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
   };
-  const travelNodes = target => target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
+  const review = doc.getElementById('review-job-details'), back = doc.getElementById('back-to-decision');
+  const detailsHeading = doc.getElementById('details-heading');
+  const localDetailsTarget = target => !!target && (target === review || target === back);
+  const travelNodes = target => localDetailsTarget(target) ? [target]
+    : target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
   const geometry = (nodes, position) => nodes.map(node => {
     if (!node || node.hidden || node.closest?.('[hidden]')) return null;
     const {top, bottom} = node.getBoundingClientRect();
@@ -588,7 +592,9 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     // measured fractional bottom edge of the collapsed recovery summary.
     const fractionalSummary = travel.target === pair && travel.from === read && !disclosure?.open && recoveryVisible() &&
       targetBounds.top >= 0 && targetBounds.bottom > height && targetBounds.bottom < height + 1;
-    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary ||
+    // WebKit can stop after exposing the button box and leave its outline clipped.
+    const detailsBoxVisible = localDetailsTarget(travel.target) && fitsViewport(doc, travel.target.getBoundingClientRect());
+    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary && !detailsBoxVisible ||
         !(initial.top < 0 && position < travel.startScroll || initial.bottom > height && position > travel.startScroll)) return false;
     travel.position = position;
     return true;
@@ -680,12 +686,14 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const localTabTarget = (from, backwards) => {
     const order = [...doc.querySelectorAll('button, summary')].filter(element =>
       !element.disabled && !(element.tabIndex < 0) && !element.closest('[hidden]'));
+    if (detailsHeading && from === detailsHeading && !backwards) return back;
     const index = order.indexOf(from);
     return index < 0 ? null : order[index + (backwards ? -1 : 1)];
   };
   const travelTargetUsable = target => consent?.allowed() && actions.includes(target) &&
     usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
   const immediateTarget = (from, target, backward) =>
+    (localDetailsTarget(target) && (!consent || consent.allowed()) && localTabTarget(from, backward) === target) ||
     (!backward && from === read && target === controls.send && destination && !destination.hidden && (!consent || consent.allowed())) ||
     (recoveryVisible() && (backward ? from === pair && target === read : from === read && target === pair));
   const available = target => target && usable(target) && !target.disabled && !(target.tabIndex < 0) &&
@@ -782,7 +790,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       sendPositionOwned = true;
       // Only a completed immediate travel owns this decision on later reflow.
       current = {...snapshot(target), decision: true};
-    } else revealBounds(doc, recoveryBounds(target));
+    } else if (localDetailsTarget(target)) revealBounds(doc, focusBounds(doc, target));
+    else revealBounds(doc, recoveryBounds(target));
     scrollTop = doc.scrollingElement?.scrollTop;
     rememberPairVisibility();
   };
