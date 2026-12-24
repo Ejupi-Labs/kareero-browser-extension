@@ -36,7 +36,7 @@ jobs:
   packaged-toolbar:
     name: Read and return in the packaged toolbar
     if: github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.repository == 'Ejupi-Labs/kareero-browser-extension' && github.ref == 'refs/heads/review-a-public-posting-and-check-its-receipt'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 18
     permissions:
       contents: read

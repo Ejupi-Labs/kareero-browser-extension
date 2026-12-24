@@ -116,7 +116,7 @@ def run():
     require(len(sys.argv) == 5 and all(re.fullmatch(r"[a-f0-9]{40}", x) for x in sys.argv[1:]), "source-pins")
     before, before_tree, after, after_tree = sys.argv[1:]
     require((before, before_tree) == (REFERENCE, REFERENCE_TREE) and after != before, "source-revision")
-    RESULT.mkdir(mode=0o700)
+    require(RESULT.is_dir() and not RESULT.is_symlink() and not any(RESULT.iterdir()), "fresh-output")
     builds = {}
     packages = {}
     for name, revision, tree in (("before", before, before_tree), ("after", after, after_tree)):

@@ -38,19 +38,23 @@ build before "$before" "$before_tree"
 build after "$GITHUB_SHA" "$after_tree"
 mkdir -m 700 "$lab/home" "$lab/runtime"
 
-# Limit administrative work to setting up private namespaces and loopback.
-# Drop credentials and groups before running any test or graphical process.
+# Run the graphical process as the hosted user, in the same kind of disposable
+# network and filesystem namespaces as an installed Linux desktop visit.
+# The operating system's WebKit sandbox remains required as a separate check.
+mkdir -m 700 "$lab/comparison"
+sudo -n systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" \
+  --working-directory="$lab" --property=RuntimeMaxSec=480s --property=TimeoutStopSec=10s \
+  --property=KillMode=control-group --property=MemoryMax=3G --property=TasksMax=256 \
+  --property=UMask=0077 --property=PrivateNetwork=yes --property=PrivateTmp=yes \
+  --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=tmpfs \
+  --property=BindReadOnlyPaths="$lab/before $lab/after" \
+  --property=BindPaths="$lab/home $lab/runtime $lab/comparison" \
+  /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$lab/home" XDG_RUNTIME_DIR="$lab/runtime" \
+  GDK_BACKEND=x11 NO_AT_BRIDGE=1 LIBGL_ALWAYS_SOFTWARE=1 \
+  /usr/bin/dbus-run-session -- /usr/bin/xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+  /usr/bin/python3 -EsB "$lab/after/tests/toolbar-decision/compare_toolbar.py" \
+  "$before" "$before_tree" "$GITHUB_SHA" "$after_tree"
 cd "$lab"
-sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-  /usr/bin/unshare --net --pid --fork --kill-child --mount-proc /usr/bin/bash -euc '
-    /usr/sbin/ip link set lo up
-    exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
-      /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3/home" XDG_RUNTIME_DIR="$3/runtime" \
-      GDK_BACKEND=x11 NO_AT_BRIDGE=1 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
-      /usr/bin/timeout --kill-after=5s 480s /usr/bin/dbus-run-session -- \
-      /usr/bin/xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" \
-      /usr/bin/python3 -Bs "$3/after/tests/toolbar-decision/compare_toolbar.py" "$4" "$5" "$6" "$7"
-  ' toolbar "$(id -u)" "$(id -g)" "$lab" "$before" "$before_tree" "$GITHUB_SHA" "$after_tree"
 test -f comparison/comparison.json
 test -z "$(find comparison -mindepth 1 ! -type f -print -quit)"
 mv -T comparison "$destination"
