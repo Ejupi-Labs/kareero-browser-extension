@@ -80,7 +80,12 @@ def verify(state, layout, job, popup, current, focus, stamp=None, *, scrolling=F
     require(state["overflow"] == 0 and not state["nested"], "extra-scroll")
     require(state["focus"] == focus, "keyboard-focus")
     if focus and not scrolling:
-        require(state["ring"] and state["top"] >= 0 and state["bottom"] <= layout.height, "focus-clipped")
+        require(state["ring"] is True, "focus-outline")
+        top, bottom = state["top"], state["bottom"]
+        require(all(type(y) is int and -16000 < y < 16000 for y in (top, bottom))
+                and top < bottom, "focus-bounds")
+        require(top >= 0, f"focus-above-by-{-top}")
+        require(bottom <= layout.height, f"focus-below-by-{bottom - layout.height}")
         text_ratio, focus_ratio = contrast(state)
         require(text_ratio >= 4.5 and focus_ratio >= 3, "focus-contrast")
     calls = (9 if layout.profile == "paired" else 6) + (6 if stamp else 0)

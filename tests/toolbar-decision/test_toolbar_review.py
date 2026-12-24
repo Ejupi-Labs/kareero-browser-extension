@@ -46,6 +46,17 @@ class ReadAndReturn(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(Refusal):
                 self.accept({**view, key: value})
 
+    def test_report_only_the_outline_or_the_bounded_distance_outside_the_view(self):
+        for changed, reason in [
+            ({"ring": False}, "focus-outline"), ({"top": -3}, "focus-above-by-3"),
+            ({"bottom": LAYOUT.height + 5}, "focus-below-by-5"),
+            ({"bottom": 0}, "focus-bounds"), ({"top": "private text"}, "focus-bounds"),
+            ({"bottom": 16000}, "focus-bounds"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(Refusal, f"^{reason}$"):
+                self.accept({**example(), **changed})
+        self.accept({**example(), "top": 0, "bottom": LAYOUT.height})
+
     def test_preserve_one_read_and_no_other_effect(self):
         for key, value in {"ok": False, "ready": False, "reads": 2, "writes": 1, "grants": 1,
                            "calls": 16, "observedAt": "2026-03-17T14:26:39.015Z"}.items():
