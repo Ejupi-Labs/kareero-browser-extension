@@ -7,3 +7,5 @@
 - [ ] T005 Execute [the walkthrough](quickstart.md) and obtain independent functional, visual and code review. Record the exact host, packages and platform and preserve unverified pairings as open.
 
 - [ ] T006 Reproduce a clipped destination at permission return, including a direct grant and an observed permission change. Check placement, interruption, a smaller viewport and the absence of an implicit send. Compare the packaged result at doubled text with the earlier capture.
+
+- [ ] T007 Exercise [the full job details](contracts/read-the-original-job-before-sending.md) for two same-title public jobs in the paired popup. Check the original URL and identifier, copy then Back, keyboard travel, an earlier receipt with a new sendable job, changed selection and permission loss. Confirm no extra read, grant, Check or Send. Compare regular, compact and enlarged toolbar visits and the separate read-only preview.
