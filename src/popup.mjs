@@ -1139,9 +1139,10 @@ function mountJobDecision(doc, presentation, send, destination, consent) {
   const selected = () => doc.getSelection?.()?.isCollapsed === false;
   const visible = node => node.isConnected && !node.hidden && !node.closest?.('[hidden]');
   let current = null, pointer = null, movement = 0;
-  const available = () => current && (!consent || consent.allowed()) && visible(send) &&
+  const decisionAvailable = () => current && (!consent || consent.allowed()) && visible(send) &&
     send.getAttribute('aria-disabled') !== 'true' && !(send.tabIndex < 0) &&
-    !doc.hidden && doc.hasFocus?.() !== false && !selected();
+    !doc.hidden && doc.hasFocus?.() !== false;
+  const available = () => decisionAvailable() && !selected();
   const mark = target => ({capture: current, target, movement, position: position()});
   const live = input => input?.movement === movement && !input.finished;
   const owns = input => live(input) && input.capture === current && input.position === position();
@@ -1167,7 +1168,9 @@ function mountJobDecision(doc, presentation, send, destination, consent) {
   };
   const pointerDown = event => {
     if (!event.isTrusted) return;
-    pointer = event.isPrimary && event.button === 0 && actions.includes(event.target) && available()
+    // Native pointer focus can collapse an existing selection after pointerdown.
+    // Any new selection during the gesture still interrupts local navigation.
+    pointer = event.isPrimary && event.button === 0 && actions.includes(event.target) && decisionAvailable()
       ? {...mark(event.target), id: event.pointerId, released: false} : null;
   };
   const pointerUp = event => {
@@ -1199,7 +1202,14 @@ function mountJobDecision(doc, presentation, send, destination, consent) {
     if (doc.activeElement !== target || !owns(visit) || !available() || !visible(target)) return;
     if (target === destination) presentation.revealDecision();
     else {
-      revealBounds(doc, includeBounds(doc, focusBounds(doc, heading), [role, job, address, time, back]));
+      const headingBounds = focusBounds(doc, heading);
+      const title = role.getBoundingClientRect();
+      const readingEnd = headingBounds.top + viewportHeight(doc);
+      // When the title exceeds the available room, start reading at the heading.
+      const bounds = title.bottom > title.top && title.bottom > readingEnd
+        ? {top: headingBounds.top, bottom: readingEnd}
+        : includeBounds(doc, headingBounds, [role, job, address, time, back]);
+      revealBounds(doc, bounds);
       presentation.layoutScrollSettled();
     }
   };
@@ -1513,7 +1523,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
     jobDecision?.render(observation, state === 'preview' && observation?.schemaVersion === 2 &&
-      sendCanDescribeGrant && !delivery.previous && !delivery.earlierActionPending);
+      sendCanDescribeGrant && !delivery.earlierActionPending);
     let next = presentation?.replacement(deliveryFocus, sectionHidden);
     const ownsChangedRead = () => {
       const grant = consent?.description();
