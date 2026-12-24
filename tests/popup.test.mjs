@@ -703,6 +703,13 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   const markup = readFileSync(new URL('../src/popup.html', import.meta.url), 'utf8');
   for (const [, tag, id] of markup.matchAll(/<([a-z0-9]+)\b[^>]*\bid="([\w-]+)"[^>]*>/g)) {
     if (!elements.has(id)) elements.set(id, makeNode(tag, id));
+    if (id === 'url') elements.get(id).tag = tag;
+  }
+  for (const [markupTag, id] of markup.matchAll(/<(?:button|dd|div|h2|p)\b[^>]*\bid="(review-job-details|back-to-decision|details-heading|destination|job-identity|job-id|url)"[^>]*>/g)) {
+    const node = elements.get(id);
+    node.hidden = /\bhidden(?=\s|>)/.test(markupTag);
+    for (const [, key, value] of markupTag.matchAll(/([\w-]+)="([^"]*)"/g)) node.setAttribute(key, value);
+    if (node.getAttribute('tabindex') === '-1') node.tabIndex = -1;
   }
   for (const id of ['read-scope', 'destination']) {
     elements.get(id).textContent = markup.match(new RegExp(`<p[^>]*id="${id}"[^>]*>(.*?)</p>`))[1]
@@ -731,10 +738,14 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     elements.set(recovery.id, recovery);
   }
   const actions = makeNode('div');
-  for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|check|retry|read-again)"/g)) {
+  for (const [, id] of markup.matchAll(/\bid="(delivery-status|send|review-job-details|check|retry|read-again)"/g)) {
     if (id === 'check') delivery.append(actions);
     (['check', 'retry', 'read-again'].includes(id) ? actions : delivery).append(elements.get(id));
   }
+  elements.get('full-title').append(elements.get('title'));
+  if (elements.has('job-identity')) elements.get('job-identity').append(elements.get('job-id'));
+  elements.get('preview').append(...['details-heading', 'full-title', 'source', 'job-identity', 'url', 'time', 'back-to-decision', 'excerpt']
+    .map(id => elements.get(id)).filter(Boolean));
   const blocks = [readPanel, identity, elements.get('destination'), elements.get('preview'), delivery].filter(Boolean);
   for (const child of blocks.sort((a, b) => markup.indexOf('id="' + a.id + '"') - markup.indexOf('id="' + b.id + '"'))) {
     root.children.push(child);
@@ -5805,6 +5816,146 @@ const leverPage = {
 const leverRead = job => request => [{ frameId: 0, documentId: 'public-job', result: request.args
   ? { kind: 'preview', observation: { ...job, observedAt: request.args[1] } } : true }];
 
+const localKey = (popup, type, target, key = 'Enter', extra = {}) =>
+  popup.dispatch(type, {target, key, isTrusted: true, repeat: false, ...extra});
+const localPointer = (popup, type, target, pointerId = 1) =>
+  popup.dispatch(type, {target, pointerId, isPrimary: true, button: 0, isTrusted: true});
+const localClick = (target, detail = 0) => target.listeners.get('click')({
+  target, currentTarget: target, detail, isTrusted: true, button: 0, preventDefault() {},
+});
+
+test('paired Lever job details return to the same decision using ordinary Tab and a non-activating focus target', async t => {
+  for (const [name, height] of [['Firefox', 389], ['Chromium', 600]]) await t.test(name, async subtest => {
+    const title = 'Technicienne de laboratoire – '.repeat(5) + 'Genève';
+    const popup = await mountDeliveryPopup(subtest, {...leverPage, read: listing => {
+      const read = leverPage.read(listing);
+      read.observation.title = title;
+      return read;
+    }}, {flow: false, firefoxPermission: name === 'Firefox' ? {
+      getAll: async () => firefoxGrants, request: () => assert.fail('Navigation requested permission'),
+    } : null});
+    const {doc, view, scroll, elements} = popup;
+    doc.documentElement.clientHeight = view.visualViewport.height = height;
+    const get = id => elements.get(id);
+    const read = get('read'), send = get('send'), details = get('review-job-details');
+    const heading = get('details-heading'), back = get('back-to-decision'), destination = get('destination');
+    assert.equal(details?.hidden, false);
+    assert.equal(back?.hidden, false);
+    for (const [node, top, bottom] of [[read, 40, 84], [get('identity'), 94, 174], [destination, 186, 257],
+      [send, 270, 314], [details, 325, 377], [heading, 540, 576], [get('full-title'), 590, 649],
+      [get('job-identity'), 660, 704], [get('url'), 714, 772], [get('time'), 786, 816], [back, 828, 872]]) {
+      documentBox(node, scroll, top, bottom);
+    }
+    if (name === 'Firefox') {
+      const group = popup.root.children.find(node => node.getAttribute('aria-label') === 'Local delivery permission');
+      documentBox(group.children[1], scroll, 175, 185);
+    }
+    const feedback = ['status', 'delivery-message', 'delivery-announcement'].map(id => [get(id).textContent, get(id).writes]);
+    read.focus();
+    popup.tab();
+    assert.equal(doc.activeElement, send);
+    popup.tab();
+    assert.equal(doc.activeElement, details);
+    localKey(popup, 'keydown', details);
+    localClick(details);
+    localKey(popup, 'keyup', heading);
+    popup.reveal();
+    assert.equal(doc.activeElement, heading);
+    assert.ok(heading.getBoundingClientRect().top >= 0);
+    assert.equal(get('full-title').hidden, false);
+    assert.equal(get('title').textContent, title);
+    assert.equal(get('job-id').textContent, leverPreview.source.listingId);
+    assert.equal(get('url').tag, 'dd');
+    assert.equal(get('url').getAttribute('dir'), 'ltr');
+    assert.equal(get('url').getAttribute('href'), null);
+    assert.equal(get('url').textContent, publicTab.url);
+    assert.equal(get('time').textContent, `${popup.reads[0]} (UTC)`);
+    popup.tab();
+    assert.equal(doc.activeElement, back);
+    localPointer(popup, 'pointerdown', back);
+    localPointer(popup, 'pointerup', back);
+    localClick(back, 1);
+    popup.reveal();
+    assert.equal(doc.activeElement, destination);
+    containsAction(send, destination, height);
+    assert.equal(destination.tabIndex, -1);
+    popup.tab();
+    assert.equal(doc.activeElement, send);
+    assert.deepEqual(popup.calls, ['load']);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(['status', 'delivery-message', 'delivery-announcement'].map(id => [get(id).textContent, get(id).writes]), feedback);
+  });
+});
+
+test('older Lever detail input cannot move focus after a new capture, selection or permission loss', async t => {
+  for (const interruption of ['new same-title job', 'selection', 'permission loss', 'disposal', 'held Enter', 'held Space']) {
+    await t.test(interruption, async subtest => {
+      const removed = event(), off = {permissions: [], data_collection: []};
+      let granted = true, current = leverPreview;
+      const popup = await mountDeliveryPopup(subtest, {
+        query: () => [{...publicTab, url: current.source.originalUrl}],
+        read: listing => ({kind: 'preview', observation: {...current, observedAt: listing.observation.observedAt}}),
+      }, {flow: false, firefoxPermission: {getAll: async () => granted ? firefoxGrants : off, onRemoved: removed,
+        request: () => assert.fail('Navigation requested permission')}});
+      const {doc, scroll, elements} = popup;
+      const read = elements.get('read'), details = elements.get('review-job-details');
+      const back = elements.get('back-to-decision');
+      assert.equal(details?.hidden, false);
+      details.focus();
+      const held = interruption.startsWith('held ');
+      if (held) {
+        const key = interruption === 'held Enter' ? 'Enter' : ' ';
+        localKey(popup, 'keydown', read, key);
+        localKey(popup, 'keydown', details, key, {repeat: true});
+        if (key === ' ') localKey(popup, 'keyup', details, key);
+      } else localPointer(popup, 'pointerdown', details);
+      if (interruption === 'selection') {
+        doc.getSelection = () => ({isCollapsed: false});
+        popup.dispatch('selectionchange', {isTrusted: true});
+        doc.getSelection = () => ({isCollapsed: true});
+      } else if (interruption === 'new same-title job') {
+        const listingId = '93e73c1c-8812-49e2-b1d2-dbe5e31fbd68';
+        current = {...leverPreview, source: {...leverPreview.source, listingId,
+          originalUrl: publicTab.url.replace(leverPreview.source.listingId, listingId)}};
+        popup.events.updated.emit(publicTab.id, {status: 'loading'});
+        assert.equal(details.hidden, true);
+        assert.equal(back.hidden, true);
+        await popup.controller.read();
+        assert.equal(elements.get('job-id').textContent, listingId);
+        assert.equal(elements.get('url').textContent, current.source.originalUrl);
+      } else if (interruption === 'permission loss') {
+        granted = false;
+        removed.emit(firefoxGrants);
+        await flush();
+        assert.equal(details.hidden, true);
+        assert.equal(back.hidden, true);
+      } else if (interruption === 'disposal') {
+        popup.controller.dispose();
+        assert.equal(details.hidden, true);
+        assert.equal(back.hidden, true);
+      }
+      const expectedFocus = doc.activeElement, expectedScroll = scroll.scrollTop;
+      if (!held) localPointer(popup, 'pointerup', details);
+      if (details.listeners.has('click')) localClick(details, held ? 0 : 1);
+      assert.equal(doc.activeElement, expectedFocus);
+      assert.equal(scroll.scrollTop, expectedScroll);
+      assert.deepEqual(popup.calls, ['load']);
+    });
+  }
+});
+
+test('Odoo, read-only Lever and Lever with a previous check keep both local controls hidden', async t => {
+  for (const route of ['Odoo', 'read-only', 'previous check']) await t.test(route, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, route === 'Odoo' ? {} : {...leverPage,
+      ...(route === 'previous check' && {load: () => deliveryState('PREVIOUS_CHECK_REQUIRED', {canCheck: true, operationToken: previousOperation})}),
+    }, {firefoxPreview: route === 'read-only'});
+    assert.equal(popup.elements.get('review-job-details')?.hidden, true);
+    assert.equal(popup.elements.get('back-to-decision')?.hidden, true);
+    assert.equal(popup.elements.get('job-identity')?.hidden, true);
+    if (route !== 'Odoo') assert.match(popup.elements.get('source').textContent, new RegExp(leverPreview.source.listingId));
+  });
+});
+
 test('granting access keeps the Odoo permission answer in view when the full decision is too tall', async t => {
   const grant = deferred();
   t.after(() => grant.resolve(true));
@@ -5907,7 +6058,7 @@ test('the public posting starts unread and shows only the reviewed identity befo
   assert.match(node('origin').textContent, /Lever/);
   assert.doesNotMatch(node('origin').textContent, /Odoo/);
   assert.match(node('source').textContent, /Lever/);
-  assert.ok(node('source').textContent.includes(leverPreview.source.listingId));
+  assert.equal(node('job-id')?.textContent, leverPreview.source.listingId);
   assert.match(node('company').textContent, /not captured/i);
   assert.match(node('excerpt').textContent, /not captured/i);
   assert.equal(node('inbox-compatibility').hidden, false);
