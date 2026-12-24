@@ -6262,10 +6262,12 @@ test('keyboard arrival reveals the whole Review and Back focus outline at either
     ['back-to-decision', false, 556, 600, 105],
     ['back-to-decision', false, 556, 600, 100],
   ]) await t.test(id + ' at ' + top + ' to ' + expected, async subtest => {
-    const {popup, scroll, elements, box} = await mountCurrentDecision(subtest, {firefox: false, height: 600});
+    const {popup, scroll, elements, box} = await mountCurrentDecision(subtest, {firefox: false, height: 600, responses: leverPage});
     const target = elements.get(id);
+    assert.equal(target.closest('[hidden]'), null);
     const from = elements.get(backward ? 'back-to-decision' : 'details-heading');
     from.focus();
+    assert.equal(popup.nextTabTarget(backward ? 'backward' : 'forward'), target);
     scroll.scrollTop = backward ? 110 : 90;
     box(target, top + 100, bottom + 100);
     startTab(popup, backward);
@@ -6277,4 +6279,29 @@ test('keyboard arrival reveals the whole Review and Back focus outline at either
     assert.equal(scroll.scrollTop, expected);
     assert.deepEqual(popup.calls, ['load']);
   });
+});
+
+test('after returning to the destination the next Tab exposes Send without delivering', async t => {
+  for (const firefox of [false, true]) for (const interrupt of [false, true]) {
+    await t.test(`Firefox permission ${firefox}, later wheel ${interrupt}`, async subtest => {
+      const {popup, scroll, doc, box, send, destination, statement} = await mountCurrentDecision(subtest,
+        {firefox, height: 389, responses: leverPage});
+      doc.documentElement.clientWidth = 320;
+      box(destination, 105, 432);
+      if (statement) box(statement, 432, 442);
+      box(send, 445, 489);
+      destination.focus();
+      assert.equal(popup.nextTabTarget(), send);
+      scroll.scrollTop = 90;
+      startTab(popup);
+      popup.travelTo(send, {nativeScroll: 100});
+      releaseTab(popup, send);
+      if (interrupt) popup.dispatch('wheel', {target: send, isTrusted: true});
+      popup.reveal();
+      assert.equal(doc.activeElement, send);
+      assert.equal(scroll.scrollTop, interrupt ? 100 : 105);
+      assert.deepEqual(popup.calls, ['load']);
+      assert.equal(popup.reads.length, 1);
+    });
+  }
 });
