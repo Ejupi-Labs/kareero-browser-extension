@@ -63,6 +63,7 @@ button.secondary:hover { filter: brightness(.92); }
 .listing-preview #delivery[data-previous="true"] #send[aria-disabled="true"] { cursor: default; }
 .listing-preview button:disabled { cursor: wait; }
 .listing-preview :is(summary, .delivery-status):focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.listing-preview :is(#destination, #details-heading)[tabindex="-1"]:focus { outline: 2px solid var(--focus); outline-offset: 3px; }
 .listing-preview .status:not(:empty) { margin-top: 12px; }
 .listing-preview #read-panel[data-preview="true"] {
   display: flex;
@@ -190,6 +191,7 @@ button.secondary:hover { filter: brightness(.92); }
 .listing-preview dl div { margin-top: 12px; }
 .listing-preview dt { color: var(--muted); font-size: .87rem; font-weight: 650; }
 .listing-preview dd { margin-top: 1px; }
+.listing-preview .url { user-select: text; }
 .listing-preview h3 { margin: 16px 0 4px; font-size: 1rem; }
 .listing-preview .excerpt { white-space: pre-wrap; }
 .listing-preview .note { margin-top: 8px; }
@@ -203,4 +205,5 @@ button.secondary:hover { filter: brightness(.92); }
   .listing-preview { --rule: CanvasText; }
   .listing-preview button { border-color: ButtonText !important; }
   button:focus-visible, .listing-preview :is(summary, .delivery-status):focus-visible { outline-color: Highlight; }
+  .listing-preview :is(#destination, #details-heading)[tabindex="-1"]:focus { outline-color: Highlight; }
 }

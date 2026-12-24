@@ -28,6 +28,7 @@
     <p id="destination" hidden>To <strong>Browser inbox</strong> on this device. <span>No application will be sent.</span><span id="inbox-compatibility" hidden>Saving upgrades the inbox. Older Kareero can’t open it.</span></p>
     <section id="delivery" class="delivery" aria-label="Kareero delivery" hidden>
       <button id="send" type="button" aria-describedby="delivery-message" hidden>Send to Kareero</button>
+      <button id="review-job-details" class="secondary" type="button" hidden>Review job details</button>
       <div id="delivery-status" class="delivery-status" role="group" aria-label="Delivery result" aria-describedby="delivery-message" tabindex="-1" hidden>
         <h2 id="previous-send" hidden>Previous send</h2>
         <p id="delivery-announcement" role="status" aria-live="polite" aria-atomic="true"><span id="delivery-message"></span></p>
@@ -49,9 +50,11 @@
         <div id="full-title" hidden><dt>Role</dt><dd id="title" dir="auto"></dd></div>
         <div id="full-employer" hidden><dt>Employer</dt><dd id="employer" dir="auto"></dd></div>
         <div><dt>Source</dt><dd id="source"></dd></div>
+        <div id="job-identity" hidden><dt>Job ID</dt><dd id="job-id" dir="ltr"></dd></div>
         <div><dt>Listing URL</dt><dd id="url" class="url" dir="ltr"></dd></div>
         <div><dt>Read at</dt><dd id="time"></dd></div>
       </dl>
+      <button id="back-to-decision" class="secondary" type="button" hidden>Back to decision</button>
       <h3>Listing excerpt</h3>
       <p id="excerpt" class="excerpt" dir="auto"></p>
       <p class="note" id="excerpt-limit">Up to 1,000 characters are shown.</p>

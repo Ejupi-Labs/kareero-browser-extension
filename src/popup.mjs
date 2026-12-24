@@ -532,9 +532,9 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const compatibility = doc.getElementById('inbox-compatibility');
   const decisionNodes = () => [destination, consent?.feedback,
     compatibility && !compatibility.hidden ? doc.getElementById('identity') : null].filter(Boolean);
-  const decisionBounds = (target, feedback) => {
+  const decisionBounds = (target, feedback, outlined) => {
     const action = focusBounds(doc, target);
-    const decision = includeBounds(doc, action, decisionNodes());
+    const decision = includeBounds(doc, action, decisionNodes(), outlined);
     // On a very short Odoo popup the permission answer sits between the
     // destination and Send. It can still fit even when the full group cannot.
     return decision === action && feedback ? focusBounds(doc, target, feedback) : decision;
@@ -1016,6 +1016,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (transition || focus.permission || next || changedReadPosition(focus) || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
+    revealDecision() {
+      const focused = focusBounds(doc, destination);
+      const decision = decisionBounds(controls.send, consent?.feedback, destination);
+      revealBounds(doc, decision.top <= focused.top && decision.bottom >= focused.bottom ? decision : focused);
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    },
     layoutScrollSettled() {
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
@@ -1075,6 +1082,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
 
 // The cue is only a reading aid. When a name needs shortening, keep the
 // unabridged value in the selectable details from the same observation.
+const roleCueLimit = 46;
 function mountObservation(doc, preview) {
   const panel = doc.getElementById('read-panel'), identity = doc.getElementById('identity');
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
@@ -1095,7 +1103,7 @@ function mountObservation(doc, preview) {
       identity.hidden = !observation;
       panel.setAttribute('data-preview', String(!!observation));
       if (observation) {
-        name('role', 'title', observation.title, 46);
+        name('role', 'title', observation.title, roleCueLimit);
         name('company', 'employer', lever ? 'Employer not captured' : observation.employer ?? 'Employer not identified', 28);
         cue.origin.textContent = lever ? 'Lever · jobs.lever.co' : `Odoo Recruitment · Job ${observation.source.listingId}`;
         cue['read-time'].setAttribute('datetime', observation.observedAt);
@@ -1116,6 +1124,120 @@ function mountObservation(doc, preview) {
     fields.time.textContent = `${observation.observedAt} (UTC)`;
     fields.excerpt.textContent = lever ? 'Description not captured. Return to the job page to read it.' : observation.excerpt ?? 'Excerpt unavailable.';
   };
+}
+
+function mountJobDecision(doc, presentation, send, destination, consent) {
+  const get = id => doc.getElementById(id);
+  const review = get('review-job-details'), back = get('back-to-decision'), heading = get('details-heading');
+  const role = get('full-title'), source = get('source'), job = get('job-identity'), jobId = get('job-id');
+  const address = get('url'), time = get('time');
+  if (!review || !back || !heading || !destination || !job || !jobId) return null;
+  const win = doc.defaultView;
+  const actions = [review, back];
+  const keys = new Map();
+  const position = () => doc.scrollingElement?.scrollTop;
+  const selected = () => doc.getSelection?.()?.isCollapsed === false;
+  const visible = node => node.isConnected && !node.hidden && !node.closest?.('[hidden]');
+  let current = null, pointer = null, movement = 0;
+  const available = () => current && (!consent || consent.allowed()) && visible(send) &&
+    send.getAttribute('aria-disabled') !== 'true' && !(send.tabIndex < 0) &&
+    !doc.hidden && doc.hasFocus?.() !== false && !selected();
+  const mark = target => ({capture: current, target, movement, position: position()});
+  const live = input => input?.movement === movement && !input.finished;
+  const owns = input => live(input) && input.capture === current && input.position === position();
+  const activation = event => event.key === 'Enter' || event.key === ' ';
+  const keyDown = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const origin = keys.get(event.key);
+    if (event.repeat) {
+      if (!origin) keys.set(event.key, {});
+      else origin.finished = true;
+      if (actions.includes(event.target) || event.target === send && actions.includes(origin?.target)) event.preventDefault();
+      return;
+    }
+    const valid = actions.includes(event.target) && doc.activeElement === event.target && available() &&
+      !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    keys.set(event.key, valid ? mark(event.target) : {target: event.target});
+  };
+  const keyUp = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const input = keys.get(event.key);
+    // Native Space activation follows keyup in the same task.
+    win.setTimeout(() => { if (keys.get(event.key) === input) keys.delete(event.key); }, 0);
+  };
+  const pointerDown = event => {
+    if (!event.isTrusted) return;
+    pointer = event.isPrimary && event.button === 0 && actions.includes(event.target) && available()
+      ? {...mark(event.target), id: event.pointerId, released: false} : null;
+  };
+  const pointerUp = event => {
+    if (!event.isTrusted) return;
+    if (!pointer || !event.isPrimary || event.button !== 0 || event.target !== pointer.target ||
+        event.pointerId !== pointer.id || !owns(pointer) || !available()) pointer = null;
+    else pointer.released = true;
+  };
+  const interrupt = () => { pointer = null; movement++; };
+  const selectionChanged = () => { if (selected()) interrupt(); };
+  const inputMoved = changed => [pointer, ...keys.values()].some(input => live(input) && changed(input));
+  const focusChanged = event => { if (inputMoved(input => event.target !== input.target)) interrupt(); };
+  const scrolled = () => {
+    const top = position();
+    if (inputMoved(input => input.position !== top)) interrupt();
+  };
+  const activate = (event, control, target) => {
+    if (!event.isTrusted || !available() || !visible(control) || !visible(target)) return;
+    if (event.detail > 0) {
+      if (!pointer?.released || pointer.target !== control || !owns(pointer)) return;
+      pointer = null;
+    } else {
+      if (event.detail !== 0 || doc.activeElement !== control ||
+          [...keys.values()].some(input => input.target !== control || !owns(input))) return;
+    }
+    for (const input of keys.values()) input.finished = true;
+    const visit = mark(target);
+    target.focus({preventScroll: true});
+    if (doc.activeElement !== target || !owns(visit) || !available() || !visible(target)) return;
+    if (target === destination) presentation.revealDecision();
+    else {
+      revealBounds(doc, includeBounds(doc, focusBounds(doc, heading), [role, job, address, time, back]));
+      presentation.layoutScrollSettled();
+    }
+  };
+  const open = event => activate(event, review, heading);
+  const close = event => activate(event, back, destination);
+  const inputListeners = {keydown: keyDown, keyup: keyUp, pointerdown: pointerDown, pointerup: pointerUp,
+    pointercancel: interrupt, wheel: interrupt, touchmove: interrupt, dragstart: interrupt,
+    focusin: focusChanged, selectionchange: selectionChanged, visibilitychange: interrupt};
+  for (const [type, listener] of Object.entries(inputListeners)) doc.addEventListener(type, listener, true);
+  win.addEventListener('blur', interrupt);
+  win.addEventListener('scroll', scrolled);
+  review.addEventListener('click', open);
+  back.addEventListener('click', close);
+  const render = (observation, eligible) => {
+    const next = eligible ? observation : null;
+    if (next === current) return;
+    current = next;
+    interrupt();
+    review.hidden = back.hidden = job.hidden = !current;
+    for (const target of [heading, destination]) {
+      if (current) target.setAttribute('tabindex', '-1');
+      else target.removeAttribute('tabindex');
+    }
+    jobId.textContent = current?.source.listingId ?? '';
+    if (observation?.schemaVersion === 2) {
+      role.hidden = !current && Array.from(observation.title).length <= roleCueLimit;
+      source.textContent = current ? 'Lever' : `Lever · Job ${observation.source.listingId}`;
+    }
+  };
+  return {render, dispose() {
+    render(null, false);
+    for (const [type, listener] of Object.entries(inputListeners)) doc.removeEventListener(type, listener, true);
+    win.removeEventListener('blur', interrupt);
+    win.removeEventListener('scroll', scrolled);
+    review.removeEventListener('click', open);
+    back.removeEventListener('click', close);
+    keys.clear();
+  }};
 }
 
 function showFeedback(element, text, described, announcement = element) {
@@ -1220,6 +1342,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent, destination, changedWarning) : null;
+  const jobDecision = presentation && (api.runtime?.id !== 'listing-inbox@kareero.org' || consent)
+    ? mountJobDecision(doc, presentation, deliveryButtons.send, destination, consent) : null;
   let displayedObservation, readPosition, lastReadState, changedHandoff = false, replacementIdentity = false;
   let lastPermissionAllowed = consent?.allowed();
   const plainReadFeedback = consent && doc.createElement('span');
@@ -1249,6 +1373,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const view = {deliveryStarted: presentation?.started, dispose() {
     readPosition?.cancel();
     stopWatchingRoom();
+    jobDecision?.dispose();
     consent?.dispose();
     presentation?.dispose();
     descriptions?.dispose();
@@ -1387,6 +1512,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
+    jobDecision?.render(observation, state === 'preview' && observation?.schemaVersion === 2 &&
+      sendCanDescribeGrant && !delivery.previous && !delivery.earlierActionPending);
     let next = presentation?.replacement(deliveryFocus, sectionHidden);
     const ownsChangedRead = () => {
       const grant = consent?.description();
