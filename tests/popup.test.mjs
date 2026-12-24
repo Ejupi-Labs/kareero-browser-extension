@@ -639,8 +639,14 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
         sibling.parentElement = parent;
       }
     },
-    setAttribute(key, value) { this.attributes.set(key, value); },
-    removeAttribute(key) { this.attributes.delete(key); },
+    setAttribute(key, value) {
+      this.attributes.set(key, value);
+      if (key === 'tabindex') this.tabIndex = Number(value);
+    },
+    removeAttribute(key) {
+      this.attributes.delete(key);
+      if (key === 'tabindex') delete this.tabIndex;
+    },
     getAttribute(key) { return this.attributes.get(key) ?? null; },
     closest(selector) {
       assert.equal(selector, '[hidden]');
@@ -709,7 +715,6 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
     const node = elements.get(id);
     node.hidden = /\bhidden(?=\s|>)/.test(markupTag);
     for (const [, key, value] of markupTag.matchAll(/([\w-]+)="([^"]*)"/g)) node.setAttribute(key, value);
-    if (node.getAttribute('tabindex') === '-1') node.tabIndex = -1;
   }
   for (const id of ['read-scope', 'destination']) {
     elements.get(id).textContent = markup.match(new RegExp(`<p[^>]*id="${id}"[^>]*>(.*?)</p>`))[1]
@@ -5986,6 +5991,8 @@ test('Odoo, read-only Lever and Lever with a previous check keep both local cont
     assert.equal(popup.elements.get('review-job-details')?.hidden, true);
     assert.equal(popup.elements.get('back-to-decision')?.hidden, true);
     assert.equal(popup.elements.get('job-identity')?.hidden, true);
+    assert.equal(popup.elements.get('destination').getAttribute('tabindex'), null);
+    assert.equal(popup.elements.get('details-heading').getAttribute('tabindex'), null);
     if (route !== 'Odoo') assert.match(popup.elements.get('source').textContent, new RegExp(leverPreview.source.listingId));
   });
 });
