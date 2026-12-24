@@ -572,6 +572,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const review = doc.getElementById('review-job-details'), back = doc.getElementById('back-to-decision');
   const detailsHeading = doc.getElementById('details-heading');
   const localDetailsTarget = target => !!target && (target === review || target === back);
+  const returnedToDecision = from => from === destination && !!destination && !destination.hidden &&
+    destination.getAttribute('tabindex') === '-1' && !!review && !review.hidden;
   const travelNodes = target => localDetailsTarget(target) ? [target]
     : target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
   const geometry = (nodes, position) => nodes.map(node => {
@@ -593,7 +595,9 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     const fractionalSummary = travel.target === pair && travel.from === read && !disclosure?.open && recoveryVisible() &&
       targetBounds.top >= 0 && targetBounds.bottom > height && targetBounds.bottom < height + 1;
     // WebKit can stop after exposing the button box and leave its outline clipped.
-    const detailsBoxVisible = localDetailsTarget(travel.target) && fitsViewport(doc, travel.target.getBoundingClientRect());
+    const returning = travel.target === controls.send && returnedToDecision(travel.from);
+    const detailsBoxVisible = (localDetailsTarget(travel.target) || returning) &&
+      fitsViewport(doc, travel.target.getBoundingClientRect());
     if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary && !detailsBoxVisible ||
         !(initial.top < 0 && position < travel.startScroll || initial.bottom > height && position > travel.startScroll)) return false;
     travel.position = position;
@@ -687,6 +691,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     const order = [...doc.querySelectorAll('button, summary')].filter(element =>
       !element.disabled && !(element.tabIndex < 0) && !element.closest('[hidden]'));
     if (detailsHeading && from === detailsHeading && !backwards) return back;
+    if (returnedToDecision(from) && !backwards) return controls.send;
     const index = order.indexOf(from);
     return index < 0 ? null : order[index + (backwards ? -1 : 1)];
   };
@@ -694,7 +699,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
   const immediateTarget = (from, target, backward) =>
     (localDetailsTarget(target) && (!consent || consent.allowed()) && localTabTarget(from, backward) === target) ||
-    (!backward && from === read && target === controls.send && destination && !destination.hidden && (!consent || consent.allowed())) ||
+    (!backward && (from === read || returnedToDecision(from)) && target === controls.send &&
+      destination && !destination.hidden && (!consent || consent.allowed())) ||
     (recoveryVisible() && (backward ? from === pair && target === read : from === read && target === pair));
   const available = target => target && usable(target) && !target.disabled && !(target.tabIndex < 0) &&
     !target.closest('[hidden]') && target.isConnected;
