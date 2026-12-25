@@ -41,6 +41,14 @@ def read_popup(window, job, label, current):
     def position(focus, *, reading=False):
         state = window.snapshot()
         verify(state, layout, job, window.url, current, focus, stamp, scrolling=reading)
+        if current and stamp is not None and focus in ("read", "send"):
+            decision = state["decisionLines"]
+            for name in ("destination", "noApplication", "compatibility"):
+                line = decision[name]
+                require(line is not None and line["count"] > 0 and line["contained"],
+                        "decision-lines-" + name)
+                if focus == "send":
+                    require(line["inView"], "decision-view-" + name)
         return state
 
     def capture(name, *, page=False):

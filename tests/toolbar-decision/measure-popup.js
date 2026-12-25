@@ -10,6 +10,30 @@
     range.selectNodeContents(node);
     return [...range.getClientRects()].filter(r => r.width > 0);
   };
+  const destinationNode = element('destination');
+  const noApplication = destinationNode?.querySelector('span:not(#inbox-compatibility)');
+  const compatibility = element('inbox-compatibility');
+  const decisionLines = {};
+  for (const [name, node] of [['destination', destinationNode], ['noApplication', noApplication],
+                              ['compatibility', compatibility]]) {
+    if (!shown(node)) {
+      decisionLines[name] = null;
+      continue;
+    }
+    const parent = rect(destinationNode), box = rect(node);
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    if (node === destinationNode && shown(noApplication)) range.setEndBefore(noApplication);
+    const rendered = [...range.getClientRects()].filter(line => line.width > 0);
+    const fits = boundary => rendered.every(line =>
+      line.left >= boundary.left - 1 && line.right <= boundary.right + 1 &&
+      line.top >= boundary.top - 1 && line.bottom <= boundary.bottom + 1);
+    decisionLines[name] = {
+      count: rendered.length, contained: fits(box) && fits(parent),
+      inView: rendered.every(line => line.left >= 0 && line.top >= 0 &&
+        line.right <= document.scrollingElement.clientWidth && line.bottom <= innerHeight)
+    };
+  }
   const button = (id, label) => {
     const node = element(id);
     return text(id) === label && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
@@ -48,7 +72,7 @@
     overflow: Math.max(0, scroller.scrollWidth - scroller.clientWidth), nested,
     focus, ring, top: Math.floor(rect(active).top - edge), bottom: Math.ceil(rect(active).bottom + edge),
     scroll: Math.round(scroller.scrollTop), ink: lines(element('read'))[0]?.height ?? 0,
-    probe: window.toolbarProbe(), clipped, ordered, landing,
+    probe: window.toolbarProbe(), clipped, ordered, landing, decisionLines,
     sendable: button('send', 'Send to Kareero'),
     review: button('review-job-details', 'Review job details'),
     back: button('back-to-decision', 'Back to decision'),
