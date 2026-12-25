@@ -149,6 +149,14 @@ button.secondary:hover { filter: brightness(.92); }
   .listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden]))
     #destination > span { line-height: 1.4; }
 }
+@media (max-width: 340px) and (max-height: 400px) {
+  /* Use the outer eight pixels of each gutter for the current decision.
+     Even with the whole focus ring painted, five pixels remain on each side. */
+  .listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden], [aria-disabled="true"]))
+    > :is(#destination, #delivery) { margin-inline: -8px; }
+  .listing-preview:has(#inbox-compatibility:not([hidden])) #delivery[data-previous="false"]
+    #send:not([hidden], [aria-disabled="true"]) { padding-inline: 6px; }
+}
 .listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])) #inbox-compatibility {
   margin-top: 2px;
 }

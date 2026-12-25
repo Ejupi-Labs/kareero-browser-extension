@@ -35,6 +35,12 @@ def image_digest(path, layout):
 DECISION_FIELDS = ("destination", "noApplication", "compatibility")
 
 
+def verify_send_target(geometry):
+    left, top, right, bottom = geometry["border"]
+    require(geometry["canFit"] is True, "decision-fit")
+    require(right - left >= 44 and bottom - top >= 44, "send-target-size")
+
+
 def decision_projection(state):
     def number(value):
         if type(value) not in (int, float) or not -16000 < value < 16000:
@@ -101,6 +107,8 @@ def read_popup(window, job, label, current):
                 except Refusal:
                     failed_decision = (name, state)
                     raise
+            if focus == "send":
+                verify_send_target(state["decisionGeometry"])
         return state
 
     def capture(name, *, page=False):
