@@ -16,6 +16,17 @@ with patch.dict(sys.modules, {"popup_window": SimpleNamespace(
 
 
 class DecisionRefusal(unittest.TestCase):
+    def test_decision_must_fit_with_a_full_size_send_target(self):
+        accepted = {"border": [10, 340, 310, 384], "canFit": True}
+        comparison.verify_send_target(accepted)
+        for sample in [
+            {"border": [18, 145, 302, 243], "canFit": False},
+            {**accepted, "border": [10, 340.1, 310, 384]},
+            {**accepted, "border": [10, 340, 53.9, 384]},
+        ]:
+            with self.subTest(sample=sample), self.assertRaises(Refusal):
+                comparison.verify_send_target(sample)
+
     def compare(self, *, bad_geometry=False):
         window = Mock()
         window.layout = Layout("chromium", 320, 389, 2, False)
