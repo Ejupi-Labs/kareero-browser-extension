@@ -17,3 +17,11 @@ An explicit dispatch of the existing checks workflow may run this additional Lin
 For visual review retain only allowlisted synthetic popup images and a bounded machine-readable comparison with the two source identities, digests and dimensions. Limit the short-lived workflow artifact to those reviewed, synthetic outputs, never a desktop image, raw web content, paths, credentials, personal text, browsing context or profile. Do not upload if the observation boundary is unverified. Keep repository logs limited to counts, known stages and pass or refusal reasons. Require independent visual and interaction review against the exact images and runtime observations.
 
 This supports a browser-engine comparison of the packaged toolbar only. Keep real browser installation, toolbar permission, actual paired desktop handoff, forced colors and assistive speech as separate acceptance work.
+
+## Keep the last compatibility line inside the destination
+
+In the paired 320 by 389 dark toolbar at doubled text, the synthetic result visit stopped after the first Read. The last measured text line extended two pixels below the destination box. That observation does not identify which child supplied the line. The original observation, field order and focused Read were retained. No Send occurred.
+
+In the same packaged WebKit state, measure every rendered line of the destination, no-application statement and compatibility warning against their containing boxes. Confirm the whole warning fits its line boxes after Read and that the full destination, applicable permission answer and Send outline fit together on the first forward Tab and after returning from details. Preserve ordinary-size spacing, text, focus order and the single scroller. Use the existing geometry tolerances and keep the full keyboard and outline comparison, including the original 136-frame series.
+
+Also run the separate committed and uncertain synthetic result visits. Keep one deliberate Send per visit, preserve the complete visible result and Check, and allow one Check only in the uncertainty visit. The comparison and synthetic results do not qualify installed delivery or speech.
