@@ -1,12 +1,12 @@
-import { extractListing, FIXTURE_URL } from './listing.mjs';
+import { extractListing, FIXTURE_URL, isLeverObservation, leverPostingId } from './listing.mjs';
 
 const messages = {
   initial: '',
   reading: 'Reading this listing…',
   preview: 'Listing ready to review.',
   inaccessible: 'Kareero couldn’t read this tab. Keep viewing the page, or reopen the browser action on a supported listing and try again.',
-  unsupported: 'Open a supported Odoo job listing, then try again.',
-  unverifiable: 'This listing couldn’t be verified. Open it from the Odoo jobs list and try again.',
+  unsupported: 'Open a supported Odoo job listing or a public Lever job without tracking parameters. Choose the job page before applying.',
+  unverifiable: 'This listing couldn’t be verified. Open the job from the Lever or Odoo listings and read it again.',
   changed: 'The page changed. Open the listing you want and read it again.',
   stale: 'This preview is no longer available for sending. Read the listing again before trying.',
   unavailable: 'Couldn’t read this listing right now. Try again.',
@@ -16,8 +16,10 @@ const messages = {
 function exactKeys(value, keys) {
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join('|') === [...keys].sort().join('|');
 }
-function validObservation(value, timestamp) {
+function validObservation(value, timestamp, originalUrl) {
   if (!exactKeys(value, ['schemaVersion', 'source', 'title', 'employer', 'excerpt', 'observedAt']) || !exactKeys(value.source, ['kind', 'origin', 'listingId', 'originalUrl'])) return false;
+  if (value.source.originalUrl !== originalUrl || value.observedAt !== timestamp) return false;
+  if (value.schemaVersion === 2) return isLeverObservation(value);
   const validText = (text, max) => typeof text === 'string' && text.length > 0 && text.length <= max && !/[\u0000-\u001f\u007f-\u009f]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
   return value.schemaVersion === 1 && value.source.kind === 'odoo-recruitment' && value.source.origin === 'http://127.0.0.1:18669' && value.source.listingId === '1' && value.source.originalUrl === FIXTURE_URL && validText(value.title, 200) && (value.employer === null || validText(value.employer, 200)) && (value.excerpt === null || validText(value.excerpt, 1000)) && value.observedAt === timestamp && new TextEncoder().encode(JSON.stringify(value)).length <= 16384;
 }
@@ -34,7 +36,7 @@ function boundedDelivery(promise, timeoutMs) {
   });
 }
 
-const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED']);
+const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED', 'SUPPORT_UNAVAILABLE']);
 const safeDelivery = (received = false, canCheck = false, operationToken = null) => ({outcome: 'UNCONFIRMED', currentSlot: null, received, priorReceived: false, canCheck, canRetry: false, canSend: false, retryToken: null, operationToken});
 const retryId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 function normalizedDelivery(value, fresh = false) {
@@ -44,6 +46,8 @@ function normalizedDelivery(value, fresh = false) {
   if (value.operationToken !== null && !retryId(value.operationToken)) return null;
   if ((value.received || value.canCheck || value.canRetry) && value.operationToken === null) return null;
   if (value.canRetry ? !retryId(value.retryToken) : value.retryToken !== null) return null;
+  if (value.outcome === 'SUPPORT_UNAVAILABLE' &&
+      (value.currentSlot !== null || value.canRetry || value.canCheck !== (value.operationToken !== null))) return null;
   if (value.outcome === 'PREVIOUS_CHECK_REQUIRED' && (value.operationToken === null || !value.canCheck || value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   if (value.outcome === 'NOT_DISPATCHED' && (value.operationToken === null || value.received || !value.canCheck || !value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   let slot = value.currentSlot;
@@ -56,11 +60,16 @@ function normalizedDelivery(value, fresh = false) {
   if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
   if (!fresh) slot = null;
   const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
-  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received);
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.outcome === 'SUPPORT_UNAVAILABLE' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
 function deliveryCopy(state, checked, freshPreview) {
   if (!state || state.outcome === 'EMPTY') return '';
+  if (state.outcome === 'SUPPORT_UNAVAILABLE') {
+    const earlier = state.received ? ' The earlier receipt is still available.' :
+      state.canCheck ? ' Check the original send before retrying.' : '';
+    return 'This listing wasn’t sent. Update or reconnect the Kareero desktop app to save Lever jobs.' + earlier;
+  }
   if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return state.received
     ? 'An earlier send reached Kareero. Check the previous send to continue.'
     : 'Check the previous send before sending this listing.';
@@ -114,11 +123,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
     const previous = history && (!attemptCapture || capture !== attemptCapture) && !(readState === 'stale' && !attemptToken);
     const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
-    const result = deliveryState?.outcome === 'UNAVAILABLE' && !history
+    const arrived = capture?.observation.schemaVersion === 2 && capture === attemptCapture &&
+      deliveryState?.outcome === 'COMMITTED' && deliveryState.received;
+    const result = arrived ? 'Listing saved. Open Browser inbox in Kareero to choose a goal.'
+      : deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
       : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture);
     const earlierReceipt = priorReceipt && !deliveryState?.received;
-    const summary = previous && deliveryState.outcome !== 'PREVIOUS_CHECK_REQUIRED' ? `Previous send: ${result}` : result;
+    const summary = previous && !['PREVIOUS_CHECK_REQUIRED', 'SUPPORT_UNAVAILABLE'].includes(deliveryState.outcome) ? `Previous send: ${result}` : result;
     const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;
     const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
     const sending = deliveryBusy === 'send';
@@ -127,7 +139,8 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
     view.render({state: readState, message: messages[readState], observation,
       delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
-        previous, result, earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
+        previous, result, inboxNextStep: arrived ? '' : 'Open Browser inbox in Kareero.',
+        earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
         send, check, retry, sendDisabled: previousCheck, earlierActionPending: !!deliveryBusy && deliveryGeneration !== generation,
         busy: deliveryBusy}}, presentation, layoutChange);
   };
@@ -173,7 +186,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     let tab;
     try { tab = await activeTab(); } catch { return {state: 'inaccessible'}; }
     if (!tab) return {state: 'inaccessible'};
-    if (tab.url !== FIXTURE_URL) return {state: 'unsupported'};
+    if (tab.url !== FIXTURE_URL && !leverPostingId(tab.url)) return {state: 'unsupported'};
     if (disposed || token !== generation) return null;
     context = tab;
     let documentId;
@@ -198,7 +211,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     if (disposed || token !== generation) return null;
     if (!sameTab(tab, afterWitness)) return {state: 'changed'};
     if (data?.kind === 'changed') return {state: 'changed'};
-    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp)) return {state: 'unverifiable'};
+    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp, tab.url)) return {state: 'unverifiable'};
     return {state: 'preview', observation: data.observation, binding: {tabId: tab.id, windowId: tab.windowId, documentId}};
   }
   async function read() {
@@ -252,7 +265,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }).catch(() => null);
     const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
       && next?.operationToken === predecessor.token
-      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW'].includes(next.outcome);
+      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW', 'SUPPORT_UNAVAILABLE'].includes(next.outcome);
     const restorePredecessor = next => {
       const saved = predecessor; predecessor = null;
       attemptCapture = saved.previousAttempt; attemptToken = saved.token;
@@ -273,8 +286,12 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       if (kind === 'check' && newerView) { render(null, layoutChange); return; }
       const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
       const previousCheck = kind === 'send' && next?.outcome === 'PREVIOUS_CHECK_REQUIRED' && previousToken !== null && next.operationToken === previousToken;
-      const correlated = !!next && (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck)
-        && (stalePrevious || previousCheck || next.operationToken === expectedOperation);
+      const unsupported = next?.outcome === 'SUPPORT_UNAVAILABLE';
+      const correlated = !!next && (unsupported
+        ? (kind === 'send' || kind === 'retry') && current?.observation.schemaVersion === 2 &&
+          next.operationToken === previousToken && next.received === state.received
+        : (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck) &&
+          (stalePrevious || previousCheck || next.operationToken === expectedOperation));
       if (!correlated) {
         deliveryState = safeDelivery(!!deliveryState?.received, !!deliveryState?.canCheck, deliveryState?.operationToken ?? null);
         if (kind === 'check') deliveryChecked = true;
@@ -282,7 +299,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
         if (kind === 'send' || kind === 'retry' || kind === 'check' && next.outcome !== 'UNCONFIRMED' && next.outcome !== 'UNAVAILABLE') predecessor = null;
         priorReceipt ||= next.priorReceived;
         if (stalePrevious) { attemptCapture = previousAttempt ?? current; attemptToken = previousToken; }
-        if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
+        if (previousCheck || unsupported) { attemptCapture = previousAttempt; attemptToken = previousToken; }
         deliveryState = next; deliveryChecked = kind === 'check';
         if (permissionAtStart !== permissionRevision) forgetRetry();
         if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
@@ -512,8 +529,16 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const actions = Object.values(controls);
   const pair = consent?.pair, allow = consent?.allow, disclosure = pair?.parentElement;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
-  const decisionNodes = () => [destination, consent?.feedback].filter(Boolean);
-  const decisionBounds = target => includeBounds(doc, focusBounds(doc, target), decisionNodes());
+  const compatibility = doc.getElementById('inbox-compatibility');
+  const decisionNodes = () => [destination, consent?.feedback,
+    compatibility && !compatibility.hidden ? doc.getElementById('identity') : null].filter(Boolean);
+  const decisionBounds = (target, feedback, outlined) => {
+    const action = focusBounds(doc, target);
+    const decision = includeBounds(doc, action, decisionNodes(), outlined);
+    // On a very short Odoo popup the permission answer sits between the
+    // destination and Send. It can still fit even when the full group cannot.
+    return decision === action && feedback ? focusBounds(doc, target, feedback) : decision;
+  };
   const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
   const recoveryBounds = target => {
     // Both controls use the same keyboard outline. Reserve the currently
@@ -544,7 +569,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
   };
-  const travelNodes = target => target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
+  const review = doc.getElementById('review-job-details'), back = doc.getElementById('back-to-decision');
+  const detailsHeading = doc.getElementById('details-heading');
+  const localDetailsTarget = target => !!target && (target === review || target === back);
+  const returnedToDecision = from => from === destination && !!destination && !destination.hidden &&
+    destination.getAttribute('tabindex') === '-1' && !!review && !review.hidden;
+  const travelNodes = target => localDetailsTarget(target) ? [target]
+    : target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
   const geometry = (nodes, position) => nodes.map(node => {
     if (!node || node.hidden || node.closest?.('[hidden]')) return null;
     const {top, bottom} = node.getBoundingClientRect();
@@ -563,7 +594,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     // measured fractional bottom edge of the collapsed recovery summary.
     const fractionalSummary = travel.target === pair && travel.from === read && !disclosure?.open && recoveryVisible() &&
       targetBounds.top >= 0 && targetBounds.bottom > height && targetBounds.bottom < height + 1;
-    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary ||
+    // WebKit can stop after exposing the button box and leave its outline clipped.
+    const returning = travel.target === controls.send && returnedToDecision(travel.from);
+    const detailsBoxVisible = (localDetailsTarget(travel.target) || returning) &&
+      fitsViewport(doc, travel.target.getBoundingClientRect());
+    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary && !detailsBoxVisible ||
         !(initial.top < 0 && position < travel.startScroll || initial.bottom > height && position > travel.startScroll)) return false;
     travel.position = position;
     return true;
@@ -619,7 +654,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (target.hidden || target.closest?.('[hidden]')) return;
       if (position.decision) {
         if (!available(target) || !immediateTarget(read, target, false)) return;
-        revealBounds(doc, decisionBounds(target));
+        revealBounds(doc, decisionBounds(target, position.permission ? position.feedback : null));
       } else if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
       else revealDeliveryResult(doc, target, position.feedback);
       scrollTop = doc.scrollingElement?.scrollTop;
@@ -655,13 +690,17 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const localTabTarget = (from, backwards) => {
     const order = [...doc.querySelectorAll('button, summary')].filter(element =>
       !element.disabled && !(element.tabIndex < 0) && !element.closest('[hidden]'));
+    if (detailsHeading && from === detailsHeading && !backwards) return back;
+    if (returnedToDecision(from) && !backwards) return controls.send;
     const index = order.indexOf(from);
     return index < 0 ? null : order[index + (backwards ? -1 : 1)];
   };
   const travelTargetUsable = target => consent?.allowed() && actions.includes(target) &&
     usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
   const immediateTarget = (from, target, backward) =>
-    (!backward && from === read && target === controls.send && destination && !destination.hidden && (!consent || consent.allowed())) ||
+    (localDetailsTarget(target) && (!consent || consent.allowed()) && localTabTarget(from, backward) === target) ||
+    (!backward && (from === read || returnedToDecision(from)) && target === controls.send &&
+      destination && !destination.hidden && (!consent || consent.allowed())) ||
     (recoveryVisible() && (backward ? from === pair && target === read : from === read && target === pair));
   const available = target => target && usable(target) && !target.disabled && !(target.tabIndex < 0) &&
     !target.closest('[hidden]') && target.isConnected;
@@ -748,8 +787,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (travel !== ticket || !acceptTravelScroll(ticket.position) || ticket.event.defaultPrevented ||
         ticket.release?.defaultPrevented || ticket.shiftRelease?.defaultPrevented || doc.activeElement !== ticket.target ||
         !doc.hasFocus?.() || doc.hidden || selectingText() || !validTarget(ticket)) return cancelTravel();
+    if (!ticket.release) {
+      // The first Read-to-Send focus can paint before the browser scrolls.
+      // Keep that one native adjustment eligible until the same Tab releases.
+      if (ticket.from !== read || ticket.target !== controls.send) ticket.closed = true;
+      return;
+    }
     ticket.closed = true;
-    if (!ticket.release) return;
     travel = null;
     const target = ticket.target;
     if (target === controls.send) {
@@ -757,7 +801,8 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       sendPositionOwned = true;
       // Only a completed immediate travel owns this decision on later reflow.
       current = {...snapshot(target), decision: true};
-    } else revealBounds(doc, recoveryBounds(target));
+    } else if (localDetailsTarget(target)) revealBounds(doc, focusBounds(doc, target));
+    else revealBounds(doc, recoveryBounds(target));
     scrollTop = doc.scrollingElement?.scrollTop;
     rememberPairVisibility();
   };
@@ -991,6 +1036,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (transition || focus.permission || next || changedReadPosition(focus) || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
+    revealDecision() {
+      const focused = focusBounds(doc, destination);
+      const decision = decisionBounds(controls.send, consent?.feedback, destination);
+      revealBounds(doc, decision.top <= focused.top && decision.bottom >= focused.bottom ? decision : focused);
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    },
     layoutScrollSettled() {
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
@@ -1015,6 +1067,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       cancelCollapse();
       if (reveal) {
         current = moveFocus(target, feedback, true);
+        // The permission prompt can leave Send visible while the local inbox
+        // and upgrade warning are just above the viewport.
+        if (target === controls.send && available(target) && immediateTarget(read, target, false)) {
+          current.decision = true;
+        }
         schedule(current);
       } else {
         target.focus({preventScroll: true});
@@ -1045,6 +1102,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
 
 // The cue is only a reading aid. When a name needs shortening, keep the
 // unabridged value in the selectable details from the same observation.
+const roleCueLimit = 46;
 function mountObservation(doc, preview) {
   const panel = doc.getElementById('read-panel'), identity = doc.getElementById('identity');
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
@@ -1056,13 +1114,18 @@ function mountObservation(doc, preview) {
   }
   return observation => {
     preview.hidden = !observation;
+    const lever = observation?.schemaVersion === 2;
+    const compatibility = doc.getElementById('inbox-compatibility');
+    if (compatibility) compatibility.hidden = !lever;
+    const limit = doc.getElementById('excerpt-limit');
+    if (limit) limit.hidden = lever;
     if (identity) {
       identity.hidden = !observation;
       panel.setAttribute('data-preview', String(!!observation));
       if (observation) {
-        name('role', 'title', observation.title, 46);
-        name('company', 'employer', observation.employer ?? 'Employer not identified', 28);
-        cue.origin.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        name('role', 'title', observation.title, roleCueLimit);
+        name('company', 'employer', lever ? 'Employer not captured' : observation.employer ?? 'Employer not identified', 28);
+        cue.origin.textContent = lever ? 'Lever · jobs.lever.co' : `Odoo Recruitment · Job ${observation.source.listingId}`;
         cue['read-time'].setAttribute('datetime', observation.observedAt);
         cue['read-time'].textContent = `Read ${observation.observedAt.slice(11, 19)} UTC`;
       } else {
@@ -1075,12 +1138,136 @@ function mountObservation(doc, preview) {
       return;
     }
     fields.title.textContent = observation.title;
-    fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-    fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+    fields.employer.textContent = lever ? 'Employer not captured.' : observation.employer ?? 'Employer not identified on this listing.';
+    fields.source.textContent = `${lever ? 'Lever' : 'Odoo Recruitment'} · Job ${observation.source.listingId}`;
     fields.url.textContent = observation.source.originalUrl;
     fields.time.textContent = `${observation.observedAt} (UTC)`;
-    fields.excerpt.textContent = observation.excerpt ?? 'Excerpt unavailable.';
+    fields.excerpt.textContent = lever ? 'Description not captured. Return to the job page to read it.' : observation.excerpt ?? 'Excerpt unavailable.';
   };
+}
+
+function mountJobDecision(doc, presentation, send, destination, consent) {
+  const get = id => doc.getElementById(id);
+  const review = get('review-job-details'), back = get('back-to-decision'), heading = get('details-heading');
+  const role = get('full-title'), source = get('source'), job = get('job-identity'), jobId = get('job-id');
+  const address = get('url'), time = get('time');
+  if (!review || !back || !heading || !destination || !job || !jobId) return null;
+  const win = doc.defaultView;
+  const actions = [review, back];
+  const keys = new Map();
+  const position = () => doc.scrollingElement?.scrollTop;
+  const selected = () => doc.getSelection?.()?.isCollapsed === false;
+  const visible = node => node.isConnected && !node.hidden && !node.closest?.('[hidden]');
+  let current = null, pointer = null, movement = 0;
+  const decisionAvailable = () => current && (!consent || consent.allowed()) && visible(send) &&
+    send.getAttribute('aria-disabled') !== 'true' && !(send.tabIndex < 0) &&
+    !doc.hidden && doc.hasFocus?.() !== false;
+  const available = () => decisionAvailable() && !selected();
+  const mark = target => ({capture: current, target, movement, position: position()});
+  const live = input => input?.movement === movement && !input.finished;
+  const owns = input => live(input) && input.capture === current && input.position === position();
+  const activation = event => event.key === 'Enter' || event.key === ' ';
+  const keyDown = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const origin = keys.get(event.key);
+    if (event.repeat) {
+      if (!origin) keys.set(event.key, {});
+      else origin.finished = true;
+      if (actions.includes(event.target) || event.target === send && actions.includes(origin?.target)) event.preventDefault();
+      return;
+    }
+    const valid = actions.includes(event.target) && doc.activeElement === event.target && available() &&
+      !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    keys.set(event.key, valid ? mark(event.target) : {target: event.target});
+  };
+  const keyUp = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const input = keys.get(event.key);
+    // Native Space activation follows keyup in the same task.
+    win.setTimeout(() => { if (keys.get(event.key) === input) keys.delete(event.key); }, 0);
+  };
+  const pointerDown = event => {
+    if (!event.isTrusted) return;
+    // Native pointer focus can collapse an existing selection after pointerdown.
+    // Any new selection during the gesture still interrupts local navigation.
+    pointer = event.isPrimary && event.button === 0 && actions.includes(event.target) && decisionAvailable()
+      ? {...mark(event.target), id: event.pointerId, released: false} : null;
+  };
+  const pointerUp = event => {
+    if (!event.isTrusted) return;
+    if (!pointer || !event.isPrimary || event.button !== 0 || event.target !== pointer.target ||
+        event.pointerId !== pointer.id || !owns(pointer) || !available()) pointer = null;
+    else pointer.released = true;
+  };
+  const interrupt = () => { pointer = null; movement++; };
+  const selectionChanged = () => { if (selected()) interrupt(); };
+  const inputMoved = changed => [pointer, ...keys.values()].some(input => live(input) && changed(input));
+  const focusChanged = event => { if (inputMoved(input => event.target !== input.target)) interrupt(); };
+  const scrolled = () => {
+    const top = position();
+    if (inputMoved(input => input.position !== top)) interrupt();
+  };
+  const activate = (event, control, target) => {
+    if (!event.isTrusted || !available() || !visible(control) || !visible(target)) return;
+    if (event.detail > 0) {
+      if (!pointer?.released || pointer.target !== control || !owns(pointer)) return;
+      pointer = null;
+    } else {
+      if (event.detail !== 0 || doc.activeElement !== control ||
+          [...keys.values()].some(input => input.target !== control || !owns(input))) return;
+    }
+    for (const input of keys.values()) input.finished = true;
+    const visit = mark(target);
+    target.focus({preventScroll: true});
+    if (doc.activeElement !== target || !owns(visit) || !available() || !visible(target)) return;
+    if (target === destination) presentation.revealDecision();
+    else {
+      const headingBounds = focusBounds(doc, heading);
+      const title = role.getBoundingClientRect();
+      const readingEnd = headingBounds.top + viewportHeight(doc);
+      // When the title exceeds the available room, start reading at the heading.
+      const bounds = title.bottom > title.top && title.bottom > readingEnd
+        ? {top: headingBounds.top, bottom: readingEnd}
+        : includeBounds(doc, headingBounds, [role, job, address, time, back]);
+      revealBounds(doc, bounds);
+      presentation.layoutScrollSettled();
+    }
+  };
+  const open = event => activate(event, review, heading);
+  const close = event => activate(event, back, destination);
+  const inputListeners = {keydown: keyDown, keyup: keyUp, pointerdown: pointerDown, pointerup: pointerUp,
+    pointercancel: interrupt, wheel: interrupt, touchmove: interrupt, dragstart: interrupt,
+    focusin: focusChanged, selectionchange: selectionChanged, visibilitychange: interrupt};
+  for (const [type, listener] of Object.entries(inputListeners)) doc.addEventListener(type, listener, true);
+  win.addEventListener('blur', interrupt);
+  win.addEventListener('scroll', scrolled);
+  review.addEventListener('click', open);
+  back.addEventListener('click', close);
+  const render = (observation, eligible) => {
+    const next = eligible ? observation : null;
+    if (next === current) return;
+    current = next;
+    interrupt();
+    review.hidden = back.hidden = job.hidden = !current;
+    for (const target of [heading, destination]) {
+      if (current) target.setAttribute('tabindex', '-1');
+      else target.removeAttribute('tabindex');
+    }
+    jobId.textContent = current?.source.listingId ?? '';
+    if (observation?.schemaVersion === 2) {
+      role.hidden = !current && Array.from(observation.title).length <= roleCueLimit;
+      source.textContent = current ? 'Lever' : `Lever · Job ${observation.source.listingId}`;
+    }
+  };
+  return {render, dispose() {
+    render(null, false);
+    for (const [type, listener] of Object.entries(inputListeners)) doc.removeEventListener(type, listener, true);
+    win.removeEventListener('blur', interrupt);
+    win.removeEventListener('scroll', scrolled);
+    review.removeEventListener('click', open);
+    back.removeEventListener('click', close);
+    keys.clear();
+  }};
 }
 
 function showFeedback(element, text, described, announcement = element) {
@@ -1185,6 +1372,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent, destination, changedWarning) : null;
+  const jobDecision = presentation && (api.runtime?.id !== 'listing-inbox@kareero.org' || consent)
+    ? mountJobDecision(doc, presentation, deliveryButtons.send, destination, consent) : null;
   let displayedObservation, readPosition, lastReadState, changedHandoff = false, replacementIdentity = false;
   let lastPermissionAllowed = consent?.allowed();
   const plainReadFeedback = consent && doc.createElement('span');
@@ -1214,6 +1403,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const view = {deliveryStarted: presentation?.started, dispose() {
     readPosition?.cancel();
     stopWatchingRoom();
+    jobDecision?.dispose();
     consent?.dispose();
     presentation?.dispose();
     descriptions?.dispose();
@@ -1329,8 +1519,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     // Keep this send and its next step in one update. An earlier receipt
     // cannot tell someone to review a newer, unsent listing.
     const openInbox = delivery.received && !delivery.busy && !(delivery.previous && observation);
-    const result = progress[delivery.busy] ?? (openInbox
-      ? delivery.result + '\nOpen Browser inbox in Kareero.' : delivery.result);
+    const result = progress[delivery.busy] ?? (openInbox && delivery.inboxNextStep
+      ? delivery.result + '\n' + delivery.inboxNextStep : delivery.result);
     deliveryStatus.hidden = !result;
     if (previous) previous.hidden = !delivery.previous;
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
@@ -1352,6 +1542,8 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
+    jobDecision?.render(observation, state === 'preview' && observation?.schemaVersion === 2 &&
+      sendCanDescribeGrant && !delivery.earlierActionPending);
     let next = presentation?.replacement(deliveryFocus, sectionHidden);
     const ownsChangedRead = () => {
       const grant = consent?.description();
