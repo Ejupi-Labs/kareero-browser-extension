@@ -4728,7 +4728,13 @@ test('first Send reveals the fitting decision after a paint before native Tab sc
     const interruptedPosition = scroll.scrollTop;
     popup.reveal();
     const completed = route === 'native' || route === 'held Tab';
-    assert.equal(scroll.scrollTop, completed ? 597 : interruptedPosition);
+    if (route === 'stale decision') {
+      // The replacement page retires Send and returns to the new Read surface.
+      // Its own reset to the top is independent of the retired Send reveal.
+      assert.equal(destination.hidden, true);
+      assert.equal(doc.activeElement, read);
+      assert.equal(scroll.scrollTop, 0);
+    } else assert.equal(scroll.scrollTop, completed ? 597 : interruptedPosition);
     if (completed) {
       containsAction(send, destination, 389);
       containsAction(send, compatibility, 389);
