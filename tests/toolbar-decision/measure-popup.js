@@ -13,7 +13,13 @@
   const destinationNode = element('destination');
   const noApplication = destinationNode?.querySelector('span:not(#inbox-compatibility)');
   const compatibility = element('inbox-compatibility');
+  const scroller = document.scrollingElement;
   const decisionLines = {};
+  const decisionRects = [];
+  const bounds = boxes => boxes.length ? [
+    Math.min(...boxes.map(box => box.left)), Math.min(...boxes.map(box => box.top)),
+    Math.max(...boxes.map(box => box.right)), Math.max(...boxes.map(box => box.bottom))
+  ] : null;
   for (const [name, node] of [['destination', destinationNode], ['noApplication', noApplication],
                               ['compatibility', compatibility]]) {
     if (!shown(node)) {
@@ -31,20 +37,43 @@
     decisionLines[name] = {
       count: rendered.length, contained: fits(box) && fits(parent),
       inView: rendered.every(line => line.left >= 0 && line.top >= 0 &&
-        line.right <= document.scrollingElement.clientWidth && line.bottom <= innerHeight)
+        line.right <= scroller.clientWidth && line.bottom <= innerHeight),
+      edges: {
+        left: rendered.some(line => line.left < 0),
+        top: rendered.some(line => line.top < 0),
+        right: rendered.some(line => line.right > scroller.clientWidth),
+        bottom: rendered.some(line => line.bottom > innerHeight)
+      },
+      bounds: bounds(rendered)
     };
+    decisionRects.push(...rendered);
   }
   const button = (id, label) => {
     const node = element(id);
     return text(id) === label && !node.disabled && node.getAttribute('aria-disabled') !== 'true';
   };
-  const scroller = document.scrollingElement;
   const active = document.activeElement;
   const focus = active.id;
   const style = getComputedStyle(active);
   const edge = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
   const ring = style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 &&
     rect(active).left >= edge && rect(active).right <= scroller.clientWidth - edge;
+  const send = element('send');
+  const sendStyle = getComputedStyle(send);
+  const sendEdge = (parseFloat(sendStyle.outlineOffset) || 0) + (parseFloat(sendStyle.outlineWidth) || 0);
+  const sendBox = rect(send);
+  const outlineBox = {left: sendBox.left - sendEdge, top: sendBox.top - sendEdge,
+    right: sendBox.right + sendEdge, bottom: sendBox.bottom + sendEdge};
+  const union = bounds([...decisionRects, outlineBox]);
+  const visual = window.visualViewport;
+  const decisionGeometry = {
+    layout: [scroller.clientWidth, innerHeight],
+    visual: visual ? [visual.width, visual.height] : [innerWidth, innerHeight],
+    offset: visual ? [visual.offsetLeft, visual.offsetTop] : [0, 0],
+    scroll: scroller.scrollTop, maximum: scroller.scrollHeight - scroller.clientHeight,
+    border: bounds([sendBox]), outline: bounds([outlineBox]), bounds: union,
+    canFit: union[2] - union[0] <= scroller.clientWidth && union[3] - union[1] <= innerHeight
+  };
   const fields = ['details-heading', 'title', 'source', 'job-id', 'url', 'time', 'back-to-decision'].map(element);
   const ordered = fields.every((node, i) => shown(node) &&
     (i === 0 || rect(node).top >= rect(fields[i-1]).bottom - 0.5));
@@ -72,7 +101,7 @@
     overflow: Math.max(0, scroller.scrollWidth - scroller.clientWidth), nested,
     focus, ring, top: Math.floor(rect(active).top - edge), bottom: Math.ceil(rect(active).bottom + edge),
     scroll: Math.round(scroller.scrollTop), ink: lines(element('read'))[0]?.height ?? 0,
-    probe: window.toolbarProbe(), clipped, ordered, landing, decisionLines,
+    probe: window.toolbarProbe(), clipped, ordered, landing, decisionLines, decisionGeometry,
     sendable: button('send', 'Send to Kareero'),
     review: button('review-job-details', 'Review job details'),
     back: button('back-to-decision', 'Back to decision'),

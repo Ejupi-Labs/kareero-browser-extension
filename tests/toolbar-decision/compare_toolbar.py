@@ -32,23 +32,75 @@ def image_digest(path, layout):
     return hashlib.sha256(raw).hexdigest()
 
 
+DECISION_FIELDS = ("destination", "noApplication", "compatibility")
+
+
+def decision_projection(state):
+    def number(value):
+        if type(value) not in (int, float) or not -16000 < value < 16000:
+            raise ValueError("decision measurement")
+        return value
+
+    def vector(value, length):
+        if type(value) is not list or len(value) != length:
+            raise ValueError("decision vector")
+        return [number(item) for item in value]
+
+    def flag(value):
+        if type(value) is not bool:
+            raise ValueError("decision flag")
+        return value
+
+    source = state["decisionGeometry"]
+    geometry = {key: vector(source[key], length) for key, length in (
+        ("layout", 2), ("visual", 2), ("offset", 2), ("border", 4), ("outline", 4), ("bounds", 4),
+    )}
+    geometry.update(scroll=number(source["scroll"]), maximum=number(source["maximum"]),
+                    canFit=flag(source["canFit"]))
+    lines = {}
+    for key in DECISION_FIELDS:
+        line = state["decisionLines"][key]
+        if line is None:
+            lines[key] = None
+            continue
+        count = line["count"]
+        if type(count) is not int or not 0 <= count <= 128:
+            raise ValueError("decision line count")
+        record = {"count": count, "contained": flag(line["contained"])}
+        if "inView" in line:
+            record["inView"] = flag(line["inView"])
+        if "edges" in line:
+            record["edges"] = {edge: flag(line["edges"][edge]) for edge in ("left", "top", "right", "bottom")}
+        if line.get("bounds") is not None:
+            record["bounds"] = vector(line["bounds"], 4)
+        lines[key] = record
+    return {"geometry": geometry, "lines": lines}
+
+
 def read_popup(window, job, label, current):
     layout = window.layout
     frames = []
     stamp = None
     stage = "opening"
+    failed_decision = None
+    before_decision = None
 
     def position(focus, *, reading=False):
+        nonlocal failed_decision
         state = window.snapshot()
         verify(state, layout, job, window.url, current, focus, stamp, scrolling=reading)
         if current and stamp is not None and focus in ("read", "send"):
             decision = state["decisionLines"]
-            for name in ("destination", "noApplication", "compatibility"):
+            for name in DECISION_FIELDS:
                 line = decision[name]
-                require(line is not None and line["count"] > 0 and line["contained"],
-                        "decision-lines-" + name)
-                if focus == "send":
-                    require(line["inView"], "decision-view-" + name)
+                try:
+                    require(line is not None and line["count"] > 0 and line["contained"],
+                            "decision-lines-" + name)
+                    if focus == "send":
+                        require(line["inView"], "decision-view-" + name)
+                except Refusal:
+                    failed_decision = (name, state)
+                    raise
         return state
 
     def capture(name, *, page=False):
@@ -83,7 +135,7 @@ def read_popup(window, job, label, current):
              "read-did-not-settle")
         pump(.16)
         stamp = read_time(window.snapshot())
-        position("read", reading=True)
+        before_decision = position("read", reading=True)
         window.key("Tab")
         capture("decision")
         if current:
@@ -112,6 +164,21 @@ def read_popup(window, job, label, current):
         return {"normalHeight": normal["ink"], "textHeight": initial["ink"], "frames": frames}
     except Refusal as error:
         print(f"Stopped {label} at {stage} ({error})", flush=True)
+        if failed_decision is not None:
+            try:
+                field, state = failed_decision
+                record = {"case": label, "phase": stage, "reason": str(error), "field": field,
+                          "ink": [normal["ink"], initial["ink"]], **decision_projection(state)}
+                if before_decision is not None and "decisionGeometry" in before_decision and stage == "decision":
+                    record["before"] = decision_projection(before_decision)
+                ink = record["ink"]
+                if all(type(value) in (int, float) and 0 <= value <= 160 for value in ink):
+                    payload = json.dumps(record, separators=(",", ":"), allow_nan=False)
+                    if len(payload) <= 8192:
+                        print(payload, flush=True)
+            except Exception:
+                # The original refusal is authoritative even if its projection fails.
+                pass
         raise
     finally:
         window.close()

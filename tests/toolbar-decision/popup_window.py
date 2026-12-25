@@ -197,7 +197,13 @@ class Popup:
         pixels = Gdk.pixbuf_get_from_window(self.window.get_window(), 0, 0,
                                             self.layout.width, self.layout.height)
         require(pixels and pixels.savev(str(path), "png", [], []), "window-image")
-        require(self.snapshot() == expected, "unstable-frame")
+        def original_measurements(state):
+            return {key: ({name: None if line is None else {
+                        field: line[field] for field in ("count", "contained", "inView")
+                    } for name, line in value.items()} if key == "decisionLines" else value)
+                    for key, value in state.items() if key != "decisionGeometry"}
+
+        require(original_measurements(self.snapshot()) == original_measurements(expected), "unstable-frame")
 
     def close(self):
         self.window.destroy()
