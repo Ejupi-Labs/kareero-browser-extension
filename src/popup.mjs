@@ -787,8 +787,13 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (travel !== ticket || !acceptTravelScroll(ticket.position) || ticket.event.defaultPrevented ||
         ticket.release?.defaultPrevented || ticket.shiftRelease?.defaultPrevented || doc.activeElement !== ticket.target ||
         !doc.hasFocus?.() || doc.hidden || selectingText() || !validTarget(ticket)) return cancelTravel();
+    if (!ticket.release) {
+      // The first Read-to-Send focus can paint before the browser scrolls.
+      // Keep that one native adjustment eligible until the same Tab releases.
+      if (ticket.from !== read || ticket.target !== controls.send) ticket.closed = true;
+      return;
+    }
     ticket.closed = true;
-    if (!ticket.release) return;
     travel = null;
     const target = ticket.target;
     if (target === controls.send) {
