@@ -4676,6 +4676,73 @@ test('one completed forward Tab carries the current destination through native S
   });
 });
 
+test('first Send reveals the fitting decision after a paint before native Tab scrolling', async t => {
+  for (const route of ['native', 'held Tab', 'later wheel', 'extra scroll', 'unrelated scroll',
+    'viewport changed', 'stale decision']) await t.test(route, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, leverPage, {flow: false});
+    const {doc, view, scroll, elements} = popup;
+    const [read, send, destination, identity, compatibility] = ['read', 'send', 'destination', 'identity',
+      'inbox-compatibility'].map(id => elements.get(id));
+    doc.documentElement.clientHeight = view.visualViewport.height = 389;
+    doc.documentElement.clientWidth = 320;
+    assert.equal(compatibility.hidden, false);
+    documentBox(read, scroll, 95, 155);
+    documentBox(destination, scroll, 597.59, 676.09);
+    documentBox(identity, scroll, 675.07, 872.88);
+    documentBox(compatibility, scroll, 755.98, 872.88);
+    documentBox(send, scroll, 881.61, 940.11);
+    const getComputedStyle = view.getComputedStyle;
+    view.getComputedStyle = node => node === send ? {outlineStyle: 'solid', outlineWidth: '2px',
+      outlineOffset: doc.activeElement === send ? '3px' : '1px'} : getComputedStyle(node);
+    popup.reveal();
+
+    read.focus();
+    assert.equal(scroll.scrollTop, 0);
+    assert.equal(popup.nextTabTarget(), send);
+    startTab(popup);
+    popup.travelTo(send);
+    assert.equal(doc.activeElement, send);
+    popup.reveal();
+    assert.equal(scroll.scrollTop, 0, 'a paint while Tab is held cannot reveal the decision');
+
+    if (route === 'later wheel') popup.dispatch('wheel', {target: send, isTrusted: true});
+    if (route === 'viewport changed') doc.documentElement.clientHeight = view.visualViewport.height = 385;
+    scroll.scrollTop = route === 'unrelated scroll' ? 100 : 717;
+    view.dispatchEvent(new Event('scroll'));
+    if (route === 'extra scroll') {
+      scroll.scrollTop += 12;
+      view.dispatchEvent(new Event('scroll'));
+    }
+    const beforeRelease = scroll.scrollTop;
+    if (route === 'held Tab') {
+      popup.reveal();
+      assert.equal(scroll.scrollTop, beforeRelease);
+      popup.reveal();
+      assert.equal(scroll.scrollTop, beforeRelease);
+    }
+    releaseTab(popup, send);
+    if (route === 'stale decision') {
+      popup.setDocument('document-b');
+      popup.events.updated.emit(5, {status: 'loading'});
+    }
+    const interruptedPosition = scroll.scrollTop;
+    popup.reveal();
+    const completed = route === 'native' || route === 'held Tab';
+    assert.equal(scroll.scrollTop, completed ? 597 : interruptedPosition);
+    if (completed) {
+      containsAction(send, destination, 389);
+      containsAction(send, compatibility, 389);
+      assert.equal(doc.activeElement, send);
+    }
+    const settled = scroll.scrollTop;
+    view.dispatchEvent(new Event('scroll'));
+    popup.reveal();
+    assert.equal(scroll.scrollTop, settled);
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
+});
+
 test('paired changed-page recovery keeps its measured warning and permission group through disclosure travel', async t => {
   for (const mode of ['owned native arrival', 'unclipped Read with clipped summary', 'narrow', 'prior deliberate scroll']) await t.test(mode, async subtest => {
     const {popup, doc, view, scroll, read, send, destination, warning, pair, statement, box} = await mountCurrentDecision(subtest);
