@@ -144,6 +144,11 @@ button.secondary:hover { filter: brightness(.92); }
   padding-top: 4px;
   line-height: 1.25;
 }
+@media (max-height: 400px) {
+  /* Give the two wrapped notices room for the enlarged font's line extents. */
+  .listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden]))
+    #destination > span { line-height: 1.4; }
+}
 .listing-preview:has(#inbox-compatibility:not([hidden])):has(#delivery[data-previous="false"] #send:not([hidden])) #inbox-compatibility {
   margin-top: 2px;
 }
