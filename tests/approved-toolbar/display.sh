@@ -1,7 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
+printf '%s\n' bus-child >/visit/result/status
 cd /visit
+[[ $DBUS_SESSION_BUS_ADDRESS =~ ^unix:path=/visit/run/session-bus(,guid=[0-9a-f]{32})?$ ]]
+[[ -S /visit/run/session-bus && -O /visit/run/session-bus ]]
+printf '%s\n' bus-address >result/status
+timeout 4 /usr/bin/dbus-send --session --type=method_call --print-reply --reply-timeout=2000 \
+    --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames >/dev/null
+printf '%s\n' bus-ready >result/status
 printf '%s\n' display-account >result/status
 [[ $(id -u) == 61002 && $(id -g) == 61002 && $DISPLAY == :87 ]]
 [[ $(awk 'NR>2{print $1}' /proc/net/dev) == lo: ]]

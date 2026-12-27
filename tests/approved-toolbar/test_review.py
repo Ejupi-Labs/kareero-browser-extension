@@ -34,6 +34,29 @@ class ReceiptTests(unittest.TestCase):
             filename.mkdir()
             self.assertEqual(review.failure_boundary(folder, late), "account-transition")
 
+    def test_bus_has_only_the_viewer_and_the_accessibility_service(self):
+        import xml.etree.ElementTree as ET
+
+        root = Path(__file__).resolve().parent
+        script = (root / "scope.sh").read_text()
+        self.assertEqual(script.count("<<'XML'"), 1)
+        config = script.split("<<'XML'\n", 1)[1].split("\nXML\n", 1)[0]
+        bus = ET.fromstring(config)
+        self.assertEqual([node.text for node in bus.findall("listen")], ["unix:path=/visit/run/session-bus"])
+        self.assertEqual([node.text for node in bus.findall("auth")], ["EXTERNAL"])
+        self.assertEqual([node.text for node in bus.findall("servicedir")], ["/visit/activation"])
+        self.assertFalse(bus.findall("standard_session_servicedirs"))
+        self.assertFalse(bus.findall("include") + bus.findall("includedir"))
+        self.assertEqual([node.get("user") for node in bus.iter("allow") if "user" in node.attrib],
+                         ["viewer"])
+        self.assertEqual([node.get("own") for node in bus.iter("allow") if "own" in node.attrib],
+                         ["org.a11y.Bus"])
+        self.assertIn("org.a11y.Bus.service visit/activation/org.a11y.Bus.service", script)
+        self.assertIn("--config-file=/etc/dbus-1/toolbar.conf", script)
+        self.assertNotIn("/run/dbus", script)
+        for marker in ("bus-child", "bus-address", "bus-ready", "display-ready"):
+            self.assertIn(marker, review.CHECKPOINTS)
+
     def sample(self, directory):
         root = Path(directory)
         image = Image.new("RGB", (352, 240), "white")

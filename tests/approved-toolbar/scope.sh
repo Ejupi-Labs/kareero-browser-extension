@@ -77,9 +77,32 @@ printf '%s\n' '127.0.0.1 localhost toolbar' >etc/hosts
 boundary=40
 dbus-uuidgen >etc/machine-id
 ln -s /usr/share/zoneinfo/UTC etc/localtime
-install -d -m755 etc/dbus-1 run var/lib/dbus
-ln -s /usr/share/dbus-1/session.conf etc/dbus-1/session.conf
+install -d -m755 etc/dbus-1 run var/lib/dbus visit/activation
 ln -s /etc/machine-id var/lib/dbus/machine-id
+test -x usr/bin/dbus-daemon
+test -x usr/bin/dbus-run-session
+test -x usr/bin/dbus-send
+install -m0444 usr/share/dbus-1/services/org.a11y.Bus.service visit/activation/org.a11y.Bus.service
+cat >etc/dbus-1/toolbar.conf <<'XML'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=/visit/run/session-bus</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>/visit/activation</servicedir>
+  <policy context="default">
+    <deny user="*"/>
+    <allow user="viewer"/>
+  </policy>
+  <policy user="viewer">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="org.a11y.Bus"/>
+  </policy>
+</busconfig>
+XML
+chmod 0444 etc/dbus-1/toolbar.conf
 chmod 444 etc/{passwd,group,nsswitch.conf,hosts,machine-id}
 # No elevated or inherited capability is needed in the browser or in the fixture.
 boundary=41
@@ -116,5 +139,6 @@ boundary=44
         test -r /visit/extension/icons/kareero-32.png
         test -r /visit/check/display.sh
         printf "%s\n" session-bus >/visit/result/status
-        exec /usr/bin/dbus-run-session -- /usr/bin/bash /visit/check/display.sh "$1" "$2"
+        exec /usr/bin/dbus-run-session --dbus-daemon=/usr/bin/dbus-daemon \
+            --config-file=/etc/dbus-1/toolbar.conf -- /usr/bin/bash /visit/check/display.sh "$1" "$2"
     ' viewer "$4" "$5"
