@@ -76,6 +76,9 @@ STARTUP_SECONDS = 5
 FAILURE_STAGES += ('startup-blank-missing', 'startup-target-rejected', 'startup-process-inventory',
                    'startup-no-renderers', 'startup-renderers-changing', 'startup-renderer-status',
                    'startup-sandbox-flags', 'startup-deadline')
+FAILURE_STAGES += ('startup-target-reply', 'startup-target-url', 'startup-target-kind', 'startup-target-identity',
+                   'startup-process-reply', 'startup-process-fields', 'startup-process-id',
+                   'startup-process-kind', 'startup-process-cpu', 'startup-service-proof')
 
 
 class BrowserFailure(Exception):
@@ -153,6 +156,7 @@ class Targets:
         self.blank = None
         self.accepted_popup = False
         self.invalid = False
+        self.startup_failure = None
         self.startup_active = False
         self.startup_worker = None
         self.startup_identities = {}
@@ -160,16 +164,20 @@ class Targets:
 
     def kind(self, target):
         identifier, url, kind = (target.get(key) for key in ('targetId', 'url', 'type'))
-        require(type(identifier) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', identifier))
+        if not (type(identifier) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', identifier)):
+            raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
+        if self.startup_active and (type(url) is not str or not url):
+            raise BrowserFailure('startup-target-url')
         if url == 'about:blank' and kind == 'page':
-            require(self.blank is None or identifier == self.blank)
+            if self.blank is not None and identifier != self.blank:
+                raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
             self.blank = identifier
             return 'blank'
         if url == self.worker_url and kind == 'service_worker':
             return 'worker'
         if url == self.popup_url and kind in ('page', 'other'):
             return 'popup'
-        raise BrowserFailure('browser-target')
+        raise BrowserFailure('startup-target-kind' if self.startup_active else 'browser-target')
 
     def event(self, method, params):
         if method in ('Target.targetCreated', 'Target.targetInfoChanged'):
@@ -180,40 +188,54 @@ class Targets:
                 require(kind != 'popup' or self.accepted_popup)
                 if self.startup_active:
                     self.remember_startup_target(kind, target['targetId'])
-            except BrowserFailure:
+            except BrowserFailure as failure:
                 self.invalid = True
+                if self.startup_active and self.startup_failure is None:
+                    self.startup_failure = str(failure) if str(failure) in FAILURE_STAGES else 'startup-target-identity'
         if method == 'Target.targetDestroyed':
             identifier = params.get('targetId')
             if identifier == self.blank:
                 self.invalid = True
+                if self.startup_active and self.startup_failure is None:
+                    self.startup_failure = 'startup-target-identity'
             if self.startup_active:
                 if (type(identifier) is not str or identifier not in self.startup_identities
                         or identifier in self.startup_destroyed):
                     self.invalid = True
+                    if self.startup_failure is None:
+                        self.startup_failure = 'startup-target-identity'
                 else:
                     self.startup_destroyed.add(identifier)
                     if identifier == self.startup_worker:
                         self.startup_worker = None
 
     def remember_startup_target(self, kind, identifier):
-        require(kind in ('blank', 'worker') and identifier not in self.startup_destroyed
-                and self.startup_identities.get(identifier, kind) == kind)
+        if not (kind in ('blank', 'worker') and identifier not in self.startup_destroyed
+                and self.startup_identities.get(identifier, kind) == kind):
+            raise BrowserFailure('startup-target-identity')
         if kind == 'worker':
-            require(self.startup_worker in (None, identifier))
+            if self.startup_worker not in (None, identifier):
+                raise BrowserFailure('startup-target-identity')
             self.startup_worker = identifier
         self.startup_identities[identifier] = kind
 
     def startup_inventory(self, targets):
-        require(self.startup_active and not self.invalid and type(targets) is list and len(targets) <= 2)
+        if self.invalid:
+            raise BrowserFailure(self.startup_failure or 'startup-target-identity')
+        if not self.startup_active or type(targets) is not list or len(targets) > 2:
+            raise BrowserFailure('startup-target-reply')
         seen = {}
         for target in targets:
-            require(type(target) is dict)
+            if type(target) is not dict:
+                raise BrowserFailure('startup-target-reply')
             kind = self.kind(target)
             identifier = target['targetId']
-            require(kind not in seen and identifier not in seen.values())
+            if kind in seen or identifier in seen.values():
+                raise BrowserFailure('startup-target-identity')
             self.remember_startup_target(kind, identifier)
             seen[kind] = identifier
-        require(self.blank is None or 'blank' in seen)
+        if self.blank is not None and 'blank' not in seen:
+            raise BrowserFailure('startup-target-identity')
         # A missing worker is not a destruction event. Do not silently
         # substitute another worker identity during this startup proof.
         return seen
@@ -975,10 +997,11 @@ def initial_targets(client, targets, deadline):
             response = startup_request(client, 'Target.getTargets', deadline)
         except BrowserFailure as failure:
             if targets.invalid or isinstance(failure, ReplyFailure):
-                raise BrowserFailure('startup-target-rejected') from None
+                raise BrowserFailure(targets.startup_failure or 'startup-target-reply') from None
             raise
         with boundary('startup-target-rejected'):
-            require(type(response) is dict and set(response) == {'targetInfos'})
+            if type(response) is not dict or set(response) != {'targetInfos'}:
+                raise BrowserFailure('startup-target-reply')
             return targets.startup_inventory(response['targetInfos'])
 
 
@@ -996,16 +1019,26 @@ PROCESS_STATES = frozenset(bytes((state,)) for state in b'RSDZTtXxKWPI')
 def process_inventory(client, deadline):
     with boundary('startup-process-inventory'):
         response = startup_request(client, 'SystemInfo.getProcessInfo', deadline)
-        require(type(response) is dict and set(response) == {'processInfo'})
+        if type(response) is not dict or set(response) != {'processInfo'}:
+            raise BrowserFailure('startup-process-reply')
         processes = response['processInfo']
-        require(type(processes) is list and len(processes) <= 48)
+        if type(processes) is not list or len(processes) > 48:
+            raise BrowserFailure('startup-process-reply')
         seen, renderers = set(), []
         for item in processes:
-            require(type(item) is dict and set(item) == {'id', 'type', 'cpuTime'})
+            if type(item) is not dict or set(item) != {'id', 'type', 'cpuTime'}:
+                raise BrowserFailure('startup-process-fields')
             pid, kind, cpu = item['id'], item['type'], item['cpuTime']
-            require(type(pid) is int and 1 < pid <= MAX_PID and pid not in seen
-                    and type(kind) is str and (kind.lower() in PROCESS_TYPES or kind in SERVICE_TYPES)
-                    and type(cpu) in (int, float) and 0 <= cpu <= 10**12)
+            if type(pid) is not int or not 1 < pid <= MAX_PID or pid in seen:
+                raise BrowserFailure('startup-process-id')
+            if type(cpu) not in (int, float) or not 0 <= cpu <= 10**12:
+                raise BrowserFailure('startup-process-cpu')
+            if type(kind) is not str:
+                raise BrowserFailure('startup-process-kind')
+            if kind.lower() not in PROCESS_TYPES and kind not in SERVICE_TYPES:
+                if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}(?:\.[A-Za-z][A-Za-z0-9_]{0,47}){1,4}', kind) is None or '.mojom.' not in kind or len(kind) > 160:
+                    raise BrowserFailure('startup-process-kind')
+                proc_service(pid, os.geteuid(), kind, deadline)
             seen.add(pid)
             if kind.lower() == 'renderer':
                 renderers.append(pid)
@@ -1093,6 +1126,67 @@ def proc_renderer(pid, uid, deadline):
             require(first == last)
             sandbox = proc_sandbox(status, pid, uid)
             return None if dead or exited else ((pid, first), sandbox)
+        finally:
+            os.close(directory)
+
+
+def read_cmdline(directory, deadline):
+    startup_time(deadline)
+    descriptor = os.open('cmdline', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        value = bytearray()
+        while len(value) <= 16384:
+            startup_time(deadline)
+            part = os.read(descriptor, 16385 - len(value))
+            startup_time(deadline)
+            if not part:
+                require(value and value.endswith(b'\0') and len(value) <= 16384)
+                return bytes(value)
+            value.extend(part)
+        raise BrowserFailure('startup-service-proof')
+    finally:
+        os.close(descriptor)
+
+
+def service_arguments(data, service):
+    require(type(data) is bytes and 0 < len(data) <= 16384 and data.endswith(b'\0'))
+    args = data[:-1].split(b'\0')
+    require(all(args) and len(args) <= 256 and not args[0].startswith(b'-') and b'--' not in args)
+    # A single dash, an extra dash or an alternate spelling cannot hide a competing switch.
+    def switches(prefix):
+        return [item for item in args[1:] if item.startswith(b'-') and item.lstrip(b'-').lower().startswith(prefix)]
+
+    kinds = switches(b'type')
+    subtypes = switches(b'utility-sub-type')
+    require(kinds == [b'--type=utility'] and subtypes == [b'--utility-sub-type=' + service.encode('ascii')])
+
+
+def proc_service(pid, uid, service, deadline):
+    """Prove this named service in its held private process directory; retain no arguments."""
+    path = f'/proc/{pid}'
+    with boundary('startup-service-proof'):
+        startup_time(deadline)
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            original = os.fstat(directory)
+            executable = os.stat(CHROME)
+            require(stat.S_ISREG(executable.st_mode))
+            first, dead = proc_start(read_proc(directory, 'stat', 4096, deadline), pid)
+            proc_sandbox(read_proc(directory, 'status', 16384, deadline), pid, uid)
+            before = os.stat('exe', dir_fd=directory)
+            first_args = read_cmdline(directory, deadline)
+            last_args = read_cmdline(directory, deadline)
+            after = os.stat('exe', dir_fd=directory)
+            executable_after = os.stat(CHROME)
+            proc_sandbox(read_proc(directory, 'status', 16384, deadline), pid, uid)
+            last, exited = proc_start(read_proc(directory, 'stat', 4096, deadline), pid)
+            current = current_proc(path, deadline)
+            require(current is not None and os.path.samestat(original, current)
+                    and os.path.samestat(executable, before) and os.path.samestat(executable, after)
+                    and os.path.samestat(executable, executable_after)
+                    and first == last and not dead and not exited and first_args == last_args)
+            service_arguments(first_args, service)
+            startup_time(deadline)
         finally:
             os.close(directory)
 
@@ -1357,7 +1451,7 @@ def journey(toolbar, capture, stage):
             client.request('Target.setDiscoverTargets', {'discover': True})
         except BrowserFailure:
             if targets.invalid:
-                raise BrowserFailure('startup-target-rejected') from None
+                raise BrowserFailure(targets.startup_failure or 'startup-target-identity') from None
             raise
     confirm_startup(client, targets)
     with boundary('exact-worker'):

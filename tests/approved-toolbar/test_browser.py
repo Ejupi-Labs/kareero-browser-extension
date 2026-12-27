@@ -437,6 +437,75 @@ class StartupSandboxTests(unittest.TestCase):
     worker = {'targetId': 'worker', 'url': browser.EXTENSION + 'browser-session.mjs',
               'type': 'service_worker'}
 
+    def test_service_arguments_require_one_exact_utility_and_subtype(self):
+        good = b'chrome\0--type=utility\0--utility-sub-type=example.mojom.Reader\0'
+        browser.service_arguments(good, 'example.mojom.Reader')
+        for bad in (good[:-1], good + b'--type=renderer\0', good + b'--type utility\0',
+                    good + b'--utility-sub-type=example.mojom.Other\0',
+                    good + b'-type=renderer\0', good + b'---TYPE=renderer\0',
+                    good + b'-utility-sub-type=example.mojom.Other\0',
+                    good.replace(b'chrome\0', b'chrome\0--\0'), good.removeprefix(b'chrome\0'),
+                    good.replace(b'--type=utility', b'--type=renderer'),
+                    good.replace(b'example.mojom.Reader', b'example.mojom.Other'), good + b'\0'):
+            with self.subTest(bad=bad), self.assertRaises(browser.BrowserFailure):
+                browser.service_arguments(bad, 'example.mojom.Reader')
+
+    def test_bounded_cmdline_requires_complete_terminal_nul(self):
+        from unittest.mock import patch
+        for parts, good in (([b'chrome\0--type=utility\0', b''], True),
+                            ([b'chrome\0--type=utility', b''], False),
+                            ([b'x' * 16385], False), ([b''], False)):
+            with (self.subTest(good=good), patch.object(browser.time, 'monotonic', return_value=0),
+                  patch.object(browser.os, 'open', return_value=8), patch.object(browser.os, 'close') as close,
+                  patch.object(browser.os, 'read', side_effect=parts)):
+                if good:
+                    self.assertTrue(browser.read_cmdline(7, 5).endswith(b'\0'))
+                else:
+                    with self.assertRaises(browser.BrowserFailure):
+                        browser.read_cmdline(7, 5)
+                close.assert_called_once_with(8)
+
+    def test_named_service_must_be_proved_and_never_counts_as_renderer(self):
+        from unittest.mock import Mock, patch
+        client = Mock()
+        client.request.return_value = {'processInfo': [{'id': 30, 'type': 'example.mojom.Reader', 'cpuTime': 0}]}
+        with patch.object(browser.time, 'monotonic', return_value=0), patch.object(browser, 'proc_service') as proof:
+            self.assertEqual(browser.process_inventory(client, 5), ())
+            proof.assert_called_once_with(30, browser.os.geteuid(), 'example.mojom.Reader', 5)
+        with patch.object(browser.time, 'monotonic', return_value=0), \
+             patch.object(browser, 'proc_service', side_effect=browser.BrowserFailure('startup-service-proof')):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^startup-service-proof$'):
+                browser.process_inventory(client, 5)
+
+    def test_service_proof_rechecks_process_executable_birth_and_arguments(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        directory = SimpleNamespace(st_dev=1, st_ino=4)
+        changed = SimpleNamespace(st_dev=1, st_ino=5)
+        executable = SimpleNamespace(st_dev=2, st_ino=7, st_mode=0o100755)
+        other = SimpleNamespace(st_dev=2, st_ino=8, st_mode=0o100755)
+        args = b'chrome\0--type=utility\0--utility-sub-type=example.mojom.Reader\0'
+        for current, binaries, starts, reads, good in (
+            (directory, [executable] * 4, [(100, False), (100, False)], [args, args], True),
+            (changed, [executable] * 4, [(100, False), (100, False)], [args, args], False),
+            (directory, [executable, executable, other, executable], [(100, False), (100, False)], [args, args], False),
+            (directory, [executable] * 4, [(100, False), (101, False)], [args, args], False),
+            (directory, [executable] * 4, [(100, False), (100, False)], [args, args + b'x'], False),
+        ):
+            with (self.subTest(good=good), patch.object(browser.time, 'monotonic', return_value=0),
+                  patch.object(browser.os, 'open', return_value=7), patch.object(browser.os, 'close'),
+                  patch.object(browser.os, 'fstat', return_value=directory), patch.object(browser.os, 'stat', side_effect=binaries),
+                  patch.object(browser, 'current_proc', return_value=current),
+                  patch.object(browser, 'read_proc', return_value=b'mock'),
+                  patch.object(browser, 'proc_start', side_effect=starts),
+                  patch.object(browser, 'proc_sandbox', return_value=True),
+                  patch.object(browser, 'read_cmdline', side_effect=reads)):
+                if good:
+                    browser.proc_service(20, 61002, 'example.mojom.Reader', 5)
+                else:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^startup-service-proof$'):
+                        browser.proc_service(20, 61002, 'example.mojom.Reader', 5)
+
     def invoke_with(self, targets, processes, status, *, stop=None):
         from unittest.mock import Mock, patch
         time = [0]
@@ -511,11 +580,13 @@ class StartupSandboxTests(unittest.TestCase):
 
     def test_events_permanently_reject_missing_lost_crossed_or_early_target(self):
         good = [self.worker, self.blank]
-        for offered in ([{**self.blank, 'url': None}], [self.blank, self.blank],
-                        [{**self.blank, 'url': browser.SITE}], [self.blank, {**self.worker, 'targetId': 'blank'}],
-                        [{**self.worker, 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}]):
+        for offered, reason in (([{**self.blank, 'url': None}], 'startup-target-url'),
+                        ([self.blank, self.blank], 'startup-target-identity'),
+                        ([{**self.blank, 'url': browser.SITE}], 'startup-target-kind'),
+                        ([self.blank, {**self.worker, 'targetId': 'blank'}], 'startup-target-identity'),
+                        ([{**self.worker, 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}], 'startup-target-identity')):
             with self.subTest(offered=offered):
-                self.invoke_with([offered], [], [], stop='startup-target-rejected')
+                self.invoke_with([offered], [], [], stop=reason)
 
         def destroyed(gate):
             gate.event('Target.targetDestroyed', {'targetId': 'blank'})
@@ -528,7 +599,7 @@ class StartupSandboxTests(unittest.TestCase):
         for event_target in (destroyed, crossed, [self.worker]):
             with self.subTest(event_target=event_target):
                 self.invoke_with([good, event_target], [[self.renderer(20)]], [((20, 200), True)],
-                                 stop='startup-target-rejected')
+                                 stop='startup-target-identity')
 
     def test_service_identity_cannot_supply_a_renderer_or_hide_a_duplicate(self):
         from itertools import repeat
@@ -538,15 +609,18 @@ class StartupSandboxTests(unittest.TestCase):
         with_renderer = [*services, self.renderer(20)]
         _, proof = self.invoke_with([[self.blank]] * 3, [with_renderer] * 2, [((20, 200), True)] * 2)
         self.assertEqual([call.args[0] for call in proof], [20, 20])
-        for extra in (self.renderer(22), {**self.renderer(21), 'type': 'renderer.mojom.Service'}):
-            self.invoke_with([[self.blank]], [[*with_renderer, extra]], [], stop='startup-process-inventory')
+        for extra, reason in ((self.renderer(22), 'startup-process-id'),
+                              ({**self.renderer(21), 'type': 'renderer.mojom.Service'}, 'startup-service-proof')):
+            self.invoke_with([[self.blank]], [[*with_renderer, extra]], [], stop=reason)
 
     def test_malformed_process_report_is_not_pending(self):
         good = self.renderer(20)
-        for processes in ([good, good], [{**good, 'id': True}], [{**good, 'id': 0}],
-                          [{**good, 'type': 'conflicting type'}], [{**good, 'cpuTime': float('nan')}], [None]):
+        for processes, reason in (([good, good], 'startup-process-id'), ([{**good, 'id': True}], 'startup-process-id'),
+                          ([{**good, 'id': 0}], 'startup-process-id'),
+                          ([{**good, 'type': 'conflicting type'}], 'startup-process-kind'),
+                          ([{**good, 'cpuTime': float('nan')}], 'startup-process-cpu'), ([None], 'startup-process-fields')):
             with self.subTest(processes=processes):
-                self.invoke_with([[self.blank]], [processes], [], stop='startup-process-inventory')
+                self.invoke_with([[self.blank]], [processes], [], stop=reason)
 
     def test_missing_blank_and_absent_renderers_do_not_pass_at_deadline(self):
         from itertools import repeat
