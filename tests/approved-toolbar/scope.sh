@@ -26,6 +26,12 @@ cd "$root"
 boundary=34
 install -d -m755 usr etc proc var var/cache dev dev/shm visit visit/native
 install -d -m1777 tmp tmp/.X11-unix
+install -d -m755 var/lib/xkb
+printf '%s\n' '<openbox_config xmlns="http://openbox.org/3.4/rc">' \
+    '<desktops><number>1</number></desktops>' \
+    '<focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>' \
+    '</openbox_config>' >visit/openbox.xml
+chmod 0444 visit/openbox.xml
 mount -t tmpfs -o size=192M,mode=1777,nosuid,nodev,noexec tmpfs dev/shm
 mount -t proc -o nosuid,nodev,noexec proc proc
 boundary=35

@@ -25,7 +25,7 @@ CHECKPOINTS = ("identity", "prepare", "build", "verify-package", "scope", "displ
                "window-manager", "startup", "inventory", "closed", "publish")
 CHECKPOINTS += tuple(browser.STAGES) + tuple(browser.FAILURE_STAGES)
 CHECKPOINTS += ("account", "session-bus", "bus-child", "bus-address", "bus-ready",
-                "display-account", "display-ready")
+                "display-account", "display-interfaces", "display-files", "display-ready")
 SETUP = {
     31: "offline-namespace", 32: "private-name", 33: "private-root",
     34: "private-filesystems", 35: "display-devices", 36: "read-only-system",

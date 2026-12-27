@@ -11,7 +11,21 @@ timeout 4 /usr/bin/dbus-send --session --type=method_call --print-reply --reply-
 printf '%s\n' bus-ready >result/status
 printf '%s\n' display-account >result/status
 [[ $(id -u) == 61002 && $(id -g) == 61002 && $DISPLAY == :87 ]]
-[[ $(awk 'NR>2{print $1}' /proc/net/dev) == lo: ]]
+check_interfaces() {
+    local header columns row
+    local -a table
+    mapfile -t -n 4 table || return 1
+    [[ ${#table[@]} -eq 3 ]] || return 1
+    header='^Inter-\|[[:blank:]]+Receive[[:blank:]]+\|[[:blank:]]+Transmit[[:blank:]]*$'
+    columns='^[[:blank:]]*face[[:blank:]]+\|bytes[[:blank:]]+packets[[:blank:]]+errs[[:blank:]]+drop[[:blank:]]+fifo[[:blank:]]+frame[[:blank:]]+compressed[[:blank:]]+multicast\|bytes[[:blank:]]+packets[[:blank:]]+errs[[:blank:]]+drop[[:blank:]]+fifo[[:blank:]]+colls[[:blank:]]+carrier[[:blank:]]+compressed[[:blank:]]*$'
+    row='^[[:blank:]]*lo:([[:blank:]]+[0-9]+){16}[[:blank:]]*$'
+    [[ ${table[0]} =~ $header && ${table[1]} =~ $columns && ${table[2]} =~ $row ]]
+}
+printf '%s\n' display-interfaces >result/status
+check_interfaces </proc/net/dev
+printf '%s\n' display-files >result/status
+[[ -x /usr/bin/xkbcomp && -r /usr/share/X11/xkb/rules/evdev ]]
+[[ -r /usr/share/fonts/X11/misc/fonts.dir && -r /visit/openbox.xml ]]
 mkdir -p -m700 "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$HOME/.local"
 printf '%s\n' display >result/status
 # Only this temporary display receives the browser's keyboard input.
@@ -29,14 +43,24 @@ trap finish EXIT
 for i in {1..100}; do if xdpyinfo >/dev/null 2>&1; then break; fi; sleep 0.05; done
 xdpyinfo >/dev/null
 printf '%s\n' window-manager >result/status
-openbox --sm-disable &
+confirm_manager() {
+    local id pattern='^_NET_SUPPORTING_WM_CHECK\(WINDOW\): window id # (0x[0-9a-f]+)$'
+    local property
+    property=$(xprop -root _NET_SUPPORTING_WM_CHECK) || return 1
+    [[ $property =~ $pattern ]] || return 1
+    id=${BASH_REMATCH[1]}
+    [[ $id != 0x0 ]] || return 1
+    [[ $(xprop -id "$id" _NET_SUPPORTING_WM_CHECK) == "$property" ]] || return 1
+    [[ $(xprop -id "$id" _NET_WM_NAME) == '_NET_WM_NAME(UTF8_STRING) = "Openbox"' ]] || return 1
+    kill -0 "$xserver" "$wm"
+}
+openbox --config-file /visit/openbox.xml --sm-disable &
 wm=$!
 for i in {1..100}; do
-    if xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id # 0x'; then break; fi
+    if confirm_manager; then break; fi
     sleep 0.05
 done
-xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id # 0x'
-kill -0 "$xserver" "$wm"
+confirm_manager
 printf '%s\n' display-ready >result/status
 /usr/bin/python3 -Bs /visit/check/session.py "$1" "$2"
 kill -0 "$xserver" "$wm"

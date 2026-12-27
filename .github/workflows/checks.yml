@@ -114,7 +114,8 @@ jobs:
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends \
             python3-pil python3-gi gir1.2-atspi-2.0 at-spi2-core acl dbus dbus-x11 \
-            xvfb xauth xdotool x11-utils openbox fonts-liberation fontconfig \
+            xvfb xauth xdotool x11-utils x11-xkb-utils xkb-data xfonts-base \
+            openbox fonts-liberation fontconfig \
             libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 libdrm2 \
             libgbm1 libgtk-3-0t64 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2
       - name: Fetch the pinned Linux Chrome for Testing archive

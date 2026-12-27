@@ -34,6 +34,23 @@ class ReceiptTests(unittest.TestCase):
             filename.mkdir()
             self.assertEqual(review.failure_boundary(folder, late), "account-transition")
 
+    def test_detached_display_accepts_only_the_kernel_loopback_table(self):
+        display = Path(__file__).with_name("display.sh").read_text()
+        function = "check_interfaces() {" + display.split("check_interfaces() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        self.assertIn("check_interfaces </proc/net/dev", display)
+        header = ("Inter-|   Receive                                                |  Transmit\n"
+                  " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n")
+        row = "    lo:      11   12" + "    0" * 14 + "\n"
+        for contents, expected in (
+                (header + row, 0), ("", 1), (header, 1), (row, 1), (header + row * 2, 1),
+                (header + row + " \n", 1), (header + row.replace("lo:", "eth0:"), 1),
+                (header + row.replace("11", "-1"), 1), (header + row.replace("12", ""), 1),
+                (header.replace("bytes", "other") + row, 1), (header + row + row.replace("lo:", "lo1:"), 1)):
+            control = subprocess.run(["/usr/bin/bash", "--noprofile", "--norc", "-c",
+                                      "set -eu\n" + function + "\ncheck_interfaces"], text=True,
+                                     env={"PATH": "", "LC_ALL": "C"}, input=contents, capture_output=True, timeout=2)
+            self.assertEqual((control.returncode, control.stdout, control.stderr), (expected, "", ""))
+
     def test_bus_has_only_the_viewer_and_the_accessibility_service(self):
         import xml.etree.ElementTree as ET
 
