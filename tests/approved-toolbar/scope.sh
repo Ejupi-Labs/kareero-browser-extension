@@ -1,0 +1,79 @@
+#!/bin/bash
+# Runs only in the throwaway job after the source and browser have been verified.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin
+[[ $# == 5 && $EUID -eq 0 && $$ -eq 1 ]]
+[[ $1 == /* && $2 == /* && $3 == /* ]]
+case $4:$5 in full:original|reader:original|full:changed|reader:changed) ;; *) exit 1 ;; esac
+inputs=$1
+files=$2
+case_root=$3
+root="$case_root/root"
+[[ -d $root && ! -L $root && -z $(ls -A "$root") ]]
+[[ -d $inputs/chrome-linux64 && -d $case_root/extension ]]
+[[ -d $case_root/result && -z $(ls -A "$case_root/result") ]]
+[[ $(awk 'NR>2{print $1}' /proc/net/dev) == lo: ]]
+hostname toolbar
+# The private PID namespace disappears with this process, even on a timeout.
+mount -t tmpfs -o size=1G,mode=755,nosuid,nodev tmpfs "$root"
+cd "$root"
+install -d -m755 usr etc proc var var/cache dev dev/shm visit visit/native
+install -d -m1777 tmp tmp/.X11-unix
+mount -t tmpfs -o size=192M,mode=1777,nosuid,nodev,noexec tmpfs dev/shm
+mount -t proc -o nosuid,nodev,noexec proc proc
+for node in null zero random urandom full; do
+    touch "dev/$node"
+    mount --bind "/dev/$node" "dev/$node"
+done
+ln -s /proc/self/fd dev/fd
+ln -s /proc/self/fd/0 dev/stdin
+ln -s /proc/self/fd/1 dev/stdout
+ln -s /proc/self/fd/2 dev/stderr
+ln -s usr/bin bin
+ln -s usr/lib lib
+ln -s usr/lib64 lib64
+read_only_tree() {
+    install -d -m755 "$2"
+    mount --bind "$1" "$2"
+    mount -o remount,bind,ro,nosuid,nodev "$2"
+}
+read_only_tree /usr usr
+if [[ -f /etc/ld.so.cache ]]; then install -m0444 /etc/ld.so.cache etc/ld.so.cache; fi
+read_only_tree /etc/fonts etc/fonts
+read_only_tree /var/cache/fontconfig var/cache/fontconfig
+read_only_tree "$inputs" tools
+read_only_tree "$files" visit/check
+read_only_tree "$case_root/extension" visit/extension
+install -m0555 "$files/site_offer.py" visit/native/site_offer.py
+install -d -m700 -o61002 -g61002 visit/home visit/profile visit/run visit/state visit/result
+owner=$(stat -c '%u' "$case_root/result")
+[[ $owner -ge 1000 && $owner -ne 61002 ]]
+setfacl -m "u:61002:rwx,d:u:${owner}:r--,d:o::---,d:g::---" "$case_root/result"
+mount --bind "$case_root/result" visit/result
+mount -o remount,bind,nosuid,nodev,noexec visit/result
+touch visit/xauthority
+chown 61002:61002 visit/xauthority
+chmod 600 visit/xauthority
+# All identity, DNS, browser and D-Bus configuration below is disposable.
+printf '%s\n' 'root:x:0:0:root:/root:/bin/false' 'viewer:x:61002:61002:Viewer:/visit/home:/bin/bash' >etc/passwd
+printf '%s\n' 'root:x:0:' 'viewer:x:61002:' >etc/group
+printf '%s\n' 'passwd: files' 'group: files' 'hosts: files' >etc/nsswitch.conf
+printf '%s\n' '127.0.0.1 localhost toolbar' >etc/hosts
+dbus-uuidgen >etc/machine-id
+ln -s /usr/share/zoneinfo/UTC etc/localtime
+install -d -m755 etc/dbus-1 run var/lib/dbus
+ln -s /usr/share/dbus-1/session.conf etc/dbus-1/session.conf
+ln -s /etc/machine-id var/lib/dbus/machine-id
+chmod 444 etc/{passwd,group,nsswitch.conf,hosts,machine-id}
+# No elevated or inherited capability is needed in the browser or in the fixture.
+ulimit -c 0
+ulimit -n 4096
+ulimit -u 512
+exec chroot . /usr/bin/setpriv --reuid=61002 --regid=61002 --clear-groups \
+    --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+    /usr/bin/env -i PATH=/usr/bin:/bin HOME=/visit/home USER=viewer LOGNAME=viewer LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    DISPLAY=:87 XAUTHORITY=/visit/xauthority XDG_RUNTIME_DIR=/visit/run \
+    XDG_CONFIG_HOME=/visit/home/.config XDG_CACHE_HOME=/visit/home/.cache \
+    KAREERO_FIXTURE_EXTENSION_ORIGIN=chrome-extension://ecmebohahpppjkdmbelpjhgjajogncjk/ \
+    /usr/bin/dbus-run-session -- /usr/bin/bash /visit/check/display.sh "$4" "$5"

@@ -1,0 +1,916 @@
+"""One real Chrome action visit over its anonymous debugging pipe."""
+
+import base64
+import binascii
+from contextlib import contextmanager
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+CHROME = '/tools/chrome-linux64/chrome'
+VISIT = Path('/visit')
+PROFILE = VISIT / 'profile'
+STATE = VISIT / 'state'
+EXTENSION = 'chrome-extension://ecmebohahpppjkdmbelpjhgjajogncjk/'
+SITE = 'https://careers.example.invalid'
+PACKAGES = {'full': ('browser-session.mjs', 'browser-session.html'),
+            'reader': ('approved-reader-worker.mjs', 'approved-reader.html')}
+REVISION = {'original', 'changed'}
+PENDING = 'A previous site request is unfinished. End this session before asking Kareero to open a page again.'
+UNCONFIRMED = 'Site access was not confirmed. End this session, then return to Kareero to request the page again.'
+OFFERED = 'Kareero needs permission to read this site.'
+ORIGINAL_OFFERED = 'Kareero requests read access to ' + SITE + '.'
+ENDED = 'Browser session ended.'
+FRAME_LIMIT = 3 * 1024 * 1024
+PNG_LIMIT = 2 * 1024 * 1024
+EVENT_LIMIT = 2048
+MARKERS = {'offered', 'denied', 'closed', 'refused'}
+INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
+LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
+          'stop': 'End session', 'attachment': 'Attach this tab',
+          'attachment-with-receipt': 'Attach and verify a Lever receipt'}
+STAGES = ('browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dismissed',
+          'dismissed', 'reopened', 'ended', 'no-grant', 'prompt-unverified',
+          'refusal-unverified', 'recovery-unverified', 'offer-expired')
+
+
+FAILURE_STAGES = ('admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
+                  'focus', 'screenshot', 'negative-prompt', 'protocol', 'browser-retirement')
+
+
+class BrowserFailure(Exception):
+    """The driver can expose only a fixed failure category."""
+
+
+class CommandFailure(BrowserFailure):
+    pass
+
+
+def require(condition):
+    if not condition:
+        raise BrowserFailure('browser-guard')
+
+
+@contextmanager
+def boundary(label):
+    require(label in FAILURE_STAGES)
+    try:
+        yield
+    except Exception as error:
+        if isinstance(error, BrowserFailure) and str(error) in FAILURE_STAGES:
+            raise
+        raise BrowserFailure(label) from None
+
+
+def unique_keys(items):
+    result = {}
+    for key, value in items:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
+def decode_message(raw):
+    try:
+        require(0 < len(raw) <= FRAME_LIMIT)
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_keys,
+                           parse_constant=lambda _: require(False))
+        require(type(value) is dict)
+        return value
+    except (ValueError, UnicodeError, RecursionError):
+        raise BrowserFailure('browser-protocol') from None
+
+
+def read_reply(frame, number, session):
+    keys = {'id', 'sessionId'} if session is not None else {'id'}
+    require(type(frame.get('id')) is int and frame['id'] == number
+            and frame.get('sessionId') == session)
+    if set(frame) == keys | {'error'}:
+        raise CommandFailure('browser-command')
+    require(set(frame) == keys | {'result'} and type(frame['result']) is dict)
+    return frame['result']
+
+
+class Targets:
+    def __init__(self, package):
+        require(package in PACKAGES)
+        worker, popup = PACKAGES[package]
+        self.worker_url, self.popup_url = EXTENSION + worker, EXTENSION + popup
+        self.blank = None
+        self.accepted_popup = False
+        self.invalid = False
+
+    def kind(self, target):
+        identifier, url, kind = (target.get(key) for key in ('targetId', 'url', 'type'))
+        require(type(identifier) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', identifier))
+        if url == 'about:blank' and kind == 'page':
+            require(self.blank is None or identifier == self.blank)
+            self.blank = identifier
+            return 'blank'
+        if url == self.worker_url and kind == 'service_worker':
+            return 'worker'
+        if url == self.popup_url and kind in ('page', 'other'):
+            return 'popup'
+        raise BrowserFailure('browser-target')
+
+    def event(self, method, params):
+        if method in ('Target.targetCreated', 'Target.targetInfoChanged'):
+            try:
+                require(type(params.get('targetInfo')) is dict)
+                kind = self.kind(params['targetInfo'])
+                require(kind != 'popup' or self.accepted_popup)
+            except BrowserFailure:
+                self.invalid = True
+        if method == 'Target.targetDestroyed' and params.get('targetId') == self.blank:
+            self.invalid = True
+
+    def verify(self, targets, *, popup_allowed):
+        require(not self.invalid and type(targets) is list and 1 <= len(targets) <= 3)
+        seen = {}
+        for target in targets:
+            require(type(target) is dict)
+            kind = self.kind(target)
+            require(kind not in seen and (kind != 'popup' or popup_allowed))
+            seen[kind] = target['targetId']
+        require('blank' in seen)
+        return seen
+
+
+class Pipe:
+    def __init__(self, reader, writer, deadline, targets):
+        self.reader, self.writer = reader, writer
+        self.deadline, self.targets = deadline, targets
+        self.buffer = bytearray()
+        self.number = 0
+        self.messages = 0
+        os.set_blocking(reader, False)
+        os.set_blocking(writer, False)
+
+    def transfer(self, fd, writing, deadline):
+        remaining = min(self.deadline, deadline) - time.monotonic()
+        require(remaining > 0)
+        read, write, _ = select.select([] if writing else [fd], [fd] if writing else [], [], remaining)
+        require(bool(write if writing else read))
+
+    def message(self, deadline):
+        while b'\0' not in self.buffer:
+            self.transfer(self.reader, False, deadline)
+            part = os.read(self.reader, 65536)
+            require(part)
+            self.buffer.extend(part)
+            require(len(self.buffer) <= FRAME_LIMIT + 65536)
+        end = self.buffer.index(0)
+        require(0 < end <= FRAME_LIMIT)
+        self.messages += 1
+        require(self.messages <= EVENT_LIMIT)
+        result = decode_message(bytes(self.buffer[:end]))
+        del self.buffer[:end + 1]
+        return result
+
+    def request(self, method, params=None, *, session=None, timeout=4):
+        self.number += 1
+        payload = {'id': self.number, 'method': method, 'params': params or {}}
+        if session is not None:
+            payload['sessionId'] = session
+        packet = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode() + b'\0'
+        require(len(packet) <= 32768)
+        deadline = time.monotonic() + timeout
+        while packet:
+            self.transfer(self.writer, True, deadline)
+            written = os.write(self.writer, packet)
+            require(written > 0)
+            packet = packet[written:]
+        while True:
+            frame = self.message(deadline)
+            if 'id' in frame:
+                result = read_reply(frame, self.number, session)
+                require(not self.targets.invalid)
+                return result
+            require(type(frame.get('method')) is str and type(frame.get('params', {})) is dict)
+            self.targets.event(frame['method'], frame.get('params', {}))
+
+    def close(self):
+        os.close(self.reader)
+        os.close(self.writer)
+
+
+def isolated_env():
+    require(os.uname().machine == 'x86_64' and os.getuid() == os.geteuid()
+            and os.geteuid() > 0 and os.getgid() == os.getegid())
+    status = Path('/proc/self/status').read_text(encoding='ascii').splitlines()
+    for name in ('CapEff:', 'CapPrm:'):
+        values = [line.split()[1] for line in status if line.startswith(name)]
+        require(len(values) == 1 and int(values[0], 16) == 0)
+    require(socket.if_nameindex() == [(1, 'lo')])
+    routes = Path('/proc/net/route').read_text(encoding='ascii').splitlines()
+    require(not routes or (len(routes) == 1 and routes[0].split()[:3] == ['Iface', 'Destination', 'Gateway']))
+    expected = {'HOME': '/visit/home', 'DISPLAY': ':87', 'XAUTHORITY': '/visit/xauthority',
+                'XDG_RUNTIME_DIR': '/visit/run', 'XDG_CONFIG_HOME': '/visit/home/.config',
+                'XDG_CACHE_HOME': '/visit/home/.cache', 'KAREERO_FIXTURE_EXTENSION_ORIGIN': EXTENSION}
+    require(all(os.environ.get(key) == value for key, value in expected.items()))
+    bus = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+    require(re.fullmatch(r'unix:(?:path=/tmp/|path=/visit/|abstract=/tmp/|abstract=/visit/)[A-Za-z0-9._/-]{1,160}'
+                         r'(?:,guid=[a-f0-9]{32})?', bus))
+    return {**expected, 'DBUS_SESSION_BUS_ADDRESS': bus, 'PATH': '/usr/bin:/bin',
+            'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+
+
+def launch(environment, targets, deadline):
+    descriptors = []
+    pid = None
+
+    def pipe():
+        raw = os.pipe2(os.O_CLOEXEC)
+        try:
+            result = []
+            for descriptor in raw:
+                moved = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, 10)
+                descriptors.append(moved)
+                result.append(moved)
+            return result
+        finally:
+            for descriptor in raw:
+                os.close(descriptor)
+
+    try:
+        inbound, command = pipe()
+        reply, outbound = pipe()
+        flags = ('--remote-debugging-pipe', '--user-data-dir=/visit/profile',
+                 '--load-extension=/visit/extension', '--disable-extensions-except=/visit/extension',
+                 '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+                 '--disable-component-update', '--disable-sync', '--disable-default-apps',
+                 '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,700', 'about:blank')
+        actions = [(os.POSIX_SPAWN_OPEN, fd, '/dev/null', mode, 0)
+                   for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
+        actions += [(os.POSIX_SPAWN_DUP2, inbound, 3), (os.POSIX_SPAWN_DUP2, outbound, 4)]
+        if hasattr(os, 'POSIX_SPAWN_CLOSEFROM'):
+            actions.append((os.POSIX_SPAWN_CLOSEFROM, 5))
+        else:
+            opened = [int(name) for name in os.listdir('/proc/self/fd') if name.isdecimal()]
+            require(len(opened) <= 512)
+            for fd in opened:
+                if fd < 5:
+                    continue
+                try:
+                    inherited = os.get_inheritable(fd)
+                except OSError:
+                    continue  # The completed listing can include its own retired descriptor.
+                if inherited:
+                    actions.append((os.POSIX_SPAWN_CLOSE, fd))
+        pid = os.posix_spawn(CHROME, (CHROME, *flags), environment, file_actions=actions, setsid=True)
+        client = Pipe(reply, command, deadline, targets)
+        descriptors.remove(reply)
+        descriptors.remove(command)
+        return pid, client
+    except BaseException:
+        if pid is not None:
+            retire(pid, None)
+        raise
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
+def retire(pid, client):
+    if client is not None:
+        try:
+            client.request('Browser.close', timeout=1)
+        except (BrowserFailure, OSError):
+            pass
+        finally:
+            client.close()
+    reaped = False
+    for wait, effect in ((3, None), (2, signal.SIGTERM), (2, signal.SIGKILL)):
+        if effect is not None:
+            try:
+                os.killpg(pid, effect)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if not reaped:
+                reaped = os.waitpid(pid, os.WNOHANG)[0] == pid
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                if reaped:
+                    return
+            time.sleep(.025)
+    raise BrowserFailure('browser-retirement')
+
+
+def markers(root=STATE, *, pending=False):
+    info = root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_mode & 0o077 == 0 and root.resolve() == root)
+    found = {name.name for name in root.iterdir()}
+    require(found <= MARKERS)
+    incomplete = set()
+    for name in found:
+        path = root / name
+        raw = (name + '\n').encode('ascii')
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            raise BrowserFailure('browser-marker') from None
+        try:
+            member = os.fstat(fd)
+            require(stat.S_ISREG(member.st_mode) and member.st_uid == os.geteuid()
+                    and stat.S_IMODE(member.st_mode) == 0o600 and member.st_nlink == 1)
+            if pending and member.st_size == 0:
+                incomplete.add(name)
+            else:
+                require(member.st_size == len(raw) and os.read(fd, len(raw) + 1) == raw)
+            current = path.lstat()
+            require((member.st_dev, member.st_ino) == (current.st_dev, current.st_ino))
+        finally:
+            os.close(fd)
+    return found - incomplete
+
+
+def recovery_status(status, evidence):
+    if status == PENDING and evidence == {'offered'}:
+        return 'permission-pending'
+    if status == UNCONFIRMED and evidence == {'offered', 'denied'}:
+        return 'access-unconfirmed'
+    raise BrowserFailure('browser-recovery')
+
+
+def checked_screenshot(value, viewport):
+    try:
+        require(type(value) is str and 0 < len(value) <= (PNG_LIMIT * 4 + 2) // 3 + 4)
+        raw = base64.b64decode(value, validate=True)
+        require(24 <= len(raw) <= PNG_LIMIT and raw[:16] == b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR')
+        size = struct.unpack_from('>II', raw, 16)
+        require(size == viewport and all(0 < dimension <= 1024 for dimension in size))
+        current = 8
+        has_pixels = False
+        for _ in range(4096):
+            require(current + 12 <= len(raw))
+            length, kind = struct.unpack_from('>I4s', raw, current)
+            end = current + 12 + length
+            require(end <= len(raw)
+                    and zlib.crc32(raw[current + 4:end - 4]) == struct.unpack_from('>I', raw, end - 4)[0])
+            if kind == b'IDAT' and length:
+                has_pixels = True
+            if kind == b'IEND':
+                require(has_pixels and length == 0 and end == len(raw))
+                return raw
+            require(kind != b'IHDR' or current == 8)
+            current = end
+        require(False)
+    except (ValueError, binascii.Error):
+        raise BrowserFailure('browser-image') from None
+
+
+def wait_for(predicate, deadline, span):
+    limit = min(deadline, time.monotonic() + span)
+    while time.monotonic() < limit:
+        answer = predicate()
+        if answer:
+            require(time.monotonic() < limit)
+            return answer
+        time.sleep(.025)
+    return None
+
+
+def evaluate(client, session, expression):
+    reply = client.request('Runtime.evaluate', {'expression': expression, 'returnByValue': True,
+                                               'awaitPromise': True}, session=session)
+    require('exceptionDetails' not in reply and type(reply.get('result')) is dict)
+    result = reply['result']
+    require('value' in result and len(json.dumps(result['value'], ensure_ascii=True)) <= 65536)
+    return result['value']
+
+
+SNAPSHOT = """(() => {
+  const box = e => {
+    const b = e.getBoundingClientRect();
+    const s = getComputedStyle(e);
+    return {rectangle: [b.x, b.y, b.width, b.height],
+      visible: !e.hidden && s.display !== 'none' && s.visibility === 'visible' && b.width > 0 && b.height > 0,
+      enabled: !e.disabled && e.getAttribute('aria-disabled') !== 'true',
+      text: e.textContent.trim(), focusVisible: e.matches(':focus-visible')};
+  };
+  const ids = ['approved-read', 'allow-origin', 'stop', 'attachment', 'attachment-with-receipt'];
+  const controls = Object.fromEntries(ids.filter(id => document.getElementById(id))
+    .map(id => [id, box(document.getElementById(id))]));
+  const site = document.getElementById('requested-site');
+  return {
+    url: location.href,
+    action: chrome.extension.getViews({type:'popup'}).includes(window),
+    headings: [...document.querySelectorAll('h1')].map(e => e.textContent.trim()),
+    width: innerWidth, height: innerHeight, epoch: performance.timeOrigin,
+    status: document.getElementById('status').textContent.trim(),
+    site: site && box(site), controls,
+    focused: document.hasFocus(),
+    active: document.activeElement?.id || '',
+    lines: document.body.innerText.trim().split(/\\n+/).map(s => s.trim()).filter(Boolean)
+  };
+})()"""
+
+
+def popup_view(raw, package, revision, status, *, site, allow, active=None):
+    require(type(raw) is dict and set(raw) == {'url', 'action', 'headings', 'width', 'height', 'epoch',
+                                             'status', 'site', 'controls', 'focused', 'active', 'lines'})
+    require(raw['url'] == EXTENSION + PACKAGES[package][1] and raw['action'] is True
+            and raw['headings'] == ['Kareero Companion'] and raw['status'] == status
+            and all(type(raw[name]) is int and 0 < raw[name] <= 1024 for name in ('width', 'height'))
+            and type(raw['epoch']) in (int, float) and math.isfinite(raw['epoch']) and raw['epoch'] > 0
+            and type(raw['focused']) is bool and type(raw['active']) is str)
+    expected = {'approved-read', 'allow-origin', 'stop'}
+    if package == 'full':
+        expected |= {'attachment', 'attachment-with-receipt'}
+    require(type(raw['controls']) is dict and set(raw['controls']) == expected)
+
+    def geometry(value):
+        require(type(value) is dict and set(value) == {'rectangle', 'visible', 'enabled', 'text', 'focusVisible'}
+                and type(value['rectangle']) is list and len(value['rectangle']) == 4
+                and all(type(number) in (int, float) and math.isfinite(number) and abs(number) <= 4096
+                        for number in value['rectangle'])
+                and all(type(value[name]) is bool for name in ('visible', 'enabled', 'focusVisible'))
+                and type(value['text']) is str)
+
+    controls = raw['controls']
+    for name in expected:
+        value = controls[name]
+        geometry(value)
+        require(value['text'] == LABELS[name])
+        if name != 'allow-origin':
+            require(value['visible'])
+    if allow == 'hidden':
+        require(not controls['allow-origin']['visible'])
+    else:
+        require(controls['allow-origin']['visible'] and controls['allow-origin']['enabled'] == (allow == 'enabled'))
+    if raw['site'] is not None:
+        geometry(raw['site'])
+    if site:
+        require(raw['site'] is not None and raw['site']['visible'] and raw['site']['text'] == SITE)
+    else:
+        require(raw['site'] is None or (not raw['site']['visible'] and raw['site']['text'] == ''))
+    lines = {'Kareero Companion', *(LABELS[name] for name, value in controls.items() if value['visible'])}
+    if revision == 'changed':
+        lines.add('Open the page you approved in Kareero.')
+        if package == 'full':
+            lines.add('Use the current tab')
+    if status:
+        lines.add(status)
+    if site:
+        lines.add(SITE)
+    require(type(raw['lines']) is list and all(type(line) is str for line in raw['lines'])
+            and len(raw['lines']) == len(lines) and set(raw['lines']) == lines)
+    if active is not None:
+        require(raw['focused'] and raw['active'] == active and controls[active]['focusVisible'])
+        x, y, width, height = controls[active]['rectangle']
+        require(x < raw['width'] and x + width > 0 and y < raw['height'] and y + height > 0)
+    return raw
+
+
+class Toolbar:
+    def __init__(self, client, targets, package, revision, environment, pid):
+        self.client, self.targets = client, targets
+        self.package, self.revision = package, revision
+        self.environment, self.pid = environment, pid
+        self.tab = None
+        self.popup_id = None
+        self.popup_session = None
+        self.frame_id = None
+        self.epoch = None
+
+    def live_targets(self, popup_allowed=True):
+        reply = self.client.request('Target.getTargets')
+        return self.targets.verify(reply.get('targetInfos'), popup_allowed=popup_allowed)
+
+    @contextmanager
+    def worker(self):
+        with boundary('exact-worker'):
+            target = wait_for(lambda: self.live_targets().get('worker'), self.client.deadline, 8)
+            require(target is not None)
+            session = self.attach(target)
+        try:
+            yield session
+        finally:
+            self.client.request('Target.detachFromTarget', {'sessionId': session})
+
+    def attach(self, identifier):
+        reply = self.client.request('Target.attachToTarget', {'targetId': identifier, 'flatten': True})
+        session = reply.get('sessionId')
+        require(type(session) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', session))
+        return session
+
+    def guard_no_grant(self):
+        with self.worker() as session:
+            evidence = evaluate(self.client, session, f"""(async () => {{
+              const tabs = await chrome.tabs.query({{}});
+              const grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}});
+              const permissions = await chrome.permissions.getAll();
+              return [grant, tabs.map(t => [t.id, t.windowId]), permissions.origins || []];
+            }})()""")
+        require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
+                and type(evidence[1]) is list and len(evidence[1]) == 1
+                and type(evidence[1][0]) is list and len(evidence[1][0]) == 2
+                and all(type(value) is int and value >= 0 for value in evidence[1][0]))
+        tab = tuple(evidence[1][0])
+        require(self.tab is None or tab == self.tab)
+        self.tab = tab
+        self.live_targets()
+
+    def open(self):
+        with boundary('action-target'):
+            previous = self.popup_id
+            require('popup' not in self.live_targets())
+            self.targets.accepted_popup = True
+            with self.worker() as session:
+                require(evaluate(self.client, session,
+                                 '(async () => { await chrome.action.openPopup(); return true; })()') is True)
+            target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
+            require(target is not None and target != previous)
+            self.popup_id = target
+            self.popup_session = self.attach(target)
+            self.frame_id = self.frame()
+            self.epoch = None
+
+    def frame(self):
+        tree = self.client.request('Page.getFrameTree', session=self.popup_session).get('frameTree')
+        require(type(tree) is dict and not tree.get('childFrames') and type(tree.get('frame')) is dict)
+        frame = tree['frame']
+        require(frame.get('url') == self.targets.popup_url and not frame.get('parentId')
+                and all(type(frame.get(key)) is str and frame[key] for key in ('id', 'loaderId')))
+        return frame['id'], frame['loaderId']
+
+    def snapshot(self):
+        require(self.live_targets().get('popup') == self.popup_id and self.frame() == self.frame_id)
+        evidence = evaluate(self.client, self.popup_session, SNAPSHOT)
+        require(type(evidence) is dict and evidence.get('action') is True
+                and (self.epoch is None or evidence.get('epoch') == self.epoch))
+        self.epoch = evidence.get('epoch')
+        return evidence
+
+    def key(self, key, *, popup_may_close=False):
+        code, number = INPUT[key]
+        for kind in ('rawKeyDown', 'keyUp'):
+            try:
+                self.client.request('Input.dispatchKeyEvent', {
+                    'type': kind, 'key': key, 'code': code, 'windowsVirtualKeyCode': number,
+                    'nativeVirtualKeyCode': number, 'modifiers': 0, 'autoRepeat': False,
+                }, session=self.popup_session)
+            except CommandFailure:
+                if not (popup_may_close and kind == 'keyUp' and 'popup' not in self.live_targets()):
+                    raise
+
+    def focus(self, target, status, *, site, allow):
+        with boundary('focus'):
+            for count in range(9):
+                view = popup_view(self.snapshot(), self.package, self.revision, status, site=site, allow=allow)
+                require(view['focused'] and view['active'] in ('', *view['controls']))
+                require(view['controls'][target]['enabled'])
+                if view['active'] == target:
+                    return popup_view(view, self.package, self.revision, status, site=site, allow=allow, active=target)
+                require(count < 8)
+                self.key('Tab')
+            require(False)
+
+    def observe(self, capture, label, status, *, site, allow, active=None):
+        with boundary('screenshot'):
+            def current():
+                return popup_view(self.snapshot(), self.package, self.revision, status, site=site, allow=allow, active=active)
+
+            start = current()
+            taken = False
+
+            def run_expression(expression):
+                require(type(expression) is str and 0 < len(expression) <= 16384)
+                require(current() == start)
+                value = evaluate(self.client, self.popup_session, expression)
+                require(current() == start)
+                return value
+
+            def screenshot():
+                nonlocal taken
+                require(not taken and current() == start)
+                taken = True
+                response = self.client.request('Page.captureScreenshot',
+                                               {'format': 'png', 'fromSurface': True, 'captureBeyondViewport': False},
+                                               session=self.popup_session)
+                value = checked_screenshot(response.get('data'), (start['width'], start['height']))
+                require(current() == start)
+                return value
+
+            capture(label, run_expression, screenshot)
+            require(taken and current() == start)
+
+    def wait_status(self, choices, span=5):
+        return wait_for(lambda: (view['status'], view) if (view := self.snapshot()).get('status') in choices else None,
+                        self.client.deadline, span)
+
+
+def sandboxed_renderers(client):
+    response = client.request('SystemInfo.getProcessInfo')
+    processes = response.get('processInfo')
+    require(type(processes) is list and 0 < len(processes) <= 48)
+    renderers = [item['id'] for item in processes if item.get('type') == 'renderer']
+    if not renderers:
+        return False
+    for pid in renderers:
+        require(type(pid) is int and pid > 1)
+        try:
+            status = Path(f'/proc/{pid}/status').read_text(encoding='ascii')
+        except FileNotFoundError:
+            return False
+        require(re.search(r'^Seccomp:\s+2$', status, re.MULTILINE)
+                and re.search(r'^NoNewPrivs:\s+1$', status, re.MULTILINE))
+    return True
+
+
+def desktop_command(command, environment, client, limit=2):
+    timeout = min(limit, client.deadline - time.monotonic())
+    require(timeout > 0)
+    result = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=timeout, check=True)
+    require(not result.stderr and len(result.stdout) <= 256)
+    return result.stdout
+
+
+def focused_window(toolbar):
+    display = toolbar.environment
+    client = toolbar.client
+    def number(arguments):
+        raw = desktop_command(('/usr/bin/xdotool', 'getwindowfocus', *arguments), display, client)
+        require(re.fullmatch(rb'[1-9][0-9]{0,9}\n', raw))
+        return raw.strip().decode('ascii')
+
+    focused = number(('-f',))
+    # xdotool's ordinary form climbs only the focused window's parent
+    # chain to the window-manager client. Keep both identities.
+    client_window = number(())
+    owner = desktop_command(('/usr/bin/xprop', '-id', client_window, '_NET_WM_PID'), display, client)
+    require(owner == f'_NET_WM_PID(CARDINAL) = {toolbar.pid}\n'.encode() and number(('-f',)) == focused)
+    return focused, client_window
+
+
+
+def prompt_state(toolbar):
+    if time.monotonic() >= toolbar.client.deadline:
+        return None
+    try:
+        raw = desktop_command(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
+                               '--observe-native-prompt', str(toolbar.pid)),
+                              toolbar.environment, toolbar.client, limit=3)
+    except (BrowserFailure, OSError, subprocess.SubprocessError):
+        return None
+    return {b'present\n': 'present', b'absent\n': 'absent'}.get(raw)
+
+
+def escape_owned(toolbar, prompt):
+    # Check X ownership before and after the independent native sample.
+    window = focused_window(toolbar)
+    require(prompt_state(toolbar) == prompt and focused_window(toolbar) == window)
+    desktop_command(('/usr/bin/xdotool', 'key', 'Escape'), toolbar.environment, toolbar.client)
+
+
+def dialog_has_offer(dialog):
+    site = re.compile(r'(?<![A-Za-z0-9./@:-])(?:https://)?careers\.example\.invalid(?![A-Za-z0-9._:/-])')
+    deny = {"Don't allow", "Don’t allow", "Cancel"}
+    return (len(dialog['buttons']) == 2 and dialog['buttons'].count('Allow') == 1
+            and any(name in deny for name in dialog['buttons'])
+            and any(site.search(text) for text in dialog['text']))
+
+
+def native_prompt(pid):
+    """Separate bounded AT-SPI client. Report only fixed browser-owned state."""
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+
+    if Atspi.init() != 0:
+        return 'unavailable'
+    desktop = Atspi.get_desktop(0)
+    count = desktop.get_child_count()
+    if not 0 <= count <= 32:
+        return 'unavailable'
+    apps = []
+    for index in range(count):
+        app = desktop.get_child_at_index(index)
+        if app and app.get_process_id() == pid:
+            apps.append(app)
+    if len(apps) != 1:
+        return 'unavailable'
+
+    def shown(node):
+        states = node.get_state_set()
+        return (states.contains(Atspi.StateType.VISIBLE) and states.contains(Atspi.StateType.SHOWING)
+                and not states.contains(Atspi.StateType.DEFUNCT))
+
+    visited = 0
+
+    def scan(node, depth, dialog=None):
+        nonlocal visited
+        visited += 1
+        if visited > 480 or depth > 24 or node is None or node.get_process_id() != pid:
+            raise BrowserFailure('native-tree')
+        role = node.get_role()
+        # Browser dialogs are native Views, never content in a web document.
+        if role in (Atspi.Role.DOCUMENT_WEB, Atspi.Role.EMBEDDED) or not shown(node):
+            return
+        if role in (Atspi.Role.DIALOG, Atspi.Role.ALERT):
+            if dialog is not None:
+                raise BrowserFailure('native-dialog')
+            dialog = {'buttons': [], 'text': []}
+            dialogs.append(dialog)
+        if dialog is not None:
+            name = node.get_name() or ''
+            if len(name) > 1024:
+                raise BrowserFailure('native-name')
+            if role == Atspi.Role.PUSH_BUTTON:
+                states = node.get_state_set()
+                if not states.contains(Atspi.StateType.ENABLED) or not states.contains(Atspi.StateType.SENSITIVE):
+                    raise BrowserFailure('native-control')
+                dialog['buttons'].append(name)
+            else:
+                dialog['text'].append(name)
+                text = node.get_text_iface()
+                if text is not None:
+                    length = text.get_character_count()
+                    if not 0 <= length <= 1024:
+                        raise BrowserFailure('native-text')
+                    if length:
+                        dialog['text'].append(text.get_text(0, length))
+        size = node.get_child_count()
+        if not 0 <= size <= 100:
+            raise BrowserFailure('native-children')
+        for index in range(size):
+            scan(node.get_child_at_index(index), depth + 1, dialog)
+
+    dialogs = []
+    size = apps[0].get_child_count()
+    if not 0 < size <= 16:
+        return 'unavailable'
+    for index in range(size):
+        scan(apps[0].get_child_at_index(index), 0)
+    if not dialogs:
+        return 'absent'
+    if len(dialogs) != 1:
+        return 'unavailable'
+    return 'present' if dialog_has_offer(dialogs[0]) else 'unavailable'
+
+
+
+def visit(package, revision, capture, stage):
+    """Drive one exact subject. Return True for a complete in-scope visit, False for a partial."""
+    with boundary('admission'):
+        require(type(package) is str and package in PACKAGES and type(revision) is str and revision in REVISION
+                and callable(capture) and callable(stage))
+        environment = isolated_env()
+        require(markers() == set())
+        require(PROFILE.resolve(strict=True) == PROFILE and PROFILE.is_dir()
+                and PROFILE.stat().st_uid == os.geteuid()
+                and {entry.name for entry in PROFILE.iterdir()} == {'NativeMessagingHosts'})
+    targets = Targets(package)
+    deadline = time.monotonic() + 85
+    with boundary('startup'):
+        pid, client = launch(environment, targets, deadline)
+    try:
+        with boundary('protocol'):
+            toolbar = Toolbar(client, targets, package, revision, environment, pid)
+            complete = journey(toolbar, capture, stage)
+            if not complete:
+                toolbar.guard_no_grant()
+                require('refused' not in markers())
+            return complete
+    finally:
+        with boundary('browser-retirement'):
+            retire(pid, client)
+
+
+def journey(toolbar, capture, stage):
+    client, targets = toolbar.client, toolbar.targets
+    with boundary('startup'):
+        version = client.request('Browser.getVersion', timeout=8)
+        require(version.get('product') == 'Chrome/159.0.8154.112')
+        client.request('Target.setDiscoverTargets', {'discover': True})
+        require('popup' not in toolbar.live_targets(popup_allowed=False))
+    with boundary('sandbox'):
+        require(wait_for(lambda: sandboxed_renderers(client), client.deadline, 5))
+    with boundary('exact-worker'):
+        toolbar.guard_no_grant()
+    stage('browser-ready')
+
+    with boundary('action-target'):
+        toolbar.open()
+        require(toolbar.wait_status({''}) is not None)
+        if toolbar.revision == 'changed':
+            require(wait_for(lambda: toolbar.snapshot()['controls']['approved-read']['enabled'],
+                             client.deadline, 5))
+    toolbar.focus('approved-read', '', site=False, allow='hidden')
+    toolbar.observe(capture, 'initial', '', site=False, allow='hidden', active='approved-read')
+    stage('initial')
+
+    toolbar.key('Enter')
+    offered_status = ORIGINAL_OFFERED if toolbar.revision == 'original' else OFFERED
+    require(toolbar.wait_status({offered_status}) is not None)
+    require(wait_for(lambda: markers(pending=True) == {'offered'}, client.deadline, 3))
+    offered_at, offered_clock = time.monotonic(), time.time()
+
+    def partial(reason):
+        if (time.monotonic() - offered_at >= 55 and time.time() - offered_clock >= 55
+                and markers() == {'offered'}):
+            stage('offer-expired')
+        else:
+            stage(reason)
+        return False
+
+    separate_site = toolbar.revision == 'changed'
+    toolbar.guard_no_grant()
+    toolbar.focus('allow-origin', offered_status, site=separate_site, allow='enabled')
+    toolbar.observe(capture, 'offered', offered_status, site=separate_site, allow='enabled', active='allow-origin')
+    stage('offered')
+    if toolbar.revision == 'original':
+        return True
+
+    if prompt_state(toolbar) != 'absent':
+        return partial('prompt-unverified')
+    toolbar.focus('allow-origin', offered_status, site=True, allow='enabled')
+    require(markers() == {'offered'})
+    toolbar.key('Enter', popup_may_close=True)
+    if not wait_for(lambda: prompt_state(toolbar) == 'present', client.deadline, 8):
+        return partial('prompt-unverified')
+    stage('prompt-witnessed')
+    with boundary('negative-prompt'):
+        dismissed_during_prompt = 'popup' not in toolbar.live_targets()
+        if not dismissed_during_prompt:
+            popup_view(toolbar.snapshot(), toolbar.package, toolbar.revision,
+                       'Waiting for your site access decision…', site=True, allow='disabled')
+        else:
+            stage('popup-dismissed')
+    try:
+        escape_owned(toolbar, 'present')
+    except (BrowserFailure, OSError, subprocess.SubprocessError):
+        return partial('refusal-unverified')
+    if not wait_for(lambda: prompt_state(toolbar) == 'absent', client.deadline, 6):
+        return partial('refusal-unverified')
+
+    current = markers()
+    require(current <= {'offered', 'denied', 'closed'} and 'offered' in current)
+    if 'popup' in toolbar.live_targets():
+        settled = toolbar.wait_status({UNCONFIRMED}, 4)
+        if settled and markers() == {'offered', 'denied'}:
+            active = settled[1].get('active')
+            if active not in ('allow-origin', 'stop') or not settled[1].get('focused'):
+                return partial('refusal-unverified')
+            toolbar.observe(capture, 'dismissed', UNCONFIRMED, site=True, allow='disabled', active=active)
+            stage('dismissed')
+        else:
+            return partial('refusal-unverified')
+        view = toolbar.snapshot()
+        require(view['focused'])
+        # Close only this popup to check what a new action visit restores.
+        escape_owned(toolbar, 'absent')
+        if not wait_for(lambda: 'popup' not in toolbar.live_targets(), client.deadline, 5):
+            return partial('recovery-unverified')
+    elif not dismissed_during_prompt:
+        stage('popup-dismissed')
+
+    toolbar.open()
+    recovered = toolbar.wait_status({PENDING, UNCONFIRMED}, 4)
+    if recovered is None:
+        return partial('recovery-unverified')
+    status, _ = recovered
+    recovery = recovery_status(status, markers())
+    toolbar.guard_no_grant()
+    toolbar.focus('stop', status, site=False, allow='hidden')
+    toolbar.observe(capture, 'reopened', status, site=False, allow='hidden', active='stop')
+    stage('reopened')
+    if recovery != 'access-unconfirmed' or prompt_state(toolbar) != 'absent':
+        return partial('refusal-unverified')
+    toolbar.focus('stop', status, site=False, allow='hidden')
+    toolbar.key('Enter')
+    require(toolbar.wait_status({ENDED}, 4) is not None)
+    require(wait_for(lambda: markers(pending=True) == {'offered', 'denied', 'closed'}, client.deadline, 4))
+    toolbar.focus('approved-read', ENDED, site=False, allow='hidden')
+    toolbar.observe(capture, 'ended', ENDED, site=False, allow='hidden', active='approved-read')
+    stage('ended')
+    toolbar.guard_no_grant()
+    require(markers() == {'offered', 'denied', 'closed'})
+    stage('no-grant')
+    return True
+
+
+if __name__ == '__main__':
+    try:
+        require(len(sys.argv) == 3 and sys.argv[1] == '--observe-native-prompt'
+                and re.fullmatch(r'[1-9][0-9]{0,9}', sys.argv[2]))
+        print(native_prompt(int(sys.argv[2])))
+    except Exception:
+        print('unavailable')
