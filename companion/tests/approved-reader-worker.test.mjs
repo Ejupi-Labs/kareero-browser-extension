@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { registerApprovedReader } from '../src/approved-reader-worker.mjs';
 
 function fixture() {
-  let dispatch;
+  let dispatch, connect;
   let windowReads = 0;
   const unusedEvent = { addListener() {} };
   const extensionId = 'ecmebohahpppjkdmbelpjhgjajogncjk';
@@ -14,6 +14,7 @@ function fixture() {
       id: extensionId,
       getURL: path => extensionRoot + path,
       onMessage: { addListener: listener => { dispatch = listener; } },
+      onConnect: { addListener: listener => { connect = listener; } },
       connectNative: () => assert.fail('A browser without an eligible window cannot attach.'),
     },
     tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent },
@@ -22,7 +23,7 @@ function fixture() {
       getLastFocused: async () => { windowReads++; return null; },
     },
   });
-  return { dispatch, origin, windowReads: () => windowReads };
+  return { dispatch, connect, origin, windowReads: () => windowReads };
 }
 
 test('only the packaged toolbar page can request the approved-read lifecycle', async () => {
@@ -64,4 +65,17 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
   const reply = [];
   assert.equal(dispatch({ type: 'end' }, origin, value => reply.push(value)), false);
   assert.deepEqual(reply, [{ state: 'ended' }]);
+});
+
+test('decision ports refuse untrusted senders and have no work without a current offer', () => {
+  const { connect, origin, windowReads } = fixture();
+  for (const sender of [origin, { ...origin, id: 'foreign-extension' },
+    { ...origin, url: origin.url.replace('approved-reader', 'browser-session') },
+    { ...origin, tab: { id: 8 } }]) {
+    let closed = 0;
+    connect({ name: 'approved_read_decision', sender, disconnect: () => { closed++; },
+      onMessage: { addListener: assert.fail } });
+    assert.equal(closed, 1);
+  }
+  assert.equal(windowReads(), 0);
 });

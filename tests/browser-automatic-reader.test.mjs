@@ -34,6 +34,7 @@ function fixture({
   let doc = 'original';
   let waits = [];
   let permissionReads = 0;
+  let offerDeadline;
   const onMessage = event(), onDisconnect = event(), onUpdated = event();
   const port = { onMessage, onDisconnect, disconnect: () => onDisconnect.fire(),
     postMessage: value => { frames.push(value); for (const resolve of waits.splice(0)) resolve(value); } };
@@ -68,13 +69,14 @@ function fixture({
     const reply = reader.start();
     assert.deepEqual(await hello, { type: 'automatic_reader_hello', version: 2 });
     const offer = offerOverride?.() ?? approval();
+    offerDeadline = offer.expiresAt * 1000;
     onMessage.fire(purpose ? { ...offer, purpose } : offer);
     const response = await reply;
     if (changeBeforeLaunch) granted = false;
     return response;
   }
-  return { reader, start, wait, frames, open, captured, onMessage,
-    permissionReads: () => permissionReads, grant: () => { granted = true; } };
+  return { reader, start, wait, frames, open, captured, onMessage, onDisconnect,
+    permissionReads: () => permissionReads, offerDeadline: () => offerDeadline, grant: () => { granted = true; } };
 }
 
 test('publication digest matches the native UTF-8 vector', async () => {
@@ -275,6 +277,11 @@ test('a late grant cannot restore an ended decision or be requested twice', asyn
   const f = fixture({ grantLookup: count => count === 1 ? false : new Promise(resolve => { complete = resolve; }) });
   try {
     await f.start();
+    const observer = decisionPort();
+    f.reader.observeDecision(observer);
+    observer.onMessage.fire({ readId, origin });
+    assert.equal(observer.messages.length, 1);
+    observer.disconnect();
     const pending = f.reader.approve(readId, true);
     assert.deepEqual(f.reader.recovery(), { state: 'permission_pending' });
     assert.deepEqual(await f.reader.approve(readId, false), { state: 'unavailable' });
@@ -286,4 +293,134 @@ test('a late grant cannot restore an ended decision or be requested twice', asyn
     assert.equal(f.frames.length, 1);
     assert.deepEqual(f.open, []);
   } finally { f.reader.end(); }
+});
+
+function decisionPort() {
+  const messages = [];
+  let closed = 0;
+  return { messages, closed: () => closed, onMessage: event(), onDisconnect: event(),
+    postMessage: value => messages.push(value),
+    disconnect() { closed++; this.onDisconnect.fire(); } };
+}
+
+test('one live decision observer binds the exact offer and retires without affecting another visit', async () => {
+  const f = fixture({ granted: false });
+  try {
+    const offer = await f.start();
+    const message = { readId: offer.readId, origin: offer.origin };
+    for (const bad of [{ ...message, extra: true }, { ...message, readId: goalId },
+      { ...message, origin: origin + '/jobs' }]) {
+      const wrong = decisionPort();
+      f.reader.observeDecision(wrong);
+      wrong.onMessage.fire(bad);
+      assert.equal(wrong.closed(), 1);
+      assert.deepEqual(wrong.messages, []);
+    }
+
+    const first = decisionPort();
+    f.reader.observeDecision(first);
+    first.onMessage.fire(message);
+    assert.equal(first.messages.length, 1);
+    assert.deepEqual(first.messages[0], { state: 'current', deadline: f.offerDeadline() });
+    const conflict = decisionPort();
+    f.reader.observeDecision(conflict);
+    conflict.onMessage.fire(message);
+    assert.equal(conflict.closed(), 1);
+    assert.deepEqual(conflict.messages, []);
+    assert.equal(first.closed(), 0);
+    first.onMessage.fire(message);
+    assert.equal(first.closed(), 1);
+    assert.equal(first.messages.length, 1);
+
+    const departed = decisionPort();
+    f.reader.observeDecision(departed);
+    departed.onMessage.fire(message);
+    departed.disconnect();
+    assert.deepEqual(f.reader.recovery(), { state: 'permission_pending' });
+    f.reader.end();
+
+    await f.start();
+    const later = decisionPort();
+    f.reader.observeDecision(later);
+    departed.onDisconnect.fire();
+    departed.onMessage.fire(message);
+    later.onMessage.fire(message);
+    assert.equal(later.messages.length, 1);
+    f.onDisconnect.fire();
+    assert.equal(later.closed(), 1);
+    assert.deepEqual(await f.reader.approve(readId, true), { state: 'unavailable' });
+    assert.equal(f.permissionReads(), 2);
+    assert.deepEqual(f.open, []);
+  } finally { f.reader.end(); }
+});
+
+test('observer closes on approval, End, or expiry even before a delayed timeout callback', async () => {
+  const clock = Date.now;
+  const start = clock();
+  const expiresAt = Math.floor(start / 1000) + 60;
+  const f = fixture({ granted: false, offerOverride: () => ({ ...approval(), expiresAt }) });
+  try {
+    await f.start();
+    const expired = decisionPort();
+    f.reader.observeDecision(expired);
+    Date.now = () => expiresAt * 1000;
+    expired.onMessage.fire({ readId, origin });
+    assert.equal(expired.closed(), 1);
+    assert.deepEqual(expired.messages, []);
+    const afterExpiry = decisionPort();
+    f.reader.observeDecision(afterExpiry);
+    assert.equal(afterExpiry.closed(), 1);
+    assert.deepEqual(await f.reader.approve(readId, true), { state: 'unavailable' });
+    assert.equal(f.permissionReads(), 1);
+  } finally {
+    Date.now = clock;
+    f.reader.end();
+  }
+
+  for (const finish of ['end', 'approve']) {
+    const active = fixture({ granted: false });
+    try {
+      await active.start();
+      const observer = decisionPort();
+      active.reader.observeDecision(observer);
+      observer.onMessage.fire({ readId, origin });
+      assert.equal(observer.messages.length, 1);
+      if (finish === 'end') active.reader.end();
+      else assert.deepEqual(await active.reader.approve(readId, false), { state: 'unavailable' });
+      assert.equal(observer.closed(), 1);
+      assert.deepEqual(active.open, []);
+    } finally { active.reader.end(); }
+  }
+});
+
+test('the effective offer timer closes an acknowledged observer', async () => {
+  const clock = Date.now;
+  const timer = globalThis.setTimeout;
+  const start = clock();
+  const expiresAt = Math.floor(start / 1000) + 60;
+  const f = fixture({ granted: false, offerOverride: () => ({ ...approval(), expiresAt }) });
+  try {
+    await f.start();
+    Date.now = () => expiresAt * 1000 - 20;
+    let expire;
+    globalThis.setTimeout = (callback, delay) => {
+      assert.equal(delay, 20);
+      expire = callback;
+      return timer(callback, 60_000);
+    };
+    const observer = decisionPort();
+    f.reader.observeDecision(observer);
+    globalThis.setTimeout = timer;
+    observer.onMessage.fire({ readId, origin });
+    assert.deepEqual(observer.messages, [{ state: 'current', deadline: expiresAt * 1000 }]);
+    Date.now = () => expiresAt * 1000;
+    expire();
+    assert.equal(observer.closed(), 1);
+    assert.deepEqual(f.reader.recovery(), { state: 'none' });
+    assert.equal(f.permissionReads(), 1);
+  } finally {
+    globalThis.setTimeout = timer;
+    Date.now = clock;
+    f.reader.end();
+  }
 });

@@ -388,7 +388,7 @@ test('the distributable application wire rejects credential and registration fra
 });
 
 test('only the Browser Session popup may ask for passive site decision recovery', async () => {
-  let dispatch;
+  let dispatch, connect;
   const unusedEvent = { addListener() {} };
   const id = 'full-extension';
   const getURL = path => `chrome-extension://${id}/${path}`;
@@ -396,6 +396,7 @@ test('only the Browser Session popup may ask for passive site decision recovery'
   const before = globalThis.chrome;
   globalThis.chrome = {
     runtime: { id, getURL, onMessage: { addListener: fn => { dispatch = fn; } },
+      onConnect: { addListener: fn => { connect = fn; } },
       connectNative: () => assert.fail('Passive recovery connected to the native host.') },
     tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent,
       query: () => assert.fail('Passive recovery queried browser tabs.') },
@@ -415,4 +416,12 @@ test('only the Browser Session popup may ask for passive site decision recovery'
   const responses = [];
   assert.equal(dispatch(message, popup, value => responses.push(value)), false);
   assert.deepEqual(responses, [{ state: 'none' }]);
+
+  for (const sender of [popup, { ...popup, id: 'foreign-extension' },
+    { ...popup, url: getURL('approved-reader.html') }, { ...popup, tab: { id: 8 } }]) {
+    let closed = 0;
+    connect({ name: 'approved_read_decision', sender, disconnect: () => { closed++; },
+      onMessage: { addListener: assert.fail } });
+    assert.equal(closed, 1);
+  }
 });
