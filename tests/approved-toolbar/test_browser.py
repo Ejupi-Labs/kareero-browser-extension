@@ -582,9 +582,9 @@ class StartupSandboxTests(unittest.TestCase):
         good = [self.worker, self.blank]
         for offered, reason in (([{**self.blank, 'url': None}], 'startup-target-url'),
                         ([self.blank, self.blank], 'startup-target-identity'),
-                        ([{**self.blank, 'url': browser.SITE}], 'startup-target-kind'),
+                        ([{**self.blank, 'url': browser.SITE}], 'startup-target-web'),
                         ([self.blank, {**self.worker, 'targetId': 'blank'}], 'startup-target-identity'),
-                        ([{**self.worker, 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}], 'startup-target-identity')):
+                        ([{**self.worker, 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}], 'startup-target-same-extension')):
             with self.subTest(offered=offered):
                 self.invoke_with([offered], [], [], stop=reason)
 
@@ -618,6 +618,41 @@ class StartupSandboxTests(unittest.TestCase):
             self.assertEqual(messages.call_count, 1)
             proof.assert_not_called()
             self.assertTrue(gate.invalid)
+
+    def test_target_categories_are_closed_and_never_admit_the_unexpected_target(self):
+        cases = (
+            ('about:blank', 'service_worker', 'startup-target-blank-role'),
+            (self.worker['url'], 'page', 'startup-target-worker-role'),
+            (browser.EXTENSION + 'another.html', 'page', 'startup-target-same-extension'),
+            ('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/worker.js', 'service_worker', 'startup-target-other-extension'),
+            ('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.js', 'service_worker', 'startup-target-browser-component'),
+            ('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html', 'page', 'startup-target-other-extension'),
+            ('chrome://settings/', 'page', 'startup-target-browser-internal'),
+            ('https://careers.example.invalid/', 'page', 'startup-target-web'),
+            ('file:///private', 'page', 'startup-target-unknown'),
+            ('', 'page', 'startup-target-url'),
+        )
+        cases += tuple(('chrome-extension://' + key + '/worker.js', 'service_worker', label)
+                       for key, label in browser.COMPONENT_REFUSALS.items())
+        cases += ((browser.EXTENSION[:-1] + '.invalid/worker.js', 'service_worker', 'startup-target-unknown'),
+                  (browser.EXTENSION[:-1] + '@example.invalid/a', 'service_worker', 'startup-target-unknown'))
+        gate = browser.Targets('full')
+        gate.startup_active = True
+        with self.assertRaisesRegex(browser.BrowserFailure, '^startup-target-reply$'):
+            gate.startup_inventory([self.blank, self.worker, self.blank])
+        for url, role, reason in cases:
+            with self.subTest(reason=reason):
+                gate = browser.Targets('full')
+                gate.startup_active = True
+                unexpected = {'targetId': 'other', 'url': url, 'type': role}
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + reason + '$'):
+                    gate.startup_inventory([self.blank, unexpected])
+                self.assertIn(reason, browser.FAILURE_STAGES)
+                gate.event('Target.targetCreated', {'targetInfo': unexpected})
+                gate.event('Target.targetCreated', {'targetInfo': self.blank})
+                self.assertEqual(gate.startup_failure, reason)
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + reason + '$'):
+                    gate.startup_inventory([self.blank, self.worker])
 
     def test_service_identity_cannot_supply_a_renderer_or_hide_a_duplicate(self):
         from unittest.mock import patch

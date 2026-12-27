@@ -79,6 +79,23 @@ FAILURE_STAGES += ('startup-blank-missing', 'startup-target-rejected', 'startup-
 FAILURE_STAGES += ('startup-target-reply', 'startup-target-url', 'startup-target-kind', 'startup-target-identity',
                    'startup-process-reply', 'startup-process-fields', 'startup-process-id',
                    'startup-process-kind', 'startup-process-cpu', 'startup-service-proof')
+FAILURE_STAGES += ('startup-target-blank-role', 'startup-target-worker-role', 'startup-target-same-extension',
+                   'startup-target-other-extension', 'startup-target-browser-internal', 'startup-target-web',
+                   'startup-target-unknown', 'startup-target-browser-component')
+
+# Only a refusal category. These fixed Chromium component identifiers
+# confer no access and do not stand in for our original worker.
+# See extensions/common/constants.h and chrome/common/extensions/extension_constants.h.
+COMPONENT_REFUSALS = {
+    'mhjfbmdgcfjbbpaeojofohoefgiehjai': 'startup-target-browser-component',
+    'admccjkmockfdflocgggjfgdacdodkdf': 'startup-target-browser-assistant',
+    'kfgdcmdikpmgdjhgfpbfgkomboamacbb': 'startup-target-browser-speech',
+    'gjjabgpgjpampikjhjpfhneeoapjbjaf': 'startup-target-browser-speech-update',
+    'kabpfonokkamggpgbldambnmkliehlbh': 'startup-target-browser-search',
+    'hejfefaejbacaldempbfhnjlknekjbja': 'startup-target-browser-new-tab',
+    'glbjnfimcajjenihimblfaponejbkoph': 'startup-target-browser-context',
+}
+FAILURE_STAGES += tuple(name for name in COMPONENT_REFUSALS.values() if name not in FAILURE_STAGES)
 
 
 class BrowserFailure(Exception):
@@ -175,11 +192,30 @@ class Targets:
             return 'blank'
         if url == self.worker_url and kind == 'service_worker':
             return 'worker'
+        if self.startup_active:
+            if url == 'about:blank':
+                raise BrowserFailure('startup-target-blank-role')
+            if url == self.worker_url:
+                raise BrowserFailure('startup-target-worker-role')
+            extension = re.fullmatch(r'chrome-extension://([a-p]{32})/[^\s\\\x00-\x1f]*', url)
+            if extension:
+                if url.startswith(EXTENSION):
+                    raise BrowserFailure('startup-target-same-extension')
+                if kind == 'service_worker' and extension[1] in COMPONENT_REFUSALS:
+                    raise BrowserFailure(COMPONENT_REFUSALS[extension[1]])
+                raise BrowserFailure('startup-target-other-extension')
+            if re.match(r'^(?:chrome|chrome-untrusted|devtools|about):', url):
+                raise BrowserFailure('startup-target-browser-internal')
+            if re.match(r'^https?://', url):
+                raise BrowserFailure('startup-target-web')
+            raise BrowserFailure('startup-target-unknown')
         if url == self.popup_url and kind in ('page', 'other'):
             return 'popup'
-        raise BrowserFailure('startup-target-kind' if self.startup_active else 'browser-target')
+        raise BrowserFailure('browser-target')
 
     def event(self, method, params):
+        if self.startup_active and self.invalid:
+            return
         if method in ('Target.targetCreated', 'Target.targetInfoChanged'):
             try:
                 require(type(params.get('targetInfo')) is dict)
