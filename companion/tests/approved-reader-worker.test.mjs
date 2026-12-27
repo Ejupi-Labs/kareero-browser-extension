@@ -33,8 +33,10 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
     { ...origin, id: 'foreign-extension' },
   ]) {
     assert.equal(dispatch({ type: 'start_approved_read' }, sender, assert.fail), false);
+    assert.equal(dispatch({ type: 'approved_read_recovery' }, sender, assert.fail), false);
   }
   for (const message of [
+    { type: 'approved_read_recovery', readId: 'draft' },
     { type: 'attach' },
     { type: 'portal_attach' },
     { type: 'portal_submit' },
@@ -45,6 +47,9 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
   ]) {
     assert.equal(dispatch(message, origin, assert.fail), false);
   }
+  const recovery = [];
+  assert.equal(dispatch({ type: 'approved_read_recovery' }, origin, value => recovery.push(value)), false);
+  assert.deepEqual(recovery, [{ state: 'none' }]);
   assert.equal(windowReads(), 0);
 
   const started = await new Promise(resolve => {

@@ -23,13 +23,17 @@ function event() {
   const callbacks = [];
   return { addListener: fn => callbacks.push(fn), fire: (...args) => callbacks.forEach(fn => fn(...args)) };
 }
-function fixture({ granted = true, replace = false, redirect = false, changeBeforeLaunch = false, observation, focusDelay = 0 } = {}) {
+function fixture({
+  granted = true, replace = false, redirect = false, changeBeforeLaunch = false, observation,
+  focusDelay = 0, grantLookup, offerOverride,
+} = {}) {
   const frames = [];
   const open = [];
   const captured = [];
   let tab = { id: 8, windowId: 2, url: 'https://unrelated.example/', status: 'complete', active: true };
   let doc = 'original';
   let waits = [];
+  let permissionReads = 0;
   const onMessage = event(), onDisconnect = event(), onUpdated = event();
   const port = { onMessage, onDisconnect, disconnect: () => onDisconnect.fire(),
     postMessage: value => { frames.push(value); for (const resolve of waits.splice(0)) resolve(value); } };
@@ -43,7 +47,11 @@ function fixture({ granted = true, replace = false, redirect = false, changeBefo
         return tab;
       } },
     windows: { getLastFocused: async () => window, get: async () => window, onFocusChanged: event() },
-    permissions: { contains: async value => { assert.deepEqual(value, { origins: [origin + '/*'] }); return granted; } },
+    permissions: { contains: async value => {
+      permissionReads++;
+      assert.deepEqual(value, { origins: [origin + '/*'] });
+      return grantLookup ? grantLookup(permissionReads) : granted;
+    } },
     runtime: { connectNative: name => { assert.equal(name, HOST_NAME); return port; } },
     scripting: { executeScript: async ({ target, args, func }) => {
       if (func?.name === 'publicationFocused') return [{ frameId: 0, documentId: doc, result: focusDelay-- <= 0 }];
@@ -59,12 +67,14 @@ function fixture({ granted = true, replace = false, redirect = false, changeBefo
     const hello = wait();
     const reply = reader.start();
     assert.deepEqual(await hello, { type: 'automatic_reader_hello', version: 2 });
-    onMessage.fire(purpose ? { ...approval(), purpose } : approval());
+    const offer = offerOverride?.() ?? approval();
+    onMessage.fire(purpose ? { ...offer, purpose } : offer);
     const response = await reply;
     if (changeBeforeLaunch) granted = false;
     return response;
   }
-  return { reader, start, wait, frames, open, captured, onMessage, grant: () => { granted = true; } };
+  return { reader, start, wait, frames, open, captured, onMessage,
+    permissionReads: () => permissionReads, grant: () => { granted = true; } };
 }
 
 test('publication digest matches the native UTF-8 vector', async () => {
@@ -109,6 +119,7 @@ test('an approved exact address opens once and the result binds a rendered candi
     assert.deepEqual(f.open, [{ windowId: 2, active: true, url: exact }]);
     assert.deepEqual(f.captured, [{ tabId: 10, documentIds: ['original'] }]);
     assert.equal(result.outcome, 'publication_candidate');
+    assert.deepEqual(f.reader.recovery(), { state: 'none' });
     assert.equal(result.evidenceDigest, await publicationDigest({ ...context, selectionDigest }, safe, evidence));
     assert.equal(result.url, safe);
     assert.doesNotMatch(JSON.stringify(result), /utm_source|#responsibilities/u);
@@ -202,4 +213,77 @@ test('application form keeps ambiguity and rejects an unbound or externally dire
         selectionDigest, outcome, form: null });
     } finally { f.reader.end(); }
   }
+});
+
+test('passive recovery reports only the current explicit site decision', async () => {
+  for (const granted of [false, true]) {
+    const f = fixture({ granted: false });
+    try {
+      assert.deepEqual(f.reader.recovery(), { state: 'none' });
+      await f.start();
+      assert.deepEqual(f.reader.recovery(), { state: 'permission_pending' });
+      assert.equal(f.permissionReads(), 1);
+      assert.equal(f.frames.length, 1);
+      assert.deepEqual(await f.reader.approve(goalId, granted), { state: 'unavailable' });
+      assert.deepEqual(f.reader.recovery(), { state: 'permission_pending' });
+      assert.deepEqual(await f.reader.approve(readId, granted), { state: 'unavailable' });
+      assert.deepEqual(f.reader.recovery(), { state: 'access_unconfirmed' });
+      assert.equal(f.permissionReads(), granted ? 2 : 1);
+      assert.equal(f.frames.length, 2);
+      assert.deepEqual(f.open, []);
+      assert.deepEqual(f.captured, []);
+      f.reader.end();
+      assert.deepEqual(f.reader.recovery(), { state: 'none' });
+    } finally { f.reader.end(); }
+  }
+});
+
+test('recovery cannot expose an unchecked, positive or expired offer', async () => {
+  let releaseLookup, admittedLookup;
+  const enteredLookup = new Promise(resolve => { admittedLookup = resolve; });
+  const f = fixture({ grantLookup: () => new Promise(resolve => {
+    releaseLookup = resolve;
+    admittedLookup();
+  }) });
+  try {
+    const started = f.start();
+    await enteredLookup;
+    assert.deepEqual(f.reader.recovery(), { state: 'none' });
+    assert.deepEqual(await f.reader.approve(readId, false), { state: 'unavailable' });
+    releaseLookup(true);
+    assert.deepEqual(await started, { state: 'waiting_for_read' });
+    assert.deepEqual(f.reader.recovery(), { state: 'none' });
+  } finally { f.reader.end(); }
+
+  const clock = Date.now;
+  const begin = clock();
+  const expiresAt = Math.floor(begin / 1000) + 60;
+  const expired = fixture({ granted: false, offerOverride: () => ({ ...approval(), expiresAt }) });
+  try {
+    await expired.start();
+    Date.now = () => expiresAt * 1000;
+    assert.deepEqual(expired.reader.recovery(), { state: 'none' });
+    assert.equal(expired.permissionReads(), 1);
+  } finally {
+    Date.now = clock;
+    expired.reader.end();
+  }
+});
+
+test('a late grant cannot restore an ended decision or be requested twice', async () => {
+  let complete;
+  const f = fixture({ grantLookup: count => count === 1 ? false : new Promise(resolve => { complete = resolve; }) });
+  try {
+    await f.start();
+    const pending = f.reader.approve(readId, true);
+    assert.deepEqual(f.reader.recovery(), { state: 'permission_pending' });
+    assert.deepEqual(await f.reader.approve(readId, false), { state: 'unavailable' });
+    assert.equal(f.permissionReads(), 2);
+    f.reader.end();
+    complete(true);
+    assert.deepEqual(await pending, { state: 'unavailable' });
+    assert.deepEqual(f.reader.recovery(), { state: 'none' });
+    assert.equal(f.frames.length, 1);
+    assert.deepEqual(f.open, []);
+  } finally { f.reader.end(); }
 });

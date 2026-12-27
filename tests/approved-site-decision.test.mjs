@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import test from 'node:test';
+
+const entries = [
+  { name: 'full', file: '../src/browser-session-popup.mjs', attachment: true },
+  { name: 'read-only', file: '../companion/src/approved-reader-popup.mjs', attachment: false },
+];
+const origin = 'https://workshop.example';
+const offer = { state: 'permission_required', origin, readId: '11111111-1111-4111-8111-111111111111' };
+const flush = async () => { for (let index = 0; index < 12; index++) await Promise.resolve(); };
+const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
+const plain = value => JSON.parse(JSON.stringify(value));
+
+function mount(entry, { recovery = 'none', handler, permission } = {}) {
+  const messages = [], prompts = [], windowListeners = new Map(), elements = new Map();
+  let closed = 0, selection = { isCollapsed: true, rangeCount: 0 };
+  const document = { activeElement: null, hasFocus: () => true, getSelection: () => selection,
+    querySelector(selector) { return elements.get(selector) ?? null; },
+    getElementById(id) { return elements.get('#' + id) ?? null; } };
+  class Element {
+    constructor(id) { this.id = id; this.hidden = id === 'allow-origin' || id === 'requested-site'; this.disabled = false;
+      this.tabIndex = 0; this.textContent = ''; this.isConnected = true; this.listeners = new Map(); this.attributes = new Map(); }
+    addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); }
+    removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter(item => item !== fn)); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    hasAttribute(name) { return this.attributes.has(name); }
+    focus() { document.activeElement = this; }
+    dispatch(type, options = {}) {
+      const event = { type, target: this, currentTarget: this, isTrusted: true, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; }, ...options };
+      for (const fn of this.listeners.get(type) ?? []) fn.call(this, event);
+      if (type === 'click' && this.onclick) this.onclick(event);
+      return event;
+    }
+    click(options) { return this.dispatch('click', options); }
+    contains(node) { return node === this; }
+    closest() { return null; }
+  }
+  for (const id of ['approved-read', 'allow-origin', 'requested-site', 'status', 'stop',
+    ...(entry.attachment ? ['attachment', 'attachment-with-receipt'] : [])]) elements.set('#' + id, new Element(id));
+  const window = { close() { closed++; }, addEventListener(type, fn) { windowListeners.set(type, fn); },
+    removeEventListener(type) { windowListeners.delete(type); }, getSelection: document.getSelection };
+  const chrome = { runtime: { async sendMessage(message) {
+    messages.push(plain(message));
+    if (handler) return handler(plain(message));
+    if (message.type === 'approved_read_recovery') return { state: recovery };
+    if (message.type === 'start_approved_read') return offer;
+    if (message.type === 'approve_read_origin') return { state: message.granted ? 'waiting_for_read' : 'unavailable' };
+    if (message.type === 'end') return { state: 'ended' };
+    if (message.type === 'attach') return { state: 'attached' };
+    throw new Error('Unexpected message');
+  } }, permissions: { async request(request) { prompts.push(plain(request)); return permission ? permission(plain(request)) : false; } } };
+  const source = readFileSync(fileURLToPath(new URL(entry.file, import.meta.url)), 'utf8');
+  vm.runInNewContext(source, { document, window, chrome, URL, TextEncoder, setTimeout, clearTimeout,
+    AbortController, HTMLElement: Element, HTMLButtonElement: Element, Node: Element, console });
+  return { document, elements, messages, prompts, get closed() { return closed; },
+    at: id => elements.get('#' + id), pagehide: () => windowListeners.get('pagehide')?.({ type: 'pagehide' }),
+    select: value => { selection = value; } };
+}
+
+for (const entry of entries) {
+  test(`${entry.name}: recovery is passive and untrusted input cannot start or grant`, async () => {
+    const ui = mount(entry, { recovery: 'permission_pending' }); await flush();
+    assert.deepEqual(ui.messages, [{ type: 'approved_read_recovery' }]);
+    assert.equal(ui.prompts.length, 0);
+    assert.match(ui.at('status').textContent, /end.*session/i);
+    assert.equal(ui.at('allow-origin').hidden, true);
+    ui.at('approved-read').click({ isTrusted: false }); ui.at('stop').click({ isTrusted: false });
+    ui.at('allow-origin').click({ isTrusted: false }); await flush();
+    assert.equal(ui.messages.length, 1); assert.equal(ui.prompts.length, 0);
+  });
+
+  test(`${entry.name}: denial retains a reachable recovery and never reads the page`, async () => {
+    const decision = deferred();
+    const ui = mount(entry, { permission: () => decision.promise }); await flush();
+    ui.at('approved-read').focus(); ui.at('approved-read').click(); await flush();
+    assert.ok(ui.at('requested-site').textContent.includes(origin));
+    assert.equal(ui.at('allow-origin').hidden, false);
+    const described = (ui.at('allow-origin').getAttribute('aria-describedby') ?? '').split(/\s+/);
+    assert.ok(described.includes('requested-site'));
+    const allow = ui.at('allow-origin'); allow.focus(); allow.click(); allow.click(); await flush();
+    assert.deepEqual(ui.prompts, [{ origins: [origin + '/*'] }]);
+    assert.equal(allow.isConnected, true); assert.equal(allow.hidden, false);
+    assert.equal(ui.document.activeElement, allow);
+    decision.resolve(false); await flush();
+    assert.match(ui.at('status').textContent, /access was not confirmed/i);
+    assert.notEqual(ui.at('status').textContent, 'No active Kareero browser session.');
+    assert.equal(ui.closed, 0);
+    assert.equal(ui.at('stop').hidden, false);
+    assert.equal(ui.at('stop').disabled, false);
+    assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read', 'approve_read_origin']);
+    assert.deepEqual(ui.messages.at(-1), { type: 'approve_read_origin', readId: offer.readId, granted: false });
+    ui.at('stop').focus(); ui.at('stop').click(); await flush();
+    assert.equal(ui.at('status').textContent, 'Browser session ended.');
+    assert.notEqual(ui.at('approved-read').getAttribute('aria-disabled'), 'true');
+  });
+
+  test(`${entry.name}: a rejected prompt or absent grant keeps later focus and explicit recovery`, async () => {
+    for (const failure of ['reject', 'missing']) {
+      const permission = failure === 'reject' ? () => Promise.reject(new Error('private browser detail')) : () => true;
+      const ui = mount(entry, { permission, handler(message) {
+        if (message.type === 'approved_read_recovery') return { state: 'none' };
+        if (message.type === 'start_approved_read') return offer;
+        if (message.type === 'approve_read_origin') return { state: 'unavailable' };
+        if (message.type === 'end') return { state: 'ended' };
+        throw new Error('Unexpected request');
+      } });
+      await flush();
+      ui.at('approved-read').click(); ui.at('approved-read').click(); await flush();
+      assert.equal(ui.messages.filter(message => message.type === 'start_approved_read').length, 1);
+      ui.at('allow-origin').focus(); ui.at('allow-origin').click();
+      ui.at('stop').focus(); await flush();
+      assert.match(ui.at('status').textContent, /access was not confirmed/i);
+      assert.equal(ui.document.activeElement, ui.at('stop'));
+      assert.equal(ui.prompts.length, 1);
+      assert.equal(ui.closed, 0);
+      assert.equal(ui.messages.filter(message => message.type === 'approve_read_origin').length, 1);
+      assert.doesNotMatch(ui.at('status').textContent, /private browser detail/);
+    }
+  });
+
+  test(`${entry.name}: End retires a pending permission decision and late approval cannot navigate`, async () => {
+    const decision = deferred();
+    const ui = mount(entry, { permission: () => decision.promise }); await flush();
+    ui.at('approved-read').click(); await flush();
+    ui.at('allow-origin').focus(); ui.at('allow-origin').click(); await flush();
+    ui.at('stop').focus(); ui.at('stop').click(); await flush();
+    assert.equal(ui.at('status').textContent, 'Browser session ended.');
+    decision.resolve(true); await flush();
+    assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read', 'end']);
+    assert.equal(ui.closed, 0);
+    assert.equal(ui.at('status').textContent, 'Browser session ended.');
+  });
+
+  test(`${entry.name}: failed End stays actionable and a fresh start requires a confirmed End`, async () => {
+    let ends = 0;
+    const ui = mount(entry, { handler(message) {
+      if (message.type === 'approved_read_recovery') return { state: 'access_unconfirmed' };
+      if (message.type === 'end') return ++ends === 1 ? { state: 'unavailable' } : { state: 'ended' };
+      if (message.type === 'start_approved_read') return offer;
+      throw new Error('Unexpected action');
+    } });
+    await flush();
+    assert.match(ui.at('status').textContent, /access was not confirmed/i);
+    ui.at('approved-read').click(); await flush();
+    assert.equal(ui.messages.filter(message => message.type === 'start_approved_read').length, 0);
+    ui.at('stop').click(); await flush();
+    assert.match(ui.at('status').textContent, /end|session/i);
+    assert.equal(ui.at('stop').disabled, false);
+    ui.at('stop').click(); await flush();
+    assert.equal(ui.at('status').textContent, 'Browser session ended.');
+    ui.at('approved-read').click(); await flush();
+    assert.equal(ui.messages.filter(message => message.type === 'start_approved_read').length, 1);
+  });
+
+  test(`${entry.name}: a granted current decision continues once and dismissal retires an old popup`, async () => {
+    const delayed = deferred();
+    const ui = mount(entry, { permission: () => delayed.promise }); await flush();
+    ui.at('approved-read').click(); await flush(); ui.at('allow-origin').click();
+    delayed.resolve(true); await flush();
+    assert.deepEqual(ui.messages.at(-1), { type: 'approve_read_origin', readId: offer.readId, granted: true });
+    assert.equal(ui.closed, 1);
+    const late = deferred();
+    const old = mount(entry, { permission: () => late.promise }); await flush();
+    old.at('approved-read').click(); await flush(); old.at('allow-origin').click(); old.pagehide();
+    late.resolve(true); await flush();
+    assert.equal(old.closed, 0);
+    assert.equal(old.messages.some(message => message.type === 'approve_read_origin'), false);
+  });
+}
+
+test('only the full Companion offers and requests the optional receipt permission', async () => {
+  const full = mount(entries[0], { permission: () => true }); await flush();
+  full.at('attachment-with-receipt').click(); await flush();
+  assert.deepEqual(full.prompts, [{ permissions: ['webRequest'] }]);
+  assert.deepEqual(full.messages.at(-1), { type: 'attach', verifyReceipt: true });
+  const readOnly = mount(entries[1]); await flush();
+  assert.equal(readOnly.at('attachment'), undefined);
+  assert.equal(readOnly.at('attachment-with-receipt'), undefined);
+  assert.equal(readOnly.prompts.length, 0);
+});
+
+test('End retires the optional receipt prompt before it can attach another tab', async () => {
+  const grant = deferred();
+  const ui = mount(entries[0], { permission: () => grant.promise });
+  await flush();
+  ui.at('attachment-with-receipt').click();
+  ui.at('attachment').click();
+  ui.at('approved-read').click();
+  ui.at('stop').click();
+  await flush();
+  grant.resolve(true);
+  await flush();
+  assert.deepEqual(ui.prompts, [{ permissions: ['webRequest'] }]);
+  assert.deepEqual(ui.messages, [{ type: 'approved_read_recovery' }, { type: 'end' }]);
+  assert.equal(ui.closed, 0);
+});
+
+for (const entry of entries) {
+  test(`${entry.name} never prompts for a malformed or replaced permission offer`, async () => {
+    for (const changed of [{ origin: 'https://workshop.example/path' }, { origin: 'https://*.example' },
+      { readId: '' }, { proof: 'extra' }]) {
+      const ui = mount(entry, { handler: message => message.type === 'approved_read_recovery'
+        ? { state: 'none' } : { ...offer, ...changed } });
+      await flush();
+      ui.at('approved-read').click();
+      await flush();
+      ui.at('allow-origin').click();
+      await flush();
+      assert.equal(ui.at('allow-origin').hidden, true);
+      assert.equal(ui.prompts.length, 0);
+      assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read']);
+    }
+  });
+
+  test(`${entry.name} ignores the previous start when End wins the race`, async () => {
+    const reply = deferred();
+    const ui = mount(entry, { handler: message => {
+      if (message.type === 'approved_read_recovery') return { state: 'none' };
+      if (message.type === 'start_approved_read') return reply.promise;
+      if (message.type === 'end') return { state: 'ended' };
+      throw new Error('Unrequested action');
+    } });
+    await flush();
+    ui.at('approved-read').click();
+    ui.at('stop').click();
+    await flush();
+    reply.resolve({ state: 'waiting_for_form' });
+    await flush();
+    assert.equal(ui.closed, 0);
+    assert.equal(ui.at('status').textContent, 'Browser session ended.');
+    assert.equal(ui.prompts.length, 0);
+  });
+}
