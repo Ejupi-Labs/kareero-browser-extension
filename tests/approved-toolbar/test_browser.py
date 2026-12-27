@@ -122,6 +122,54 @@ class StartupBoundaryTests(unittest.TestCase):
             kill.assert_called_once_with(123, browser.signal.SIGKILL)
             self.assertEqual(wait.call_count, 2)
 
+    def test_exact_combined_probe_creates_no_children_or_mappings_after_unshare(self):
+        from unittest.mock import patch
+        masks = ((False, browser.CLONE_NEWUSER),
+                 (True, browser.CLONE_NEWUSER | browser.CLONE_NEWPID | browser.CLONE_NEWNET))
+        for combined, expected in masks:
+            with self.subTest(combined=combined), patch.object(browser.ctypes, 'CDLL') as libc, \
+                 patch.object(browser.os, 'fork', return_value=0) as fork, \
+                 patch.object(browser.os, 'waitpid') as wait, \
+                 patch.object(browser.os, '_exit', side_effect=SystemExit) as exit_child:
+                libc.return_value.unshare.return_value = 0
+                with self.assertRaises(SystemExit):
+                    browser.namespace_probe(combined=combined)
+                libc.return_value.unshare.assert_called_once_with(expected)
+                exit_child.assert_called_once_with(0)
+                fork.assert_called_once_with()
+                wait.assert_not_called()
+
+    def test_combined_refusal_never_launches_the_browser(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        profile = Mock()
+        profile.resolve.return_value = profile
+        profile.stat.return_value = SimpleNamespace(st_uid=61002)
+        profile.iterdir.return_value = [SimpleNamespace(name='NativeMessagingHosts')]
+        for status, expected in ((10 << 8, 'combined-namespace-denied'), (11 << 8, 'combined-namespace-unavailable'),
+                                 (12 << 8, 'combined-namespace-probe'), (9, 'combined-namespace-probe')):
+            with (self.subTest(expected=expected), patch.object(browser, 'PROFILE', profile),
+                  patch.object(browser, 'isolated_env', return_value={}),
+                  patch.object(browser, 'markers', return_value=set()), patch.object(browser, 'launch_resources'),
+                  patch.object(browser.os, 'geteuid', return_value=61002), patch.object(browser.ctypes, 'CDLL'),
+                  patch.object(browser.os, 'fork', side_effect=[123, 124]),
+                  patch.object(browser.os, 'waitpid', side_effect=[(123, 0), (124, status)]) as wait,
+                  patch.object(browser, 'launch') as launch):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
+                    browser.visit('full', 'changed', Mock(), Mock())
+                self.assertEqual(wait.call_count, 2)
+                launch.assert_not_called()
+
+    def test_combined_deadline_reaps_the_same_disposable_child(self):
+        from unittest.mock import patch
+        with (patch.object(browser.ctypes, 'CDLL'), patch.object(browser.os, 'fork', return_value=124),
+              patch.object(browser.os, 'waitpid', side_effect=[(0, 0), (124, 9)]) as wait,
+              patch.object(browser.os, 'kill') as kill, patch.object(browser.time, 'monotonic', side_effect=[0, 4])):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^combined-namespace-probe$'):
+                browser.namespace_probe(combined=True)
+            kill.assert_called_once_with(124, browser.signal.SIGKILL)
+            self.assertEqual(wait.call_count, 2)
+
     def test_resources_are_checked_by_closed_group_before_launch(self):
         import stat
         from types import SimpleNamespace
@@ -240,6 +288,29 @@ class EarlyDiagnosticTests(unittest.TestCase):
                      b'\n', b'x' * browser.STDERR_LIMIT + b'\n'):
             self.assertEqual(browser.diagnostic_class(data), 'unconfirmed')
 
+    def test_fatal_fallback_uses_only_one_complete_reviewed_chromium_record(self):
+        prefix = b'[81:81:1122/150210.994932:FATAL:'
+        zygote = prefix + b'content/browser/zygote_host/zygote_host_impl_linux.cc:113] Check failed.\n'
+        sandbox = prefix + b'namespace_sandbox.cc(46)] Check failed: . : Operation not permitted (1)\n'
+        launcher = prefix + b'base/process/launch_posix.cc:97] Check failed: ret == 0.\n'
+        for record, kind in ((zygote, 'zygote'), (sandbox, 'sandbox'), (launcher, 'launcher')):
+            with self.subTest(kind=kind):
+                self.assertEqual(browser.diagnostic_class(record), 'fatal-' + kind)
+                self.assertIn('chrome-stderr-fatal-' + kind, browser.FAILURE_STAGES)
+        recognized = prefix + b'zygote_host_impl_linux.cc:113] No usable sandbox!\n'
+        self.assertEqual(browser.diagnostic_class(recognized), 'sandbox')
+        for refused in (
+            zygote[:-1], zygote + zygote, zygote + sandbox, zygote + b'private unrelated output\n',
+            b'No usable sandbox!\n' + zygote, zygote.replace(b':FATAL:', b':ERROR:'),
+            zygote.replace(b'zygote_host_impl_linux.cc', b'unknown.cc'),
+            zygote.replace(b'content/browser', b'private/user/content/browser'),
+            zygote.replace(b'Check failed.', b'Check failed: private@example.invalid'),
+            zygote.replace(b'Check failed.', b'Check failed. Additional private data'),
+            zygote.replace(b':113]', b':abc]'),
+        ):
+            with self.subTest(refused=refused):
+                self.assertEqual(browser.diagnostic_class(refused), 'unconfirmed')
+
     def test_fixed_size_buffer_and_changes_during_read_fail_closed(self):
         from unittest.mock import patch
         raw = b'No usable sandbox!\n'
@@ -322,6 +393,7 @@ class EarlyDiagnosticTests(unittest.TestCase):
             (OSError('private'), [None, trap], 'unconfirmed', 'process-exit-trap'),
             (browser.ReplyFailure('timeout'), [None, None], 'unconfirmed', 'first-response-timeout'),
             (OSError('private'), [trap], 'proc', 'chrome-stderr-proc'),
+            (OSError('private'), [trap], 'fatal-zygote', 'chrome-stderr-fatal-zygote'),
         ):
             with self.subTest(expected=expected), patch.object(browser, 'process_alive', side_effect=alive), \
                  patch.object(browser, 'read_diagnostic', return_value=diagnostic) as read:

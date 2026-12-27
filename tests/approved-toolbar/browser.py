@@ -62,7 +62,8 @@ EXIT_SIGNALS = {signal.SIGABRT: 'abort', signal.SIGTRAP: 'trap', signal.SIGSEGV:
                 signal.SIGTERM: 'terminated', signal.SIGKILL: 'killed'}
 FAILURE_STAGES += (*(f'chrome-stderr-{name}' for name in STDERR_CLASSES),
                    *(f'process-exit-{name}' for name in (*EXIT_SIGNALS.values(), 'other-signal')),
-                   'first-response-empty', 'first-response-malformed', 'first-response-timeout')
+                   'first-response-empty', 'first-response-malformed', 'first-response-timeout',
+                   'combined-namespace-denied', 'combined-namespace-unavailable', 'combined-namespace-probe')
 
 
 class BrowserFailure(Exception):
@@ -309,14 +310,23 @@ def launch_resources():
                     and os.access(directory, os.R_OK | os.W_OK | os.X_OK))
 
 
-def namespace_probe():
-    """One ordinary child creates only a transient, unmapped user namespace."""
-    with boundary('namespace-probe'):
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWPID = 0x20000000
+CLONE_NEWNET = 0x40000000
+
+
+def namespace_probe(*, combined=False):
+    """Test namespace creation once in an ordinary child without mappings or descendants."""
+    prefix = 'combined-namespace' if combined else 'namespace'
+    flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET if combined else CLONE_NEWUSER
+    with boundary(prefix + '-probe'):
         libc = ctypes.CDLL(None, use_errno=True)
         pid = os.fork()
         if pid == 0:
             try:
-                result = libc.unshare(0x10000000)  # CLONE_NEWUSER, no mappings or further operation.
+                # NEWPID only assigns a namespace for future children. This
+                # child performs no further operation and exits directly.
+                result = libc.unshare(flags)
                 code = 0 if result == 0 else (10 if ctypes.get_errno() in (errno.EPERM, errno.EACCES)
                                               else 11 if ctypes.get_errno() in (errno.ENOSYS, errno.EINVAL) else 12)
             except BaseException:
@@ -331,7 +341,7 @@ def namespace_probe():
                     reaped = True
                     break
                 if time.monotonic() >= deadline:
-                    raise BrowserFailure('namespace-probe')
+                    raise BrowserFailure(prefix + '-probe')
                 time.sleep(.025)
         finally:
             if not reaped:
@@ -346,9 +356,9 @@ def namespace_probe():
         require(os.WIFEXITED(status))
         code = os.WEXITSTATUS(status)
         if code == 10:
-            raise BrowserFailure('namespace-denied')
+            raise BrowserFailure(prefix + '-denied')
         if code == 11:
-            raise BrowserFailure('namespace-unavailable')
+            raise BrowserFailure(prefix + '-unavailable')
         require(code == 0)
 
 
@@ -391,6 +401,41 @@ DIAGNOSTICS = (
 )
 
 
+FATAL_MODULES = {
+    b'content/browser/zygote_host/zygote_host_impl_linux.cc': 'zygote',
+    b'sandbox/linux/services/credentials.cc': 'sandbox',
+    b'sandbox/linux/services/namespace_sandbox.cc': 'sandbox',
+    b'sandbox/policy/linux/sandbox_linux.cc': 'sandbox',
+    b'base/process/launch_posix.cc': 'launcher',
+    b'base/process/launch_linux.cc': 'launcher',
+    b'chrome/common/chrome_paths.cc': 'runtime',
+    b'ui/ozone/platform/x11/ozone_platform_x11.cc': 'display',
+    b'chrome/browser/process_singleton_posix.cc': 'profile',
+    b'base/threading/platform_thread_posix.cc': 'thread',
+    b'components/crash/core/app/crashpad_linux.cc': 'crashpad',
+}
+# The two stock source-location forms carry the same exact module identity.
+FATAL_MODULES |= {path.rsplit(b'/', 1)[-1]: category for path, category in FATAL_MODULES.items()}
+FAILURE_STAGES += tuple('chrome-stderr-fatal-' + name for name in sorted(set(FATAL_MODULES.values())))
+FATAL_HEADER = re.compile(rb'\[[0-9]{1,10}:[0-9]{1,10}:[0-9]{4}/[0-9]{6}\.[0-9]{6}:FATAL:'
+                          rb'([A-Za-z0-9_/]+\.cc)(?::[1-9][0-9]{0,5}|\([1-9][0-9]{0,5}\))\] (.+)')
+FATAL_CHECK = re.compile(
+    rb'(?:Check failed\.|Check failed: (?:\.|false\.|result == 0\.|ret == 0\.|rv == 0\.)'
+    rb'(?:  ?:[ ](?:Operation not permitted \(1\)|Permission denied \(13\)|Invalid argument \(22\)|'
+    rb'No such file or directory \(2\)|Resource temporarily unavailable \(11\)|Function not implemented \(38\)))?)'
+)
+
+
+def fatal_source(rows):
+    if len(rows) != 1:
+        return 'unconfirmed'
+    match = FATAL_HEADER.fullmatch(rows[0])
+    if not match or not FATAL_CHECK.fullmatch(match[2]):
+        return 'unconfirmed'
+    category = FATAL_MODULES.get(match[1])
+    return 'fatal-' + category if category else 'unconfirmed'
+
+
 def diagnostic_class(data):
     if not data:
         return None
@@ -406,7 +451,7 @@ def diagnostic_class(data):
         message = LOG_PREFIX.sub(b'', row, count=1)
         matched = {kind for kind, pattern in DIAGNOSTICS if re.fullmatch(pattern, message)}
         if not matched:
-            return 'unconfirmed'
+            return fatal_source(rows)
         classes.update(matched)
     return next(iter(classes)) if len(classes) == 1 else 'unconfirmed'
 
@@ -1002,6 +1047,7 @@ def visit(package, revision, capture, stage):
                 and {entry.name for entry in PROFILE.iterdir()} == {'NativeMessagingHosts'})
     launch_resources()
     namespace_probe()
+    namespace_probe(combined=True)
     targets = Targets(package)
     deadline = time.monotonic() + 85
     with boundary('startup'):
