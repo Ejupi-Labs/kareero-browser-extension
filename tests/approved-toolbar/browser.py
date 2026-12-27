@@ -640,6 +640,7 @@ def launch(environment, targets, deadline):
                  '--load-extension=/visit/extension', '--disable-extensions-except=/visit/extension',
                  '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
                  '--disable-component-update', '--disable-sync', '--disable-default-apps',
+                 '--disable-component-extensions-with-background-pages',
                  '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,700', 'about:blank')
         with boundary('pipe-setup'):
             actions = [(os.POSIX_SPAWN_OPEN, fd, '/dev/null', mode, 0)

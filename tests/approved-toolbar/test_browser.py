@@ -253,6 +253,13 @@ class StartupBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(browser.BrowserFailure, '^process-spawn$'):
                 browser.launch({}, object(), 10)
             spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args, (browser.CHROME, (
+                browser.CHROME, '--remote-debugging-pipe', '--user-data-dir=/visit/profile',
+                '--load-extension=/visit/extension', '--disable-extensions-except=/visit/extension',
+                '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+                '--disable-component-update', '--disable-sync', '--disable-default-apps',
+                '--disable-component-extensions-with-background-pages', '--force-renderer-accessibility',
+                '--lang=en-US', '--window-size=960,700', 'about:blank'), {}))
             actions = spawn.call_args.kwargs['file_actions']
             self.assertIn((browser.os.POSIX_SPAWN_DUP2, 14, 2), actions)
             close.assert_any_call(14)
