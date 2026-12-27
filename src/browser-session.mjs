@@ -362,6 +362,10 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
       return false;
     }
     if (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL('browser-session.html') || sender.tab) return false;
+    if (exactKeys(message, ['type']) && message.type === 'approved_read_recovery') {
+      respond(automatic.recovery());
+      return false;
+    }
     if (exactKeys(message, ['type']) && message.type === 'end') {
       session.end();
       automatic.end();

@@ -6,6 +6,10 @@ export function registerApprovedReader(api) {
   const popup = api.runtime.getURL('approved-reader.html');
   api.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== api.runtime.id || sender.url !== popup || sender.tab) return false;
+    if (exactKeys(message, ['type']) && message.type === 'approved_read_recovery') {
+      respond(reader.recovery());
+      return false;
+    }
     if (exactKeys(message, ['type']) && message.type === 'start_approved_read') {
       reader.start().then(respond);
       return true;

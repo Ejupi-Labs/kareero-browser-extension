@@ -109,13 +109,16 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
   function ready(session, granted) {
     if (!valid(session) || session.phase !== 'permission') return;
     session.phase = granted ? 'ready' : 'settled';
+    session.decision = granted ? null : 'access_unconfirmed';
     const state = granted ? 'ready' : 'permission_required';
     session.port.postMessage({ type: 'automatic_reader_ready', ...binding(session.offer), state });
   }
 
   async function approve(readId, granted) {
     const session = current;
-    if (!session?.offer || readId !== session.offer.readId || session.phase !== 'permission') return { state: 'unavailable' };
+    if (!session || !valid(session) || session.phase !== 'permission'
+        || session.decision !== 'permission_pending' || readId !== session.offer.readId || session.approving) return { state: 'unavailable' };
+    session.approving = true;
     try {
       const allowed = granted && await permission(session);
       if (!valid(session)) return { state: 'unavailable' };
@@ -245,6 +248,7 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
             ready(session, true);
             session.resolve({ state: waitingState(session) });
           } else {
+            session.decision = 'permission_pending';
             session.resolve({ state: 'permission_required', origin: session.offer.origin, readId: session.offer.readId });
           }
         } catch { if (live(session)) end(); }
@@ -267,5 +271,10 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
     if (current?.phase === 'reading' && current.windowId === windowId && current.tabId !== tabId) end();
   });
   api.windows.onFocusChanged.addListener(windowId => { if (current && current.windowId !== windowId) end(); });
-  return { start, approve, end, isOpen: () => starting || current !== null };
+  function recovery() {
+    const session = current;
+    return { state: session && valid(session) ? session.decision ?? 'none' : 'none' };
+  }
+
+  return { start, approve, end, recovery, isOpen: () => starting || current !== null };
 }
