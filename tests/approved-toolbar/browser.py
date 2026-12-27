@@ -45,9 +45,12 @@ INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
+TREE_REFUSALS = ('children', 'empty-window', 'tree-limit', 'node-repeat', 'node-changed', 'node-owner',
+                 'node-role', 'node-invalid', 'node-unknown', 'node-state', 'node-defunct', 'window-hidden',
+                 'dialog-data', 'dialog-nested', 'dialog-count', 'dialog-other')
 PROMPT_RESULTS = ('present', 'absent', 'binding', 'support', 'owner', 'owner-empty', 'owner-excessive',
                   'owner-changing', 'owner-unmatched', 'owner-duplicate', 'tree', 'bus', 'registry', 'unavailable',
-                  'deadline')
+                  'deadline', *TREE_REFUSALS)
 PROMPT_TRANSPORT_FAILURES = ('stdout', 'stderr', 'missing', 'malformed', 'unclosed', 'exit', 'interrupted')
 PROMPT_FAILURES = (*PROMPT_RESULTS[2:], *PROMPT_TRANSPORT_FAILURES)
 PROMPT_REPLIES = {(value + '\n').encode('ascii'): value for value in PROMPT_RESULTS}
@@ -2087,17 +2090,17 @@ class PromptBus:
                        and len(path) <= 180, reason)
         return self.call(destination, path, interface, method, parameters, answer, reason, inner=inner)
 
-    def children(self, reference, maximum, *, reason='tree'):
+    def children(self, reference, maximum, *, reason='children'):
         value = self.accessible(reference, 'GetChildren', '(a(so))', reason=reason)
         sample_require(type(value) is list, reason)
-        sample_require(len(value) <= maximum, 'owner-excessive' if reason == 'owner' else reason)
+        sample_require(len(value) <= maximum, 'owner-excessive' if reason == 'owner' else 'tree-limit')
         result = []
         for item in value:
             sample_require(type(item) is tuple and len(item) == 2 and all(type(field) is str for field in item)
                            and UNIQUE_NAME.fullmatch(item[0]) is not None and OBJECT_PATH.fullmatch(item[1]) is not None
                            and len(item[1]) <= 180, reason)
             result.append(item)
-        sample_require(len(set(result)) == len(result), 'owner-duplicate' if reason == 'owner' else reason)
+        sample_require(len(set(result)) == len(result), 'owner-duplicate' if reason == 'owner' else 'node-repeat')
         return tuple(result)
 
 
@@ -2115,69 +2118,79 @@ def scan_native_prompt(bus, atspi, app):
     shown_window = False
 
     def native_state(reference):
-        flags = bus.accessible(reference, 'GetState', '(au)')
+        flags = bus.accessible(reference, 'GetState', '(au)', reason='node-state')
         sample_require(type(flags) is list and len(flags) == 2 and
-                       all(type(flag) is int and 0 <= flag < 2**32 for flag in flags), 'tree')
+                       all(type(flag) is int and 0 <= flag < 2**32 for flag in flags), 'node-state')
         return lambda flag: bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
 
     def native_role(reference):
-        role = bus.accessible(reference, 'GetRole', '(u)')
-        sample_require(type(role) is int and role not in (roles.INVALID, roles.UNKNOWN), 'tree')
-        return roles(role)
+        role = bus.accessible(reference, 'GetRole', '(u)', reason='node-role')
+        sample_require(type(role) is int, 'node-role')
+        sample_require(role != roles.INVALID, 'node-invalid')
+        sample_require(role != roles.UNKNOWN, 'node-unknown')
+        try:
+            return roles(role)
+        except (ValueError, OverflowError, TypeError):
+            raise PromptSampleFailure('node-role') from None
 
     def visit(reference, depth, ancestors_shown=True, dialog=None):
         nonlocal shown_window
-        sample_require(len(visited) < 480 and depth <= 24 and reference not in visited
-                       and reference[0] == app[0], 'tree')
+        sample_require(len(visited) < 480 and depth <= 24, 'tree-limit')
+        sample_require(reference not in visited, 'node-repeat')
+        sample_require(reference[0] == app[0], 'node-owner')
         visited.add(reference)
         role, has = native_role(reference), native_state(reference)
-        sample_require(not has(states.DEFUNCT), 'tree')
+        sample_require(not has(states.DEFUNCT), 'node-defunct')
         if role in (roles.DOCUMENT_WEB, roles.EMBEDDED):
             return
         shown = ancestors_shown and has(states.VISIBLE) and has(states.SHOWING)
         if shown and role in (roles.FRAME, roles.WINDOW):
             shown_window = True
         if shown and role in (roles.DIALOG, roles.ALERT):
-            sample_require(dialog is None, 'tree')
+            sample_require(dialog is None, 'dialog-nested')
             dialog = {'buttons': [], 'text': []}
             dialogs.append(dialog)
         if shown and dialog is not None:
-            name = bus.accessible(reference, 'Get', '(v)', ('(ss)', (ACCESSIBLE, 'Name')), PROPERTIES, inner='s')
-            sample_require(type(name) is str and len(name) <= 1024, 'tree')
+            name = bus.accessible(reference, 'Get', '(v)', ('(ss)', (ACCESSIBLE, 'Name')), PROPERTIES,
+                                  inner='s', reason='dialog-data')
+            sample_require(type(name) is str and len(name) <= 1024, 'dialog-data')
             if role == roles.PUSH_BUTTON:
-                sample_require(has(states.ENABLED) and has(states.SENSITIVE), 'tree')
+                sample_require(has(states.ENABLED) and has(states.SENSITIVE), 'dialog-data')
                 dialog['buttons'].append(name)
             else:
                 dialog['text'].append(name)
-                interfaces = bus.accessible(reference, 'GetInterfaces', '(as)')
+                interfaces = bus.accessible(reference, 'GetInterfaces', '(as)', reason='dialog-data')
                 sample_require(type(interfaces) is list and len(interfaces) <= 32 and
                                all(type(item) is str and 0 < len(item) <= 160 for item in interfaces)
-                               and len(set(interfaces)) == len(interfaces), 'tree')
+                               and len(set(interfaces)) == len(interfaces), 'dialog-data')
                 if TEXT in interfaces:
                     length = bus.accessible(reference, 'Get', '(v)', ('(ss)', (TEXT, 'CharacterCount')),
-                                            PROPERTIES, inner='i')
-                    sample_require(type(length) is int and 0 <= length <= 1024, 'tree')
+                                            PROPERTIES, inner='i', reason='dialog-data')
+                    sample_require(type(length) is int and 0 <= length <= 1024, 'dialog-data')
                     if length:
-                        text = bus.accessible(reference, 'GetText', '(s)', ('(ii)', (0, length)), TEXT)
-                        sample_require(type(text) is str and len(text) == length, 'tree')
+                        text = bus.accessible(reference, 'GetText', '(s)', ('(ii)', (0, length)), TEXT,
+                                              reason='dialog-data')
+                        sample_require(type(text) is str and len(text) == length, 'dialog-data')
                         dialog['text'].append(text)
         children = bus.children(reference, 100)
         child_lists.append((reference, children, 100))
         for child in children:
             visit(child, depth + 1, shown, dialog)
 
-    sample_require(native_role(app) == roles.APPLICATION and not native_state(app)(states.DEFUNCT), 'tree')
+    sample_require(native_role(app) == roles.APPLICATION, 'node-role')
+    sample_require(not native_state(app)(states.DEFUNCT), 'node-defunct')
     children = bus.children(app, 16)
-    sample_require(bool(children), 'tree')
+    sample_require(bool(children), 'empty-window')
     child_lists.append((app, children, 16))
     for child in children:
         visit(child, 0)
     for reference, expected, maximum in child_lists:
-        sample_require(bus.children(reference, maximum) == expected, 'tree')
-    sample_require(shown_window, 'tree')
+        sample_require(bus.children(reference, maximum) == expected, 'node-changed')
+    sample_require(shown_window, 'window-hidden')
     if not dialogs:
         return 'absent'
-    sample_require(len(dialogs) == 1 and dialog_has_offer(dialogs[0]), 'tree')
+    sample_require(len(dialogs) == 1, 'dialog-count')
+    sample_require(dialog_has_offer(dialogs[0]), 'dialog-other')
     return 'present'
 
 

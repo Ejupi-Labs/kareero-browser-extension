@@ -188,15 +188,37 @@ class NativePromptControls(unittest.TestCase):
                 if mutation == 'stale-display':
                     self.assertFalse(fixture.calls)
 
-    def test_uncertain_direct_tree_or_malformed_nested_value_cannot_admit_a_prompt(self):
-        for mutation in ('wrong-type', 'wrong-variant', 'wrong-length-type', 'wrong-reference', 'dupe-child',
-                         'different-child-owner', 'changed-children', 'unverified-window', 'unexpected-role',
-                         'wrong-name', 'wrong-site', 'second-dialog', 'defunct', 'service-error'):
+    def test_first_native_boundary_is_a_closed_refusal_without_extra_reads(self):
+        cases = {
+            'wrong-type': 'children', 'wrong-reference': 'children', 'app-no-window': 'empty-window',
+            'window-limit': 'tree-limit', 'dupe-child': 'node-repeat', 'second-dialog': 'node-repeat',
+            'different-child-owner': 'node-owner', 'changed-children': 'node-changed',
+            'unverified-window': 'window-hidden', 'unexpected-role': 'node-role',
+            'invalid-role': 'node-invalid', 'unknown-role': 'node-unknown',
+            'defunct': 'node-defunct', 'service-error': 'node-state',
+            'wrong-variant': 'dialog-data', 'wrong-length-type': 'dialog-data',
+            'wrong-name': 'dialog-other', 'wrong-site': 'dialog-other',
+            'nested-dialog': 'dialog-nested', 'another-dialog': 'dialog-count',
+        }
+        self.assertEqual(set(cases.values()), set(browser.TREE_REFUSALS))
+        self.assertEqual(browser.PROMPT_REPLY_LIMIT, 16)
+        for mutation, outcome in cases.items():
             with self.subTest(mutation=mutation):
                 fixture = DirectPromptFixture(prompt=True, mutation=mutation)
-                self.assertEqual(fixture.run(), 'tree')
+                self.assertEqual(fixture.run(), outcome)
+                self.assertEqual(browser.PROMPT_REPLIES[(outcome + '\n').encode('ascii')], outcome)
                 if mutation == 'service-error':
                     self.assertEqual(fixture.calls.count((fixture.window, 'GetState')), 1)
+                if mutation == 'different-child-owner':
+                    self.assertFalse(any(ref[0] == ':1.8' for ref, method in fixture.calls))
+                if mutation in ('invalid-role', 'unknown-role', 'unexpected-role'):
+                    self.assertNotIn((fixture.window, 'GetState'), fixture.calls)
+
+    def test_existing_unrelated_dialog_does_not_make_the_toolbar_clear(self):
+        fixture = DirectPromptFixture(mutation='existing-dialog')
+        self.assertEqual(fixture.run(), 'dialog-other')
+        self.assertIn((fixture.other, 'GetRole'), fixture.calls)
+        self.assertNotIn((fixture.dialog, 'GetRole'), fixture.calls)
 
     def test_stale_bus_proof_prevents_child_launch(self):
         from unittest.mock import Mock, patch
@@ -467,6 +489,7 @@ class DirectPromptFixture:
     dialog = (':1.7', '/org/a11y/atspi/accessible/4')
     allow = (':1.7', '/org/a11y/atspi/accessible/5')
     deny = (':1.7', '/org/a11y/atspi/accessible/6')
+    other = (':1.7', '/org/a11y/atspi/accessible/7')
 
     def __init__(self, *, prompt=False, mutation=None):
         self.prompt, self.mutation = prompt, mutation
@@ -524,7 +547,13 @@ class DirectPromptFixture:
                 return [(':1.8', self.app[1])]
             return [self.app]
         if ref == self.app:
+            if self.mutation == 'app-no-window':
+                return []
+            if self.mutation == 'window-limit':
+                return [self.window] * 17
             return [self.window]
+        if ref == self.other:
+            return []
         if ref == self.window:
             if self.mutation == 'wrong-reference':
                 return [(':1.7', '/unexpected')]
@@ -534,8 +563,11 @@ class DirectPromptFixture:
                 return [self.web, self.web]
             if self.mutation == 'changed-children' and self.calls.count((ref, 'GetChildren')) > 1:
                 return [self.embedded, self.web, self.dialog]
-            return [self.web, self.embedded, *([self.dialog] if self.prompt else [])]
+            bubbles = [self.other] if self.mutation in ('existing-dialog', 'another-dialog') else []
+            return [self.web, self.embedded, *bubbles, *([self.dialog] if self.prompt else [])]
         if ref == self.dialog:
+            if self.mutation == 'nested-dialog':
+                return [self.other]
             if self.mutation == 'second-dialog':
                 return [self.allow, self.deny, self.dialog]
             return [self.allow, self.deny]
@@ -578,6 +610,9 @@ class DirectPromptFixture:
             return Variant('(as)' if self.mutation == 'wrong-type' and ref == self.window else answer, (value,))
         roles = {self.app: 'APPLICATION', self.window: 'FRAME', self.web: 'DOCUMENT_WEB',
                  self.embedded: 'EMBEDDED', self.dialog: 'DIALOG', self.allow: 'PUSH_BUTTON', self.deny: 'PUSH_BUTTON'}
+        roles[self.other] = 'DIALOG'
+        if self.mutation in ('unknown-role', 'invalid-role'):
+            roles[self.window] = self.mutation.split('-')[0].upper()
         if method == 'GetRole':
             assert interface == browser.ACCESSIBLE and answer == '(u)' and parameters is None
             return Variant(answer, (99 if self.mutation == 'unexpected-role' and ref == self.window
@@ -592,6 +627,11 @@ class DirectPromptFixture:
             if self.mutation == 'defunct' and ref == self.dialog:
                 states.append(self.States.DEFUNCT)
             return Variant(answer, ([0, sum(1 << (value - 32) for value in states)],))
+        if ref == self.other:
+            if method == 'GetInterfaces':
+                return Variant(answer, ([browser.ACCESSIBLE],))
+            assert method == 'Get' and parameters.value == (browser.ACCESSIBLE, 'Name')
+            return Variant(answer, (Variant('s', 'Toolbar'),))
         assert ref in (self.dialog, self.allow, self.deny)
         text = 'Read data on ' + ('example.invalid' if self.mutation == 'wrong-site' else 'careers.example.invalid')
         if method == 'GetInterfaces':

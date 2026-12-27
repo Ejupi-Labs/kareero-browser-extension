@@ -188,6 +188,12 @@ class ReceiptTests(unittest.TestCase):
                  "prompt-before-owner-empty", "prompt-before-owner-excessive", "prompt-before-owner-changing",
                  "prompt-before-owner-unmatched", "prompt-before-owner-duplicate",
                  "prompt-before-bus", "prompt-before-registry",
+                 "prompt-before-children", "prompt-before-empty-window", "prompt-before-tree-limit",
+                 "prompt-before-node-repeat", "prompt-before-node-changed", "prompt-before-node-owner",
+                 "prompt-before-node-role", "prompt-before-node-invalid", "prompt-before-node-unknown",
+                 "prompt-before-node-state", "prompt-before-node-defunct", "prompt-before-window-hidden",
+                 "prompt-before-dialog-data", "prompt-before-dialog-nested", "prompt-before-dialog-count",
+                 "prompt-before-dialog-other",
                  "prompt-before-stdout", "prompt-before-stderr", "prompt-before-missing",
                  "prompt-before-malformed", "prompt-before-unclosed", "prompt-before-exit",
                  "prompt-before-interrupted",
@@ -208,7 +214,9 @@ class ReceiptTests(unittest.TestCase):
                                  ["prompt-witnessed", "popup-dismissed", stop]):
                         with self.assertRaises(ValueError):
                             review.validate_stages("reader", "changed", report | {"stages": offered + tail})
-            for stop in ("prompt-before-unknown", "prompt-after-owner", "refusal-unverified", "recovery-unverified"):
+            for stop in ("prompt-before-unknown", "prompt-before-node", "prompt-before-node-repea",
+                         "prompt-before-dialog", "prompt-before-dialog-data-extra", "prompt-before-empty",
+                         "prompt-after-node-owner", "prompt-after-owner", "refusal-unverified", "recovery-unverified"):
                 with self.assertRaises(ValueError):
                     review.validate_stages("reader", "changed", report | {"stages": [*offered, stop]})
 
