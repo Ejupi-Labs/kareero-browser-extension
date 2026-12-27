@@ -33,6 +33,46 @@ jobs:
           node --test companion/tests/*.test.mjs
           python3 -B -m unittest discover -s companion/tests -p 'test_*.py'
 
+  packaged-toolbar:
+    name: Read and return in the packaged toolbar
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.repository == 'Ejupi-Labs/kareero-browser-extension' && github.ref == 'refs/heads/review-a-public-posting-and-check-its-receipt'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the selected toolbar
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: after
+      - name: Check out the earlier decision screen
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ecac59e0ff92a88ddde30b94bdc04d70b9c086da
+          path: before
+      - name: Check the package and observation boundaries
+        run: |
+          python3 -BS -m unittest discover -s after/tests/toolbar-decision -q
+          node --check after/tests/toolbar-decision/browser-boundary.js
+          node --check after/tests/toolbar-decision/measure-popup.js
+      - name: Install the disposable WebKit environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gir1.2-webkit2-4.1 python3-gi python3-gi-cairo gir1.2-gtk-3.0 xvfb xauth xdotool dbus-x11 fonts-dejavu-core bubblewrap xdg-dbus-proxy libgl1-mesa-dri
+      - name: Compare original packaged views with the network disconnected
+        run: bash after/tests/toolbar-decision/compare-packages.sh
+      - name: Retain the verified synthetic popup views for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packaged-toolbar-comparison
+          path: |
+            ${{ runner.temp }}/verified-toolbar-comparison/comparison.json
+            ${{ runner.temp }}/verified-toolbar-comparison/*.png
+          retention-days: 1
+          if-no-files-found: error
+
   codeql:
     name: CodeQL JavaScript and TypeScript
     runs-on: ubuntu-latest

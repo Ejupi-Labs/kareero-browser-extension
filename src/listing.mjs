@@ -1,5 +1,26 @@
 export const FIXTURE_URL = 'http://127.0.0.1:18669/jobs/kareero-fixture-synthetic-research-associate-1';
 
+// Check the address before a tab witness or a page read. The serialized
+// reader verifies the same constraint again in the selected document.
+export function leverPostingId(address) {
+  const match = typeof address === 'string' && address.match(/^https:\/\/jobs\.lever\.co\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u);
+  return match && match[1] !== '00000000-0000-0000-0000-000000000000' ? match[1] : null;
+}
+
+// Callers check exact object membership before using these values.
+export function isLeverObservation(value) {
+  const { source, title, observedAt } = value;
+  const id = leverPostingId(source.originalUrl);
+  return value.schemaVersion === 2 && id !== null && source.kind === 'lever-posting' &&
+    source.origin === 'https://jobs.lever.co' && source.listingId === id &&
+    value.employer === null && value.excerpt === null &&
+    typeof title === 'string' && title.length > 0 && title.length <= 200 &&
+    title.trim() === title && !title.includes('  ') &&
+    !/[\p{Cc}\p{Cs}]|[^\S ]/u.test(title) && !/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(title) &&
+    typeof observedAt === 'string' && observedAt.length === 24 && !observedAt.startsWith('0000') &&
+    Number.isFinite(Date.parse(observedAt)) && new Date(observedAt).toISOString() === observedAt;
+}
+
 // This function is serialized by the browser and runs only in the selected document.
 // Keep it self-contained: it must not depend on extension globals or module imports.
 export function extractListing(expectedUrl, observedAt, requireVisible = false) {
@@ -28,9 +49,40 @@ export function extractListing(expectedUrl, observedAt, requireVisible = false) 
     visit(root);
     return {text: normalize(parts.join('')), cut};
   };
-  if (expectedUrl !== allowed || location.href !== allowed || typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt))) return {kind: 'changed'};
+  if (typeof expectedUrl !== 'string' || location.href !== expectedUrl ||
+      typeof observedAt !== 'string' || !Number.isFinite(Date.parse(observedAt))) return {kind: 'changed'};
   try {
     if (requireVisible && document.visibilityState !== 'visible') return {kind: 'unverifiable'};
+    if (expectedUrl !== allowed) {
+      const match = expectedUrl.match(/^https:\/\/jobs\.lever\.co\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u);
+      if (!match || match[1] === '00000000-0000-0000-0000-000000000000') return {kind: 'changed'};
+      if (observedAt.length !== 24 || observedAt.startsWith('0000') ||
+          new Date(observedAt).toISOString() !== observedAt) return {kind: 'unverifiable'};
+      const headers = document.querySelectorAll('.posting-headline');
+      if (headers.length !== 1) return {kind: 'unverifiable'};
+      const header = headers[0], headings = header.querySelectorAll('h1, h2');
+      if (headings.length !== 1 || !visible(headings[0])) return {kind: 'unverifiable'};
+      for (let node = headings[0]; node; node = node.parentElement) {
+        if (node.isContentEditable || node.hasAttribute('contenteditable') ||
+            /^(FORM|BUTTON|A|TEXTAREA|SELECT)$/u.test(node.tagName)) return {kind: 'unverifiable'};
+      }
+      const children = headings[0].childNodes;
+      if (children.length > 8 || [...children].some(child => child.nodeType !== 3)) return {kind: 'unverifiable'};
+      const { text: title, cut } = safeText(headings[0]);
+      if (cut || !title || title.length > 200 || badUnicode(title) || /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(title)) return {kind: 'unverifiable'};
+
+      // A document base can redirect a root-relative link. Inspect both values without following it.
+      const links = header.querySelectorAll('a[href]');
+      if (links.length !== 1 || !visible(links[0])) return {kind: 'unverifiable'};
+      const href = links[0].getAttribute('href');
+      if ((href !== expectedUrl + '/apply' && href !== new URL(expectedUrl).pathname + '/apply') ||
+          links[0].href !== expectedUrl + '/apply') return {kind: 'unverifiable'};
+      if (location.href !== expectedUrl || (requireVisible && document.visibilityState !== 'visible')) return {kind: 'changed'};
+      return { kind: 'preview', observation: {
+        schemaVersion: 2, title, employer: null, excerpt: null, observedAt,
+        source: { kind: 'lever-posting', origin: 'https://jobs.lever.co', listingId: match[1], originalUrl: expectedUrl },
+      } };
+    }
     const generators = document.querySelectorAll('meta[name="generator"]');
     const ogUrls = document.querySelectorAll('meta[property="og:url"]');
     const roots = document.querySelectorAll('#wrap.js_hr_recruitment > [itemscope][itemtype="https://schema.org/JobPosting"]');
