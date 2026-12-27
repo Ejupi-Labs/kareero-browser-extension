@@ -356,6 +356,15 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
   const api = globalThis.chrome;
   const session = browserSession(api);
   const automatic = automaticReader(api);
+  api.runtime.onConnect.addListener(port => {
+    if (port.name !== 'approved_read_decision') return;
+    const { sender } = port;
+    if (sender?.id !== api.runtime.id || sender.url !== api.runtime.getURL('browser-session.html') || sender.tab) {
+      port.disconnect();
+      return;
+    }
+    automatic.observeDecision(port);
+  });
   api.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id === api.runtime.id && message?.type === 'hosted_application_navigation') {
       respond(session.markNavigation(message, sender));

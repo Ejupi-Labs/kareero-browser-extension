@@ -96,12 +96,55 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
   const permission = session => api.permissions.contains({ origins: [session.offer.origin + '/*'] });
   const waitingState = session => session.offer.purpose === 'application_form' ? 'waiting_for_form' : 'waiting_for_read';
 
+  function closeDecisionObserver(session) {
+    const observer = session.decisionObserver;
+    if (!observer) return;
+    session.decisionObserver = null;
+    clearTimeout(observer.timer);
+    try { observer.port.disconnect(); } catch { /* Already closed. */ }
+  }
+
+  function awaitsDecision(session) {
+    return session && valid(session) && session.phase === 'permission'
+      && session.decision === 'permission_pending' && !session.approving;
+  }
+
+  function observeDecision(port) {
+    const session = current;
+    if (!awaitsDecision(session) || session.decisionObserver) {
+      port.disconnect();
+      return;
+    }
+    const observer = { port, acknowledged: false };
+    session.decisionObserver = observer;
+    observer.timer = setTimeout(() => {
+      if (session.decisionObserver === observer) closeDecisionObserver(session);
+    }, session.deadline - Date.now());
+    port.onDisconnect.addListener(() => {
+      if (session.decisionObserver !== observer) return;
+      session.decisionObserver = null;
+      clearTimeout(observer.timer);
+    });
+    port.onMessage.addListener(message => {
+      if (session.decisionObserver !== observer) return;
+      if (observer.acknowledged || !awaitsDecision(session) || !exactKeys(message, ['readId', 'origin'])
+          || message.readId !== session.offer.readId || message.origin !== session.offer.origin) {
+        closeDecisionObserver(session);
+        return;
+      }
+      observer.acknowledged = true;
+      try { port.postMessage({ state: 'current', deadline: session.deadline }); }
+      catch { closeDecisionObserver(session); }
+    });
+  }
+
   function end() {
     generation++;
     const session = current;
     current = null;
     if (!session) return;
     clearTimeout(session.timer);
+    closeDecisionObserver(session);
     session.resolve({ state: 'unavailable' });
     try { session.port.disconnect(); } catch { /* Already closed. */ }
   }
@@ -116,9 +159,9 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
 
   async function approve(readId, granted) {
     const session = current;
-    if (!session || !valid(session) || session.phase !== 'permission'
-        || session.decision !== 'permission_pending' || readId !== session.offer.readId || session.approving) return { state: 'unavailable' };
+    if (!awaitsDecision(session) || readId !== session.offer.readId) return { state: 'unavailable' };
     session.approving = true;
+    closeDecisionObserver(session);
     try {
       const allowed = granted && await permission(session);
       if (!valid(session)) return { state: 'unavailable' };
@@ -276,5 +319,5 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
     return { state: session && valid(session) ? session.decision ?? 'none' : 'none' };
   }
 
-  return { start, approve, end, recovery, isOpen: () => starting || current !== null };
+  return { start, approve, end, recovery, observeDecision, isOpen: () => starting || current !== null };
 }
