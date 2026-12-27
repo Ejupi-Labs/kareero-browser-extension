@@ -191,7 +191,7 @@ class NativePromptControls(unittest.TestCase):
     def test_first_native_boundary_is_a_closed_refusal_without_extra_reads(self):
         cases = {
             'wrong-type': 'children', 'wrong-reference': 'children', 'app-no-window': 'empty-window',
-            'window-limit': 'tree-limit', 'dupe-child': 'node-repeat', 'second-dialog': 'node-repeat',
+            'window-limit': 'tree-limit',
             'different-child-owner': 'node-owner', 'changed-children': 'node-changed',
             'unverified-window': 'window-hidden', 'unexpected-role': 'node-role',
             'invalid-role': 'node-invalid', 'unknown-role': 'node-unknown',
@@ -200,7 +200,8 @@ class NativePromptControls(unittest.TestCase):
             'wrong-name': 'dialog-other', 'wrong-site': 'dialog-other',
             'nested-dialog': 'dialog-nested', 'another-dialog': 'dialog-count',
         }
-        self.assertEqual(set(cases.values()), set(browser.TREE_REFUSALS))
+        self.assertEqual(set(cases.values()), set(browser.TREE_REFUSALS) -
+                         {'node-repeat', *browser.REPEATED_REFERENCES})
         self.assertEqual(browser.PROMPT_REPLY_LIMIT, 16)
         for mutation, outcome in cases.items():
             with self.subTest(mutation=mutation):
@@ -213,6 +214,33 @@ class NativePromptControls(unittest.TestCase):
                     self.assertFalse(any(ref[0] == ':1.8' for ref, method in fixture.calls))
                 if mutation in ('invalid-role', 'unknown-role', 'unexpected-role'):
                     self.assertNotIn((fixture.window, 'GetState'), fixture.calls)
+
+    def test_repeated_references_keep_the_first_refusal_without_rereading_roles(self):
+        cases = {
+            'dupe-root': ('root-duplicate', 'window', 0),
+            'dupe-child': ('child-duplicate', 'web', 0),
+            'dupe-reread': ('reread-repeat', 'web', 1),
+            'app-return': ('app-return', 'app', 1),
+            'dupe-app-return': ('app-return', 'app', 1),
+            'second-dialog': ('ancestor-cycle', 'dialog', 1),
+            'ancestor-window': ('ancestor-cycle', 'window', 1),
+            'shared-opaque': ('shared-opaque', 'web', 1),
+            'shared-window': ('shared-window', 'window', 1),
+            'shared-dialog': ('shared-dialog', 'dialog', 1),
+            'shared-control': ('shared-control', 'allow', 1),
+            'shared-other': ('shared-other', 'other', 1),
+            'dupe-foreign': ('node-owner', 'web', 0),
+        }
+        self.assertLessEqual(set(browser.REPEATED_REFERENCES), {case[0] for case in cases.values()})
+        for mutation, (outcome, name, role_reads) in cases.items():
+            with self.subTest(mutation=mutation):
+                fixture = DirectPromptFixture(prompt=True, mutation=mutation)
+                self.assertEqual(fixture.run(), outcome)
+                self.assertEqual(fixture.calls.count((getattr(fixture, name), 'GetRole')), role_reads)
+                self.assertEqual(fixture.calls.count((fixture.root, 'GetChildren')), 1)
+                self.assertFalse(any(ref[0] == ':1.8' for ref, _ in fixture.calls))
+                self.assertEqual(browser.PROMPT_REPLIES[(outcome + '\n').encode('ascii')], outcome)
+                self.assertLessEqual(len(outcome), 15)
 
     def test_existing_unrelated_dialog_does_not_make_the_toolbar_clear(self):
         fixture = DirectPromptFixture(mutation='existing-dialog')
@@ -260,6 +288,8 @@ class NativePromptControls(unittest.TestCase):
             *(([state], 1, 'prompt-before-' + state, False) for state in ('present', *browser.PROMPT_FAILURES)),
             (['absent', 'absent'], 2, 'prompt-after-missing', False),
             (['absent', 'tree'], 2, 'prompt-after-unverified', False),
+            *((['absent', state], 2, 'prompt-after-unverified', False)
+              for state in browser.REPEATED_REFERENCES),
             (['absent', 'absent', 'owner', 'present'], 3, 'prompt-after-unverified', False),
             (['absent', 'present', 'present', 'tree', 'absent'], 4, 'refusal-unverified', True),
         ):
@@ -490,6 +520,7 @@ class DirectPromptFixture:
     allow = (':1.7', '/org/a11y/atspi/accessible/5')
     deny = (':1.7', '/org/a11y/atspi/accessible/6')
     other = (':1.7', '/org/a11y/atspi/accessible/7')
+    branch = (':1.7', '/org/a11y/atspi/accessible/8')
 
     def __init__(self, *, prompt=False, mutation=None):
         self.prompt, self.mutation = prompt, mutation
@@ -551,7 +582,15 @@ class DirectPromptFixture:
                 return []
             if self.mutation == 'window-limit':
                 return [self.window] * 17
+            if self.mutation == 'dupe-root':
+                return [self.window, self.window]
+            if self.mutation == 'shared-window':
+                return [self.window, self.branch]
             return [self.window]
+        if ref == self.branch:
+            repeated = {'shared-opaque': self.web, 'shared-window': self.window, 'shared-dialog': self.dialog,
+                        'shared-control': self.allow, 'shared-other': self.other, 'ancestor-window': self.window}
+            return [repeated[self.mutation]]
         if ref == self.other:
             return []
         if ref == self.window:
@@ -561,6 +600,16 @@ class DirectPromptFixture:
                 return [(':1.8', self.web[1])]
             if self.mutation == 'dupe-child':
                 return [self.web, self.web]
+            if self.mutation == 'dupe-foreign':
+                return [(':1.8', self.web[1])] * 2
+            if self.mutation == 'app-return':
+                return [self.app]
+            if self.mutation == 'dupe-app-return':
+                return [self.app, self.app]
+            if self.mutation == 'dupe-reread' and self.calls.count((ref, 'GetChildren')) > 1:
+                return [self.web, self.web]
+            if self.mutation in ('shared-opaque', 'shared-dialog', 'shared-control', 'shared-other', 'ancestor-window'):
+                return [self.web, self.other, self.dialog, self.branch]
             if self.mutation == 'changed-children' and self.calls.count((ref, 'GetChildren')) > 1:
                 return [self.embedded, self.web, self.dialog]
             bubbles = [self.other] if self.mutation in ('existing-dialog', 'another-dialog') else []
@@ -610,7 +659,9 @@ class DirectPromptFixture:
             return Variant('(as)' if self.mutation == 'wrong-type' and ref == self.window else answer, (value,))
         roles = {self.app: 'APPLICATION', self.window: 'FRAME', self.web: 'DOCUMENT_WEB',
                  self.embedded: 'EMBEDDED', self.dialog: 'DIALOG', self.allow: 'PUSH_BUTTON', self.deny: 'PUSH_BUTTON'}
-        roles[self.other] = 'DIALOG'
+        roles[self.other] = 'PANEL' if self.mutation in (
+            'shared-opaque', 'shared-dialog', 'shared-control', 'shared-other', 'ancestor-window') else 'DIALOG'
+        roles[self.branch] = 'PANEL'
         if self.mutation in ('unknown-role', 'invalid-role'):
             roles[self.window] = self.mutation.split('-')[0].upper()
         if method == 'GetRole':

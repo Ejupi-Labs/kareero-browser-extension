@@ -190,6 +190,10 @@ class ReceiptTests(unittest.TestCase):
                  "prompt-before-bus", "prompt-before-registry",
                  "prompt-before-children", "prompt-before-empty-window", "prompt-before-tree-limit",
                  "prompt-before-node-repeat", "prompt-before-node-changed", "prompt-before-node-owner",
+                 "prompt-before-root-duplicate", "prompt-before-child-duplicate", "prompt-before-reread-repeat",
+                 "prompt-before-app-return", "prompt-before-ancestor-cycle", "prompt-before-shared-opaque",
+                 "prompt-before-shared-window", "prompt-before-shared-dialog", "prompt-before-shared-control",
+                 "prompt-before-shared-other",
                  "prompt-before-node-role", "prompt-before-node-invalid", "prompt-before-node-unknown",
                  "prompt-before-node-state", "prompt-before-node-defunct", "prompt-before-window-hidden",
                  "prompt-before-dialog-data", "prompt-before-dialog-nested", "prompt-before-dialog-count",
@@ -216,7 +220,9 @@ class ReceiptTests(unittest.TestCase):
                             review.validate_stages("reader", "changed", report | {"stages": offered + tail})
             for stop in ("prompt-before-unknown", "prompt-before-node", "prompt-before-node-repea",
                          "prompt-before-dialog", "prompt-before-dialog-data-extra", "prompt-before-empty",
-                         "prompt-after-node-owner", "prompt-after-owner", "refusal-unverified", "recovery-unverified"):
+                         "prompt-before-shared-button", "prompt-before-shared-window-extra",
+                         "prompt-after-shared-opaque", "prompt-after-node-owner", "prompt-after-owner",
+                         "refusal-unverified", "recovery-unverified"):
                 with self.assertRaises(ValueError):
                     review.validate_stages("reader", "changed", report | {"stages": [*offered, stop]})
 

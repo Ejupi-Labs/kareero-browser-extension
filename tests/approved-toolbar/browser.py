@@ -45,7 +45,10 @@ INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
-TREE_REFUSALS = ('children', 'empty-window', 'tree-limit', 'node-repeat', 'node-changed', 'node-owner',
+REPEATED_REFERENCES = ('root-duplicate', 'child-duplicate', 'reread-repeat', 'app-return', 'ancestor-cycle',
+                       'shared-opaque', 'shared-window', 'shared-dialog', 'shared-control', 'shared-other')
+TREE_REFUSALS = ('children', 'empty-window', 'tree-limit', 'node-repeat', *REPEATED_REFERENCES,
+                 'node-changed', 'node-owner',
                  'node-role', 'node-invalid', 'node-unknown', 'node-state', 'node-defunct', 'window-hidden',
                  'dialog-data', 'dialog-nested', 'dialog-count', 'dialog-other')
 PROMPT_RESULTS = ('present', 'absent', 'binding', 'support', 'owner', 'owner-empty', 'owner-excessive',
@@ -2090,7 +2093,7 @@ class PromptBus:
                        and len(path) <= 180, reason)
         return self.call(destination, path, interface, method, parameters, answer, reason, inner=inner)
 
-    def children(self, reference, maximum, *, reason='children'):
+    def children(self, reference, maximum, *, reason='children', app=None, duplicate='node-repeat'):
         value = self.accessible(reference, 'GetChildren', '(a(so))', reason=reason)
         sample_require(type(value) is list, reason)
         sample_require(len(value) <= maximum, 'owner-excessive' if reason == 'owner' else 'tree-limit')
@@ -2100,7 +2103,16 @@ class PromptBus:
                            and UNIQUE_NAME.fullmatch(item[0]) is not None and OBJECT_PATH.fullmatch(item[1]) is not None
                            and len(item[1]) <= 180, reason)
             result.append(item)
-        sample_require(len(set(result)) == len(result), 'owner-duplicate' if reason == 'owner' else 'node-repeat')
+        if len(set(result)) != len(result):
+            if reason == 'owner':
+                raise PromptSampleFailure('owner-duplicate')
+            seen = set()
+            for item in result:
+                if item in seen:
+                    if app is not None:
+                        require_native_child(item, app)
+                    raise PromptSampleFailure(duplicate)
+                seen.add(item)
         return tuple(result)
 
 
@@ -2112,9 +2124,23 @@ def private_accessibility_address(session, address):
     return owner
 
 
+def require_native_child(reference, app):
+    sample_require(reference[0] == app[0], 'node-owner')
+    sample_require(reference != app, 'app-return')
+
+
 def scan_native_prompt(bus, atspi, app):
     states, roles = atspi.StateType, atspi.Role
-    dialogs, child_lists, visited = [], [], set()
+    dialogs, child_lists = [], []
+    active, completed = set(), {}
+    opaque_roles = (roles.DOCUMENT_WEB, roles.EMBEDDED)
+    window_roles = (roles.FRAME, roles.WINDOW)
+    dialog_roles = (roles.DIALOG, roles.ALERT)
+    control_roles = tuple(getattr(roles, name, None) for name in (
+        'PUSH_BUTTON', 'TOGGLE_BUTTON', 'CHECK_BOX', 'RADIO_BUTTON', 'COMBO_BOX',
+        'MENU_ITEM', 'CHECK_MENU_ITEM', 'RADIO_MENU_ITEM', 'SLIDER', 'SPIN_BUTTON',
+        'ENTRY', 'PASSWORD_TEXT', 'LINK',
+    ))
     shown_window = False
 
     def native_state(reference):
@@ -2135,18 +2161,21 @@ def scan_native_prompt(bus, atspi, app):
 
     def visit(reference, depth, ancestors_shown=True, dialog=None):
         nonlocal shown_window
-        sample_require(len(visited) < 480 and depth <= 24, 'tree-limit')
-        sample_require(reference not in visited, 'node-repeat')
-        sample_require(reference[0] == app[0], 'node-owner')
-        visited.add(reference)
+        sample_require(len(active) + len(completed) < 480 and depth <= 24, 'tree-limit')
+        require_native_child(reference, app)
+        sample_require(reference not in active, 'ancestor-cycle')
+        if reference in completed:
+            raise PromptSampleFailure(completed[reference])
         role, has = native_role(reference), native_state(reference)
         sample_require(not has(states.DEFUNCT), 'node-defunct')
-        if role in (roles.DOCUMENT_WEB, roles.EMBEDDED):
+        if role in opaque_roles:
+            completed[reference] = 'shared-opaque'
             return
+        active.add(reference)
         shown = ancestors_shown and has(states.VISIBLE) and has(states.SHOWING)
-        if shown and role in (roles.FRAME, roles.WINDOW):
+        if shown and role in window_roles:
             shown_window = True
-        if shown and role in (roles.DIALOG, roles.ALERT):
+        if shown and role in dialog_roles:
             sample_require(dialog is None, 'dialog-nested')
             dialog = {'buttons': [], 'text': []}
             dialogs.append(dialog)
@@ -2172,20 +2201,30 @@ def scan_native_prompt(bus, atspi, app):
                                               reason='dialog-data')
                         sample_require(type(text) is str and len(text) == length, 'dialog-data')
                         dialog['text'].append(text)
-        children = bus.children(reference, 100)
+        children = bus.children(reference, 100, app=app, duplicate='child-duplicate')
         child_lists.append((reference, children, 100))
         for child in children:
             visit(child, depth + 1, shown, dialog)
+        active.remove(reference)
+        if role in window_roles:
+            completed[reference] = 'shared-window'
+        elif role in dialog_roles:
+            completed[reference] = 'shared-dialog'
+        elif role in control_roles:
+            completed[reference] = 'shared-control'
+        else:
+            completed[reference] = 'shared-other'
 
     sample_require(native_role(app) == roles.APPLICATION, 'node-role')
     sample_require(not native_state(app)(states.DEFUNCT), 'node-defunct')
-    children = bus.children(app, 16)
+    children = bus.children(app, 16, app=app, duplicate='root-duplicate')
     sample_require(bool(children), 'empty-window')
     child_lists.append((app, children, 16))
     for child in children:
         visit(child, 0)
     for reference, expected, maximum in child_lists:
-        sample_require(bus.children(reference, maximum) == expected, 'node-changed')
+        current = bus.children(reference, maximum, app=app, duplicate='reread-repeat')
+        sample_require(current == expected, 'node-changed')
     sample_require(shown_window, 'window-hidden')
     if not dialogs:
         return 'absent'
