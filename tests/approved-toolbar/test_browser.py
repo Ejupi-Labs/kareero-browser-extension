@@ -96,3 +96,109 @@ class BrowserTests(unittest.TestCase):
         with self.assertRaisesRegex(browser.BrowserFailure, '^browser-retirement$'):
             with browser.boundary('protocol'), browser.boundary('browser-retirement'):
                 raise OSError('untrusted process result')
+
+
+class StartupBoundaryTests(unittest.TestCase):
+    def test_namespace_outcomes_are_closed_and_bounded(self):
+        from unittest.mock import patch
+        for status, expected in ((0, None), (10 << 8, 'namespace-denied'),
+                                 (11 << 8, 'namespace-unavailable'), (12 << 8, 'namespace-probe'),
+                                 (9, 'namespace-probe')):
+            with self.subTest(status=status), patch.object(browser.ctypes, 'CDLL'), \
+                 patch.object(browser.os, 'fork', return_value=123), \
+                 patch.object(browser.os, 'waitpid', return_value=(123, status)) as wait:
+                if expected:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
+                        browser.namespace_probe()
+                else:
+                    browser.namespace_probe()
+                wait.assert_called_once_with(123, browser.os.WNOHANG)
+        with patch.object(browser.ctypes, 'CDLL'), patch.object(browser.os, 'fork', return_value=123), \
+             patch.object(browser.os, 'waitpid', side_effect=[(0, 0), (123, 9)]) as wait, \
+             patch.object(browser.os, 'kill') as kill, \
+             patch.object(browser.time, 'monotonic', side_effect=[0, 4]):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^namespace-probe$'):
+                browser.namespace_probe()
+            kill.assert_called_once_with(123, browser.signal.SIGKILL)
+            self.assertEqual(wait.call_count, 2)
+
+    def test_resources_are_checked_by_closed_group_before_launch(self):
+        import stat
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        bad_paths = {
+            'resource-browser': '/tools/chrome-linux64/chrome',
+            'resource-helper': '/tools/chrome-linux64/chrome_crashpad_handler',
+            'resource-packs': '/tools/chrome-linux64/resources.pak',
+            'resource-locale': '/tools/chrome-linux64/locales/en-US.pak',
+            'resource-libraries': '/tools/chrome-linux64/libEGL.so',
+            'resource-visit': '/visit/extension/manifest.json',
+        }
+        def details(path, *, missing=None):
+            if str(path) == missing:
+                raise OSError('private synthetic path')
+            directory = str(path) in ('/visit/profile', '/visit/state', '/visit/home', '/visit/run', '/visit/result')
+            return SimpleNamespace(st_mode=(stat.S_IFDIR | 0o700 if directory else stat.S_IFREG | 0o755),
+                                   st_nlink=1, st_size=3, st_uid=61002)
+        for label, missing in bad_paths.items():
+            with self.subTest(label=label), \
+                 patch.object(Path, 'lstat', autospec=True, side_effect=lambda path: details(path, missing=missing)), \
+                 patch.object(browser.os, 'access', return_value=True), patch.object(browser.os, 'geteuid', return_value=61002):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + label + '$'):
+                    browser.launch_resources()
+        with patch.object(Path, 'lstat', autospec=True, side_effect=details), \
+             patch.object(browser.os, 'access', return_value=True), patch.object(browser.os, 'geteuid', return_value=61002):
+            browser.launch_resources()
+
+    def test_early_exit_is_observed_without_reaping(self):
+        from unittest.mock import patch
+        with patch.object(browser.os, 'waitid', return_value=None) as wait:
+            browser.process_alive(42)
+            wait.assert_called_once_with(browser.os.P_PID, 42,
+                browser.os.WEXITED | browser.os.WNOHANG | browser.os.WNOWAIT)
+        with patch.object(browser.os, 'waitid', return_value=object()):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^process-exit$'):
+                browser.process_alive(42)
+
+    def test_first_response_version_discovery_and_inventory_are_distinct(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        for failure, expected in (('first', 'first-response'), ('exit', 'process-exit'),
+                                  ('version', 'browser-version'), ('discovery', 'target-discovery'),
+                                  ('inventory', 'initial-inventory')):
+            with self.subTest(failure=failure):
+                client = Mock()
+                def request(method, *args, **kwargs):
+                    if method == 'Browser.getVersion':
+                        if failure == 'first':
+                            raise OSError('private reply')
+                        return {'product': 'wrong' if failure == 'version' else 'Chrome/159.0.8154.112'}
+                    if failure == 'discovery':
+                        raise OSError('private discovery')
+                    return {}
+                client.request.side_effect = request
+                toolbar = SimpleNamespace(client=client, targets=object(), pid=42,
+                                          live_targets=Mock(side_effect=browser.BrowserFailure('private')
+                                                            if failure == 'inventory' else None,
+                                                            return_value={}))
+                alive = browser.BrowserFailure('process-exit') if failure == 'exit' else None
+                with patch.object(browser, 'process_alive', side_effect=alive), \
+                     self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
+                    browser.journey(toolbar, Mock(), Mock())
+                if failure in ('first', 'exit', 'version'):
+                    self.assertFalse(any(call.args[0] == 'Target.setDiscoverTargets' for call in client.request.call_args_list))
+
+    def test_pipe_and_spawn_failures_are_distinct_and_spawn_never_follows_bad_pipe(self):
+        from unittest.mock import patch
+        with patch.object(browser.os, 'pipe2', side_effect=OSError('private pipe')), \
+             patch.object(browser.os, 'posix_spawn') as spawn:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^pipe-setup$'):
+                browser.launch({}, object(), 10)
+            spawn.assert_not_called()
+        with patch.object(browser.os, 'pipe2', side_effect=[(3, 4), (5, 6)]), \
+             patch.object(browser.fcntl, 'fcntl', side_effect=[10, 11, 12, 13]), \
+             patch.object(browser.os, 'close'), patch.object(browser.os, 'listdir', return_value=[]), \
+             patch.object(browser.os, 'posix_spawn', side_effect=OSError('private spawn')) as spawn:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^process-spawn$'):
+                browser.launch({}, object(), 10)
+            spawn.assert_called_once()

@@ -3,6 +3,8 @@
 import base64
 import binascii
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import json
 import math
@@ -47,7 +49,11 @@ STAGES = ('browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dism
 
 
 FAILURE_STAGES = ('admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
-                  'focus', 'screenshot', 'negative-prompt', 'protocol', 'browser-retirement')
+                  'focus', 'screenshot', 'negative-prompt', 'protocol', 'browser-retirement',
+                  'resource-browser', 'resource-helper', 'resource-packs', 'resource-locale',
+                  'resource-libraries', 'resource-visit', 'namespace-denied', 'namespace-unavailable',
+                  'namespace-probe', 'pipe-setup', 'process-spawn', 'process-exit', 'first-response',
+                  'browser-version', 'target-discovery', 'initial-inventory')
 
 
 class BrowserFailure(Exception):
@@ -227,6 +233,86 @@ def isolated_env():
             'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 
 
+def launch_resources():
+    groups = (
+        ('resource-browser', ('/tools/chrome-linux64/chrome',), True),
+        ('resource-helper', ('/tools/chrome-linux64/chrome_crashpad_handler',), True),
+        ('resource-packs', ('/tools/chrome-linux64/chrome_100_percent.pak',
+                            '/tools/chrome-linux64/chrome_200_percent.pak',
+                            '/tools/chrome-linux64/resources.pak', '/tools/chrome-linux64/icudtl.dat',
+                            '/tools/chrome-linux64/v8_context_snapshot.bin'), False),
+        ('resource-locale', ('/tools/chrome-linux64/locales/en-US.pak',), False),
+        ('resource-libraries', ('/tools/chrome-linux64/libEGL.so', '/tools/chrome-linux64/libGLESv2.so',
+                                '/tools/chrome-linux64/libvk_swiftshader.so',
+                                '/tools/chrome-linux64/vk_swiftshader_icd.json',
+                                '/tools/chrome-linux64/libvulkan.so.1'), False),
+        ('resource-visit', ('/visit/extension/manifest.json', '/visit/native/site_offer.py',
+                            '/visit/xauthority'), False),
+    )
+    for label, paths, executable in groups:
+        with boundary(label):
+            for name in paths:
+                path = Path(name)
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= 512 * 1024 * 1024
+                        and os.access(path, os.R_OK | (os.X_OK if executable else 0)))
+    with boundary('resource-visit'):
+        for directory in (PROFILE, STATE, VISIT / 'home', VISIT / 'run', VISIT / 'result'):
+            info = directory.lstat()
+            require(stat.S_ISDIR(info.st_mode) and (directory == VISIT / 'result' or info.st_uid == os.geteuid())
+                    and os.access(directory, os.R_OK | os.W_OK | os.X_OK))
+
+
+def namespace_probe():
+    """One ordinary child creates only a transient, unmapped user namespace."""
+    with boundary('namespace-probe'):
+        libc = ctypes.CDLL(None, use_errno=True)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                result = libc.unshare(0x10000000)  # CLONE_NEWUSER, no mappings or further operation.
+                code = 0 if result == 0 else (10 if ctypes.get_errno() in (errno.EPERM, errno.EACCES)
+                                              else 11 if ctypes.get_errno() in (errno.ENOSYS, errno.EINVAL) else 12)
+            except BaseException:
+                code = 12
+            os._exit(code)
+        deadline = time.monotonic() + 3
+        reaped = False
+        try:
+            while True:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited == pid:
+                    reaped = True
+                    break
+                if time.monotonic() >= deadline:
+                    raise BrowserFailure('namespace-probe')
+                time.sleep(.025)
+        finally:
+            if not reaped:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+        require(os.WIFEXITED(status))
+        code = os.WEXITSTATUS(status)
+        if code == 10:
+            raise BrowserFailure('namespace-denied')
+        if code == 11:
+            raise BrowserFailure('namespace-unavailable')
+        require(code == 0)
+
+
+def process_alive(pid):
+    # WNOWAIT preserves the exit status for retire(), including on an early exit.
+    result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if result is not None:
+        raise BrowserFailure('process-exit')
+
+
 def launch(environment, targets, deadline):
     descriptors = []
     pid = None
@@ -245,32 +331,36 @@ def launch(environment, targets, deadline):
                 os.close(descriptor)
 
     try:
-        inbound, command = pipe()
-        reply, outbound = pipe()
+        with boundary('pipe-setup'):
+            inbound, command = pipe()
+            reply, outbound = pipe()
         flags = ('--remote-debugging-pipe', '--user-data-dir=/visit/profile',
                  '--load-extension=/visit/extension', '--disable-extensions-except=/visit/extension',
                  '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
                  '--disable-component-update', '--disable-sync', '--disable-default-apps',
                  '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,700', 'about:blank')
-        actions = [(os.POSIX_SPAWN_OPEN, fd, '/dev/null', mode, 0)
-                   for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
-        actions += [(os.POSIX_SPAWN_DUP2, inbound, 3), (os.POSIX_SPAWN_DUP2, outbound, 4)]
-        if hasattr(os, 'POSIX_SPAWN_CLOSEFROM'):
-            actions.append((os.POSIX_SPAWN_CLOSEFROM, 5))
-        else:
-            opened = [int(name) for name in os.listdir('/proc/self/fd') if name.isdecimal()]
-            require(len(opened) <= 512)
-            for fd in opened:
-                if fd < 5:
-                    continue
-                try:
-                    inherited = os.get_inheritable(fd)
-                except OSError:
-                    continue  # The completed listing can include its own retired descriptor.
-                if inherited:
-                    actions.append((os.POSIX_SPAWN_CLOSE, fd))
-        pid = os.posix_spawn(CHROME, (CHROME, *flags), environment, file_actions=actions, setsid=True)
-        client = Pipe(reply, command, deadline, targets)
+        with boundary('pipe-setup'):
+            actions = [(os.POSIX_SPAWN_OPEN, fd, '/dev/null', mode, 0)
+                       for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
+            actions += [(os.POSIX_SPAWN_DUP2, inbound, 3), (os.POSIX_SPAWN_DUP2, outbound, 4)]
+            if hasattr(os, 'POSIX_SPAWN_CLOSEFROM'):
+                actions.append((os.POSIX_SPAWN_CLOSEFROM, 5))
+            else:
+                opened = [int(name) for name in os.listdir('/proc/self/fd') if name.isdecimal()]
+                require(len(opened) <= 512)
+                for fd in opened:
+                    if fd < 5:
+                        continue
+                    try:
+                        inherited = os.get_inheritable(fd)
+                    except OSError:
+                        continue  # The completed listing can include its own retired descriptor.
+                    if inherited:
+                        actions.append((os.POSIX_SPAWN_CLOSE, fd))
+        with boundary('process-spawn'):
+            pid = os.posix_spawn(CHROME, (CHROME, *flags), environment, file_actions=actions, setsid=True)
+        with boundary('pipe-setup'):
+            client = Pipe(reply, command, deadline, targets)
         descriptors.remove(reply)
         descriptors.remove(command)
         return pid, client
@@ -777,6 +867,8 @@ def visit(package, revision, capture, stage):
         require(PROFILE.resolve(strict=True) == PROFILE and PROFILE.is_dir()
                 and PROFILE.stat().st_uid == os.geteuid()
                 and {entry.name for entry in PROFILE.iterdir()} == {'NativeMessagingHosts'})
+    launch_resources()
+    namespace_probe()
     targets = Targets(package)
     deadline = time.monotonic() + 85
     with boundary('startup'):
@@ -796,10 +888,19 @@ def visit(package, revision, capture, stage):
 
 def journey(toolbar, capture, stage):
     client, targets = toolbar.client, toolbar.targets
-    with boundary('startup'):
-        version = client.request('Browser.getVersion', timeout=8)
+    with boundary('first-response'):
+        process_alive(toolbar.pid)
+        try:
+            version = client.request('Browser.getVersion', timeout=8)
+        except Exception:
+            process_alive(toolbar.pid)
+            raise
+        process_alive(toolbar.pid)
+    with boundary('browser-version'):
         require(version.get('product') == 'Chrome/159.0.8154.112')
+    with boundary('target-discovery'):
         client.request('Target.setDiscoverTargets', {'discover': True})
+    with boundary('initial-inventory'):
         require('popup' not in toolbar.live_targets(popup_allowed=False))
     with boundary('sandbox'):
         require(wait_for(lambda: sandboxed_renderers(client), client.deadline, 5))
