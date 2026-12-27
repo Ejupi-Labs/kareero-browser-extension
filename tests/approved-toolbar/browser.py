@@ -72,6 +72,11 @@ EARLY_EXITS = tuple(stage for stage in FAILURE_STAGES
                     or stage.startswith(('first-response-', 'process-exit-')))
 FAILURE_STAGES += tuple(f'{stage}-{condition}' for stage in EARLY_EXITS for condition in EARLY_OUTPUT.values())
 
+STARTUP_SECONDS = 5
+FAILURE_STAGES += ('startup-blank-missing', 'startup-target-rejected', 'startup-process-inventory',
+                   'startup-no-renderers', 'startup-renderers-changing', 'startup-renderer-status',
+                   'startup-sandbox-flags', 'startup-deadline')
+
 
 class BrowserFailure(Exception):
     """The driver can expose only a fixed failure category."""
@@ -148,6 +153,10 @@ class Targets:
         self.blank = None
         self.accepted_popup = False
         self.invalid = False
+        self.startup_active = False
+        self.startup_worker = None
+        self.startup_identities = {}
+        self.startup_destroyed = set()
 
     def kind(self, target):
         identifier, url, kind = (target.get(key) for key in ('targetId', 'url', 'type'))
@@ -166,12 +175,48 @@ class Targets:
         if method in ('Target.targetCreated', 'Target.targetInfoChanged'):
             try:
                 require(type(params.get('targetInfo')) is dict)
-                kind = self.kind(params['targetInfo'])
+                target = params['targetInfo']
+                kind = self.kind(target)
                 require(kind != 'popup' or self.accepted_popup)
+                if self.startup_active:
+                    self.remember_startup_target(kind, target['targetId'])
             except BrowserFailure:
                 self.invalid = True
-        if method == 'Target.targetDestroyed' and params.get('targetId') == self.blank:
-            self.invalid = True
+        if method == 'Target.targetDestroyed':
+            identifier = params.get('targetId')
+            if identifier == self.blank:
+                self.invalid = True
+            if self.startup_active:
+                if (type(identifier) is not str or identifier not in self.startup_identities
+                        or identifier in self.startup_destroyed):
+                    self.invalid = True
+                else:
+                    self.startup_destroyed.add(identifier)
+                    if identifier == self.startup_worker:
+                        self.startup_worker = None
+
+    def remember_startup_target(self, kind, identifier):
+        require(kind in ('blank', 'worker') and identifier not in self.startup_destroyed
+                and self.startup_identities.get(identifier, kind) == kind)
+        if kind == 'worker':
+            require(self.startup_worker in (None, identifier))
+            self.startup_worker = identifier
+        self.startup_identities[identifier] = kind
+
+    def startup_inventory(self, targets):
+        require(self.startup_active and not self.invalid and type(targets) is list and len(targets) <= 2)
+        seen = {}
+        for target in targets:
+            require(type(target) is dict)
+            kind = self.kind(target)
+            identifier = target['targetId']
+            require(kind not in seen and identifier not in seen.values())
+            self.remember_startup_target(kind, identifier)
+            seen[kind] = identifier
+        require(self.blank is None or 'blank' in seen)
+        # A missing worker is not a destruction event. Do not silently
+        # substitute another worker identity during this startup proof.
+        return seen
 
     def verify(self, targets, *, popup_allowed):
         require(not self.invalid and type(targets) is list and 1 <= len(targets) <= 3)
@@ -224,7 +269,7 @@ class Pipe:
         del self.buffer[:end + 1]
         return result
 
-    def request(self, method, params=None, *, session=None, timeout=4):
+    def request(self, method, params=None, *, session=None, timeout=4, absolute=None):
         self.number += 1
         payload = {'id': self.number, 'method': method, 'params': params or {}}
         if session is not None:
@@ -232,13 +277,19 @@ class Pipe:
         packet = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode() + b'\0'
         require(len(packet) <= 32768)
         deadline = time.monotonic() + timeout
+        if absolute is not None:
+            deadline = min(deadline, absolute)
         while packet:
             self.transfer(self.writer, True, deadline)
             written = os.write(self.writer, packet)
             require(written > 0)
             packet = packet[written:]
         while True:
+            if absolute is not None and time.monotonic() >= deadline:
+                raise ReplyFailure('timeout')
             frame = self.message(deadline)
+            if absolute is not None and time.monotonic() >= deadline:
+                raise ReplyFailure('timeout')
             if 'id' in frame:
                 try:
                     result = read_reply(frame, self.number, session)
@@ -251,6 +302,8 @@ class Pipe:
             if type(frame.get('method')) is not str or type(frame.get('params', {})) is not dict:
                 raise ReplyFailure('malformed')
             self.targets.event(frame['method'], frame.get('params', {}))
+            if self.targets.startup_active:
+                require(not self.targets.invalid)
 
     def close_diagnostics(self):
         fd = self.diagnostics
@@ -899,22 +952,190 @@ class Toolbar:
                         self.client.deadline, span)
 
 
-def sandboxed_renderers(client):
-    response = client.request('SystemInfo.getProcessInfo')
-    processes = response.get('processInfo')
-    require(type(processes) is list and 0 < len(processes) <= 48)
-    renderers = [item['id'] for item in processes if item.get('type') == 'renderer']
-    if not renderers:
-        return False
-    for pid in renderers:
-        require(type(pid) is int and pid > 1)
+def startup_time(deadline):
+    if time.monotonic() >= deadline:
+        raise BrowserFailure('startup-deadline')
+
+
+def startup_request(client, method, deadline):
+    startup_time(deadline)
+    try:
+        value = client.request(method, timeout=STARTUP_SECONDS, absolute=deadline)
+    except ReplyFailure as failure:
+        if failure.kind == 'timeout':
+            raise BrowserFailure('startup-deadline') from None
+        raise
+    startup_time(deadline)
+    return value
+
+
+def initial_targets(client, targets, deadline):
+    with boundary('initial-inventory'):
         try:
-            status = Path(f'/proc/{pid}/status').read_text(encoding='ascii')
-        except FileNotFoundError:
-            return False
-        require(re.search(r'^Seccomp:\s+2$', status, re.MULTILINE)
-                and re.search(r'^NoNewPrivs:\s+1$', status, re.MULTILINE))
-    return True
+            response = startup_request(client, 'Target.getTargets', deadline)
+        except BrowserFailure as failure:
+            if targets.invalid or isinstance(failure, ReplyFailure):
+                raise BrowserFailure('startup-target-rejected') from None
+            raise
+        with boundary('startup-target-rejected'):
+            require(type(response) is dict and set(response) == {'targetInfos'})
+            return targets.startup_inventory(response['targetInfos'])
+
+
+PROCESS_TYPES = frozenset(('browser', 'renderer', 'gpu', 'utility', 'zygote', 'sandbox helper',
+                           'plugin', 'broker', 'other'))
+# Chromium labels utility children with the exact Mojo interface in the
+# process inventory. These fixed non-renderer services never count as proof.
+SERVICE_TYPES = frozenset(('network.mojom.NetworkService', 'storage.mojom.StorageService',
+                           'audio.mojom.AudioService', 'data_decoder.mojom.DataDecoderService'))
+MAX_PID = (1 << 31) - 1
+STATUS_FIELDS = frozenset((b'Pid', b'Tgid', b'Uid', b'Seccomp', b'NoNewPrivs'))
+PROCESS_STATES = frozenset(bytes((state,)) for state in b'RSDZTtXxKWPI')
+
+
+def process_inventory(client, deadline):
+    with boundary('startup-process-inventory'):
+        response = startup_request(client, 'SystemInfo.getProcessInfo', deadline)
+        require(type(response) is dict and set(response) == {'processInfo'})
+        processes = response['processInfo']
+        require(type(processes) is list and len(processes) <= 48)
+        seen, renderers = set(), []
+        for item in processes:
+            require(type(item) is dict and set(item) == {'id', 'type', 'cpuTime'})
+            pid, kind, cpu = item['id'], item['type'], item['cpuTime']
+            require(type(pid) is int and 1 < pid <= MAX_PID and pid not in seen
+                    and type(kind) is str and (kind.lower() in PROCESS_TYPES or kind in SERVICE_TYPES)
+                    and type(cpu) in (int, float) and 0 <= cpu <= 10**12)
+            seen.add(pid)
+            if kind.lower() == 'renderer':
+                renderers.append(pid)
+        return tuple(sorted(renderers))
+
+
+def read_proc(directory, name, maximum, deadline):
+    startup_time(deadline)
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        result = bytearray()
+        while len(result) <= maximum:
+            startup_time(deadline)
+            data = os.read(descriptor, maximum + 1 - len(result))
+            startup_time(deadline)
+            if not data:
+                require(result.endswith(b'\n') and b'\0' not in result)
+                return bytes(result)
+            result.extend(data)
+        raise BrowserFailure('startup-renderer-status')
+    finally:
+        os.close(descriptor)
+
+
+def proc_start(data, pid):
+    prefix = f'{pid} ('.encode('ascii')
+    require(data.startswith(prefix) and data.endswith(b'\n'))
+    end = data.rfind(b') ')
+    require(end > len(prefix))
+    fields = data[end + 2:-1].split()
+    require(len(fields) >= 20 and fields[0] in PROCESS_STATES
+            and re.fullmatch(rb'[1-9][0-9]{0,19}', fields[19]) is not None)
+    start = int(fields[19])
+    require(start < 1 << 64)
+    return start, fields[0] in (b'Z', b'X', b'x')
+
+
+def proc_sandbox(data, pid, uid):
+    found = {}
+    for line in data.splitlines():
+        key, separator, value = line.partition(b':')
+        if key.strip() in STATUS_FIELDS:
+            require(separator and key in STATUS_FIELDS and key not in found)
+            found[key] = value.split()
+    require(found.keys() == STATUS_FIELDS)
+    expected_pid, expected_uid = str(pid).encode(), str(uid).encode()
+    require(found[b'Pid'] == found[b'Tgid'] == [expected_pid] and found[b'Uid'] == [expected_uid] * 4
+            and found[b'Seccomp'] in ([b'0'], [b'1'], [b'2']) and found[b'NoNewPrivs'] in ([b'0'], [b'1']))
+    return found[b'Seccomp'] == [b'2'] and found[b'NoNewPrivs'] == [b'1']
+
+
+def current_proc(path, deadline):
+    startup_time(deadline)
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except (FileNotFoundError, ProcessLookupError):
+        info = None
+    startup_time(deadline)
+    return info
+
+
+def proc_renderer(pid, uid, deadline):
+    path = f'/proc/{pid}'
+    with boundary('startup-renderer-status'):
+        startup_time(deadline)
+        try:
+            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except (FileNotFoundError, ProcessLookupError):
+            startup_time(deadline)
+            return None
+        try:
+            identity = os.fstat(directory)
+            try:
+                first, dead = proc_start(read_proc(directory, 'stat', 4096, deadline), pid)
+                status = read_proc(directory, 'status', 16384, deadline)
+                last, exited = proc_start(read_proc(directory, 'stat', 4096, deadline), pid)
+            except (FileNotFoundError, ProcessLookupError):
+                current = current_proc(path, deadline)
+                if current is None or not os.path.samestat(identity, current):
+                    return None
+                raise BrowserFailure('startup-renderer-status') from None
+            current = current_proc(path, deadline)
+            if current is None or not os.path.samestat(identity, current):
+                return None
+            require(first == last)
+            sandbox = proc_sandbox(status, pid, uid)
+            return None if dead or exited else ((pid, first), sandbox)
+        finally:
+            os.close(directory)
+
+
+def confirm_startup(client, targets):
+    deadline = min(client.deadline, time.monotonic() + STARTUP_SECONDS)
+    uid = os.geteuid()
+    known_sandboxed = set()
+    prior = None
+    pending = 'startup-blank-missing'
+    while time.monotonic() < deadline:
+        inventory = initial_targets(client, targets, deadline)
+        if 'blank' in inventory:
+            pids = process_inventory(client, deadline)
+            renderers = []
+            pending = 'startup-no-renderers' if not pids else 'startup-renderers-changing'
+            for pid in pids:
+                row = proc_renderer(pid, uid, deadline)
+                if row is None:
+                    continue
+                identity, sandbox = row
+                if not sandbox:
+                    if identity in known_sandboxed:
+                        raise BrowserFailure('startup-sandbox-flags')
+                    pending = 'startup-sandbox-flags'
+                else:
+                    known_sandboxed.add(identity)
+                    renderers.append(identity)
+            sample = (inventory, tuple(renderers)) if renderers and len(renderers) == len(pids) else None
+            if sample is not None and sample == prior:
+                final = initial_targets(client, targets, deadline)
+                if final == inventory:
+                    startup_time(deadline)
+                    targets.startup_active = False
+                    return
+                sample = None
+            prior = sample
+        else:
+            prior = None
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(.025, remaining))
+    raise BrowserFailure(pending)
 
 
 def desktop_command(command, environment, client, limit=2):
@@ -1130,12 +1351,15 @@ def journey(toolbar, capture, stage):
     version = first_browser_reply(client, toolbar.pid)
     with boundary('browser-version'):
         require(version.get('product') == 'Chrome/159.0.8154.112')
+    targets.startup_active = True
     with boundary('target-discovery'):
-        client.request('Target.setDiscoverTargets', {'discover': True})
-    with boundary('initial-inventory'):
-        require('popup' not in toolbar.live_targets(popup_allowed=False))
-    with boundary('sandbox'):
-        require(wait_for(lambda: sandboxed_renderers(client), client.deadline, 5))
+        try:
+            client.request('Target.setDiscoverTargets', {'discover': True})
+        except BrowserFailure:
+            if targets.invalid:
+                raise BrowserFailure('startup-target-rejected') from None
+            raise
+    confirm_startup(client, targets)
     with boundary('exact-worker'):
         toolbar.guard_no_grant()
     stage('browser-ready')

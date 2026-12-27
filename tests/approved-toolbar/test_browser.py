@@ -224,14 +224,15 @@ class StartupBoundaryTests(unittest.TestCase):
                         return {'product': 'wrong' if failure == 'version' else 'Chrome/159.0.8154.112'}
                     if failure == 'discovery':
                         raise OSError('private discovery')
+                    if failure == 'inventory' and method == 'Target.getTargets':
+                        raise browser.BrowserFailure('private')
                     return {}
                 client.request.side_effect = request
-                toolbar = SimpleNamespace(client=client, targets=object(), pid=42,
-                                          live_targets=Mock(side_effect=browser.BrowserFailure('private')
-                                                            if failure == 'inventory' else None,
-                                                            return_value={}))
+                client.deadline = 100
+                toolbar = SimpleNamespace(client=client, targets=browser.Targets('full'), pid=42)
                 alive = browser.BrowserFailure('process-exit') if failure == 'exit' else None
                 with patch.object(browser, 'process_alive', side_effect=alive), \
+                     patch.object(browser.time, 'monotonic', return_value=0), \
                      self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
                     browser.journey(toolbar, Mock(), Mock())
                 if failure in ('first', 'exit', 'version'):
@@ -429,3 +430,177 @@ class EarlyDiagnosticTests(unittest.TestCase):
                 read.assert_called_once_with(11)
                 client.close_diagnostics.assert_called_once_with()
                 self.assertEqual(client.request.call_count, int(len(alive) == 2))
+
+
+class StartupSandboxTests(unittest.TestCase):
+    blank = {'targetId': 'blank', 'url': 'about:blank', 'type': 'page'}
+    worker = {'targetId': 'worker', 'url': browser.EXTENSION + 'browser-session.mjs',
+              'type': 'service_worker'}
+
+    def invoke_with(self, targets, processes, status, *, stop=None):
+        from unittest.mock import Mock, patch
+        time = [0]
+        inventory = iter(targets)
+        snapshots = iter(processes)
+        visits = []
+        gate = browser.Targets('full')
+        client = Mock(deadline=90)
+        toolbar = Mock(client=client, targets=gate, pid=42)
+        toolbar.guard_no_grant.side_effect = browser.BrowserFailure('exact-worker')
+
+        def request(method, *args, **kwargs):
+            if method == 'Browser.getVersion':
+                return {'product': 'Chrome/159.0.8154.112'}
+            if method == 'Target.setDiscoverTargets':
+                return {}
+            self.assertEqual(kwargs, {'timeout': 5, 'absolute': 5})
+            visits.append(method)
+            if method == 'Target.getTargets':
+                offered = next(inventory)
+                if callable(offered):
+                    offered = offered(gate)
+                return {'targetInfos': offered}
+            self.assertEqual(method, 'SystemInfo.getProcessInfo')
+            return {'processInfo': next(snapshots)}
+
+        client.request.side_effect = request
+        expected = stop or 'exact-worker'
+        with (patch.object(browser, 'process_alive'),
+              patch.object(browser, 'proc_renderer', side_effect=status) as proof,
+              patch.object(browser.time, 'monotonic', side_effect=lambda: time[0]),
+              patch.object(browser.time, 'sleep', side_effect=lambda delay: time.__setitem__(0, time[0] + delay)),
+              self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$')):
+            browser.journey(toolbar, Mock(), Mock())
+        toolbar.open.assert_not_called()
+        if stop:
+            toolbar.guard_no_grant.assert_not_called()
+        else:
+            toolbar.guard_no_grant.assert_called_once_with()
+            self.assertFalse(gate.startup_active)
+        return visits, proof.call_args_list
+
+    @staticmethod
+    def renderer(pid):
+        return {'id': pid, 'type': 'renderer', 'cpuTime': 0}
+
+    def test_waits_for_blank_then_two_identical_complete_samples_before_any_worker_access(self):
+        blank, worker = self.blank, self.worker
+        renderer = self.renderer(20)
+        visits, proof = self.invoke_with([[], [worker], [blank, worker], [blank, worker], [blank, worker]],
+                                         [[renderer], [renderer]], [((20, 200), True)] * 2)
+        self.assertEqual(visits, ['Target.getTargets'] * 3 + ['SystemInfo.getProcessInfo',
+            'Target.getTargets', 'SystemInfo.getProcessInfo', 'Target.getTargets'])
+        self.assertEqual(len(proof), 2)
+
+    def test_vanished_reused_and_late_renderer_all_restart_complete_sample_count(self):
+        blank = [self.blank]
+        initial, peer = self.renderer(20), self.renderer(21)
+        visits, proof = self.invoke_with([blank] * 7,
+            [[initial], [initial], [initial, peer], [initial, peer], [initial, peer]],
+            [((20, 200), True), None, ((20, 201), True), ((21, 300), False),
+             ((20, 201), True), ((21, 300), True), ((20, 201), True), ((21, 300), True)])
+        self.assertEqual(visits.count('SystemInfo.getProcessInfo'), 5)
+        self.assertEqual(len(proof), 8)
+
+    def test_previously_protected_renderer_losing_bits_refuses_immediately(self):
+        pids = [self.renderer(20), self.renderer(21)]
+        visits, proof = self.invoke_with([[self.blank]] * 2, [pids, pids],
+            [((20, 200), True), ((21, 300), True), ((20, 200), False)], stop='startup-sandbox-flags')
+        self.assertEqual(visits.count('SystemInfo.getProcessInfo'), 2)
+        self.assertEqual(len(proof), 3)
+
+    def test_events_permanently_reject_missing_lost_crossed_or_early_target(self):
+        good = [self.worker, self.blank]
+        for offered in ([{**self.blank, 'url': None}], [self.blank, self.blank],
+                        [{**self.blank, 'url': browser.SITE}], [self.blank, {**self.worker, 'targetId': 'blank'}],
+                        [{**self.worker, 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}]):
+            with self.subTest(offered=offered):
+                self.invoke_with([offered], [], [], stop='startup-target-rejected')
+
+        def destroyed(gate):
+            gate.event('Target.targetDestroyed', {'targetId': 'blank'})
+            return good
+
+        def crossed(gate):
+            gate.event('Target.targetInfoChanged', {'targetInfo': {**self.worker, 'targetId': 'blank'}})
+            return good
+
+        for event_target in (destroyed, crossed, [self.worker]):
+            with self.subTest(event_target=event_target):
+                self.invoke_with([good, event_target], [[self.renderer(20)]], [((20, 200), True)],
+                                 stop='startup-target-rejected')
+
+    def test_service_identity_cannot_supply_a_renderer_or_hide_a_duplicate(self):
+        from itertools import repeat
+        services = [{'id': pid, 'type': name, 'cpuTime': 0.1}
+                    for pid, name in enumerate(sorted(browser.SERVICE_TYPES), start=22)]
+        self.invoke_with(repeat([self.blank]), repeat(services), [], stop='startup-no-renderers')
+        with_renderer = [*services, self.renderer(20)]
+        _, proof = self.invoke_with([[self.blank]] * 3, [with_renderer] * 2, [((20, 200), True)] * 2)
+        self.assertEqual([call.args[0] for call in proof], [20, 20])
+        for extra in (self.renderer(22), {**self.renderer(21), 'type': 'renderer.mojom.Service'}):
+            self.invoke_with([[self.blank]], [[*with_renderer, extra]], [], stop='startup-process-inventory')
+
+    def test_malformed_process_report_is_not_pending(self):
+        good = self.renderer(20)
+        for processes in ([good, good], [{**good, 'id': True}], [{**good, 'id': 0}],
+                          [{**good, 'type': 'conflicting type'}], [{**good, 'cpuTime': float('nan')}], [None]):
+            with self.subTest(processes=processes):
+                self.invoke_with([[self.blank]], [processes], [], stop='startup-process-inventory')
+
+    def test_missing_blank_and_absent_renderers_do_not_pass_at_deadline(self):
+        from itertools import repeat
+        self.invoke_with(repeat([]), [], [], stop='startup-blank-missing')
+        self.invoke_with(repeat([self.blank]), repeat([]), [], stop='startup-no-renderers')
+        self.invoke_with(repeat([self.blank]), repeat([self.renderer(20)]), repeat(((20, 200), False)),
+                         stop='startup-sandbox-flags')
+        self.invoke_with(repeat([self.blank]), repeat([self.renderer(20)]), repeat(None),
+                         stop='startup-renderers-changing')
+
+    def test_exact_status_fields_and_process_birth(self):
+        pid, uid = 20, 61002
+        status = b'Pid:\t20\nTgid:\t20\nUid:\t61002 61002 61002 61002\nSeccomp:\t2\nNoNewPrivs:\t1\n'
+        kernel = b'20 (synthetic ) name) S ' + b'0 ' * 18 + b'1234 0 0\n'
+        self.assertEqual(browser.proc_start(kernel, pid), (1234, False))
+        self.assertTrue(browser.proc_sandbox(status, pid, uid))
+        self.assertFalse(browser.proc_sandbox(status.replace(b'Seccomp:\t2', b'Seccomp:\t1'), pid, uid))
+        self.assertFalse(browser.proc_sandbox(status.replace(b'NoNewPrivs:\t1', b'NoNewPrivs:\t0'), pid, uid))
+        for bad in (status + b' Seccomp:\t2\n', status + b'Seccomp:\t2\n',
+                    status.replace(b'Seccomp:\t2\n', b''), status.replace(b'Tgid:\t20', b'Tgid:\t21'),
+                    status.replace(b'61002 ', b'61003 ', 1), status.replace(b'NoNewPrivs:\t1', b'NoNewPrivs:\t2')):
+            with self.subTest(bad=bad), self.assertRaises(browser.BrowserFailure):
+                browser.proc_sandbox(bad, pid, uid)
+        with self.assertRaises(browser.BrowserFailure):
+            browser.proc_start(kernel, 21)
+
+    def test_status_uses_one_held_proc_identity_for_both_birth_checks(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        old = SimpleNamespace(st_ino=4, st_dev=1)
+        other = SimpleNamespace(st_ino=5, st_dev=1)
+        for current, starts, expected in ((old, [(100, False), (100, False)], ((20, 100), True)),
+                                          (other, [(100, False), (100, False)], None),
+                                          (old, [(100, False), (101, False)], 'startup-renderer-status')):
+            with (self.subTest(expected=expected), patch.object(browser.time, 'monotonic', return_value=0),
+                  patch.object(browser.os, 'open', return_value=7), patch.object(browser.os, 'close') as close,
+                  patch.object(browser.os, 'fstat', return_value=old),
+                  patch.object(browser, 'current_proc', return_value=current),
+                  patch.object(browser, 'read_proc', return_value=b'only mock reads') as read,
+                  patch.object(browser, 'proc_start', side_effect=starts), patch.object(browser, 'proc_sandbox', return_value=True)):
+                if type(expected) is str:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
+                        browser.proc_renderer(20, 61002, 5)
+                else:
+                    self.assertEqual(browser.proc_renderer(20, 61002, 5), expected)
+                self.assertEqual([call.args[:2] for call in read.call_args_list],
+                                 [(7, 'stat'), (7, 'status'), (7, 'stat')])
+                self.assertEqual({call.args[3] for call in read.call_args_list}, {5})
+                close.assert_called_once_with(7)
+
+    def test_positive_late_reply_is_refused_under_the_same_absolute_window(self):
+        from unittest.mock import Mock, patch
+        client = Mock()
+        with patch.object(browser.time, 'monotonic', side_effect=[4.9, 5]), \
+                self.assertRaisesRegex(browser.BrowserFailure, '^startup-deadline$'):
+            browser.startup_request(client, 'Target.getTargets', 5)
+        client.request.assert_called_once_with('Target.getTargets', timeout=5, absolute=5)
