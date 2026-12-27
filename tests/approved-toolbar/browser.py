@@ -106,6 +106,7 @@ FAILURE_STAGES += ACTION_EVENT_REASONS
 FOCUS_STAGES = ('initial', 'offer', 'return', 'end')
 FOCUS_FAILURES = ('snapshot', 'content', 'document', 'control', 'enabled', 'ring', 'view', 'key', 'exhausted')
 FAILURE_STAGES += tuple(f'focus-{stage}-{failure}' for stage in FOCUS_STAGES for failure in FOCUS_FAILURES)
+FAILURE_STAGES += ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant')
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -1195,6 +1196,8 @@ class Toolbar:
         return session
 
     def guard_no_grant(self):
+        require(type(self.revision) is str and self.revision in REVISION)
+        listeners = ('onMessage', 'onConnect') if self.revision == 'changed' else ('onMessage',)
         with self.worker() as session:
             with boundary('first-worker-read') if self.first_diagnostic else nullcontext():
                 query = ("""let api, query, pending;
@@ -1206,15 +1209,16 @@ class Toolbar:
               try { tabs = await pending; } catch { return 'tabs-rejected'; }"""
                          if self.first_diagnostic else
                          "try { tabs = await chrome.tabs.query({}); } catch { return 'tabs-query'; }")
-                readiness = """let bound = null, message = null, connection = null;
-              let messageMethod = null, connectionMethod = null, seenId = false;
-              let messageReady = false, connectionReady = false;
+                readiness = """const listeners = LISTENERS.map(name => ({
+                name, receiver: null, method: null, registered: false,
+              }));
+              let bound = null, seenId = false;
               let initial, last;
               try { initial = last = performance.now(); } catch { return 'ready-clock'; }
               if (typeof initial !== 'number' || !Number.isFinite(initial)) return 'ready-clock';
               let ready = false;
               for (let count = 0; count < 40; count++) {
-                let runtime, id, onMessage, onConnect, mh, ch, mr, cr, now;
+                let runtime, id, now;
                 try {
                   now = performance.now();
                   if (typeof now !== 'number' || !Number.isFinite(now) || now < last) return 'ready-clock';
@@ -1231,35 +1235,28 @@ class Toolbar:
                     if (id != null && typeof id !== 'string') return 'ready-shape';
                     if (id != null && id !== 'ecmebohahpppjkdmbelpjhgjajogncjk') return 'ready-identity';
                     if (id != null) seenId = true;
-                    onMessage = runtime.onMessage; onConnect = runtime.onConnect;
-                    if (message !== null && onMessage !== message || connection !== null && onConnect !== connection)
-                      return 'ready-changed';
-                    if (onMessage != null) {
-                      if (typeof onMessage !== 'object') return 'ready-shape';
-                      message = onMessage; mh = onMessage.hasListeners;
-                      if (typeof mh !== 'function') return 'ready-shape';
-                      if (messageMethod !== null && mh !== messageMethod) return 'ready-changed';
-                      messageMethod = mh;
-                      mr = Reflect.apply(mh, onMessage, []);
-                      if (typeof mr !== 'boolean') return 'ready-shape';
-                      if (messageReady && !mr) return 'ready-changed';
-                      messageReady = mr;
+                    const receivers = listeners.map(listener => runtime[listener.name]);
+                    if (listeners.some((listener, index) =>
+                        listener.receiver !== null && receivers[index] !== listener.receiver)) return 'ready-changed';
+                    for (const [index, listener] of listeners.entries()) {
+                      const receiver = receivers[index];
+                      if (receiver == null) continue;
+                      if (typeof receiver !== 'object') return 'ready-shape';
+                      listener.receiver = receiver;
+                      const method = receiver.hasListeners;
+                      if (typeof method !== 'function') return 'ready-shape';
+                      if (listener.method !== null && method !== listener.method) return 'ready-changed';
+                      listener.method = method;
+                      const registered = Reflect.apply(method, receiver, []);
+                      if (typeof registered !== 'boolean') return 'ready-shape';
+                      if (listener.registered && !registered) return 'ready-changed';
+                      listener.registered = registered;
                     }
-                    if (onConnect != null) {
-                      if (typeof onConnect !== 'object') return 'ready-shape';
-                      connection = onConnect; ch = onConnect.hasListeners;
-                      if (typeof ch !== 'function') return 'ready-shape';
-                      if (connectionMethod !== null && ch !== connectionMethod) return 'ready-changed';
-                      connectionMethod = ch;
-                      cr = Reflect.apply(ch, onConnect, []);
-                      if (typeof cr !== 'boolean') return 'ready-shape';
-                      if (connectionReady && !cr) return 'ready-changed';
-                      connectionReady = cr;
-                    }
-                    if (id != null && mr === true && cr === true) {
-                      if (chrome.runtime !== bound || bound.id !== id || bound.onMessage !== message ||
-                          bound.onConnect !== connection || message.hasListeners !== messageMethod ||
-                          connection.hasListeners !== connectionMethod) return 'ready-changed';
+                    if (id != null && listeners.every(listener => listener.registered)) {
+                      if (chrome.runtime !== bound || bound.id !== id ||
+                          listeners.some(listener => bound[listener.name] !== listener.receiver) ||
+                          listeners.some(listener => listener.receiver.hasListeners !== listener.method))
+                        return 'ready-changed';
                       now = performance.now();
                       if (typeof now !== 'number' || !Number.isFinite(now) || now < last) return 'ready-clock';
                       if (now - initial > 1000) return 'ready-timeout';
@@ -1270,7 +1267,8 @@ class Toolbar:
                 if (count === 39) break;
                 await new Promise(resolve => setTimeout(resolve, 25));
               }
-              if (!ready) return 'ready-timeout';""" if self.first_diagnostic else ''
+              if (!ready) return 'ready-timeout';"""
+                readiness = readiness.replace('LISTENERS', json.dumps(listeners), 1) if self.first_diagnostic else ''
                 evidence = evaluate(self.client, session, f"""(async () => {{
               let tabs, grant, permissions;
               {readiness}
@@ -1936,10 +1934,13 @@ def journey(toolbar, capture, stage):
     toolbar.observe(capture, 'initial', '', site=False, allow='hidden', active='approved-read')
     stage('initial')
 
-    toolbar.key('Enter')
+    with boundary('first-open-key'):
+        toolbar.key('Enter')
     offered_status = ORIGINAL_OFFERED if toolbar.revision == 'original' else OFFERED
-    require(toolbar.wait_status({offered_status}) is not None)
-    require(wait_for(lambda: markers(pending=True) == {'offered'}, client.deadline, 3))
+    with boundary('first-offer-arrival'):
+        require(toolbar.wait_status({offered_status}) is not None)
+    with boundary('first-offer-receipt'):
+        require(wait_for(lambda: markers(pending=True) == {'offered'}, client.deadline, 3))
     offered_at, offered_clock = time.monotonic(), time.time()
 
     def partial(reason):
@@ -1951,7 +1952,8 @@ def journey(toolbar, capture, stage):
         return False
 
     separate_site = toolbar.revision == 'changed'
-    toolbar.guard_no_grant()
+    with boundary('first-offer-no-grant'):
+        toolbar.guard_no_grant()
     toolbar.focus('allow-origin', offered_status, site=separate_site, allow='enabled', stage='offer')
     toolbar.observe(capture, 'offered', offered_status, site=separate_site, allow='enabled', active='allow-origin')
     stage('offered')

@@ -601,17 +601,24 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
         import json
         import subprocess
         from unittest.mock import patch
-        toolbar = self.toolbar()
-        with (patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
-              patch.object(browser, 'evaluate', return_value=[False, [[1, 2]], []]) as evaluate):
-            toolbar.guard_no_grant()
-        expression = evaluate.call_args.args[2]
+        expressions = {}
+        for revision in ('original', 'changed'):
+            toolbar = self.toolbar()
+            toolbar.revision = revision
+            with (patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+                  patch.object(browser, 'evaluate', return_value=[False, [[1, 2]], []]) as evaluate):
+                toolbar.guard_no_grant()
+            evaluate.assert_called_once()
+            expressions[revision] = evaluate.call_args.args[2]
+        self.assertNotIn('onConnect', expressions['original'])
         script = r"""
-const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
+const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf8'));
 (async () => {
   const results = [];
+  for (const [revision, expression] of Object.entries(expressions))
   for (const mode of ['immediate','delayed','absent','missing-runtime','missing-listeners','bad-method','expired',
-                      'bad-id','bad-result','throw','changed','clock']) {
+                      'bad-id','bad-result','throw','changed','clock','missing-connection',
+                      'false-connection','bad-connection']) {
     let ms = 0, samples = 0, queries = 0, receiver = true, order = [];
     const performance = {now: () => mode === 'clock' ? NaN : ms};
     const setTimeout = fn => { ms += mode === 'expired' ? 1001 : 25; fn(); };
@@ -619,10 +626,16 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
       samples++; if (mode === 'throw') throw Error('private');
       return mode === 'bad-result' ? 1 : mode !== 'absent' && mode !== 'expired' && (mode !== 'delayed' || samples >= 3); }};
     const connection = {hasListeners() { receiver &&= this === connection; order.push('connection');
+      if (mode === 'bad-connection') return 'true';
+      if (mode === 'false-connection') return false;
       return mode !== 'absent' && (mode !== 'delayed' || samples >= 3); }};
     const runtime = {id: mode === 'bad-id' ? 'wrong' : 'ecmebohahpppjkdmbelpjhgjajogncjk',
-      onMessage: mode === 'missing-listeners' ? undefined : mode === 'bad-method' ? {} : message,
-      onConnect: connection};
+      onMessage: mode === 'missing-listeners' ? undefined : mode === 'bad-method' ? {} : message};
+    if (revision === 'original' && mode !== 'missing-connection') {
+      Object.defineProperty(runtime, 'onConnect', {get() { throw Error('private'); }});
+    } else if (revision === 'changed' && mode !== 'missing-connection') {
+      runtime.onConnect = connection;
+    }
     const tabs = {query(arg) { queries++; receiver &&= this === tabs && arguments.length === 1 && JSON.stringify(arg) === '{}';
       order.push('query'); return Promise.resolve([{id:1, windowId:2}]); }};
     const chrome = {runtime: mode === 'missing-runtime' ? undefined : runtime, tabs, permissions: {contains: async () => {order.push('contains'); return false;},
@@ -630,24 +643,44 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
     if (mode === 'changed') Object.defineProperty(chrome, 'runtime', {get() {
       return samples > 0 ? {...runtime} : runtime; }});
     const result = await eval(expression);
-    results.push([mode, result, samples, queries, receiver, order.slice(-3)]);
+    results.push([revision, mode, result, samples, queries, receiver, order.slice(-3)]);
   }
   process.stdout.write(JSON.stringify(results));
 })().catch(() => {process.exitCode = 1;});
 """
-        result = subprocess.run(['node', '-e', script], input=expression, text=True,
+        result = subprocess.run(['node', '-e', script], input=json.dumps(expressions), text=True,
                                 capture_output=True, timeout=5, check=True)
-        rows = {row[0]: row[1:] for row in json.loads(result.stdout)}
-        for mode, samples in (('immediate', 1), ('delayed', 3)):
-            self.assertEqual(rows[mode], [[False, [[1, 2]], []], samples, 1, True, ['query','contains','all']])
-        for mode, reason in (('absent','ready-timeout'), ('missing-runtime','ready-timeout'),
-                             ('missing-listeners','ready-timeout'), ('expired','ready-timeout'),
-                             ('bad-method','ready-shape'), ('bad-id','ready-identity'),
-                             ('bad-result','ready-shape'), ('throw','ready-accessor'),
-                             ('changed','ready-changed'), ('clock','ready-clock')):
-            self.assertEqual(rows[mode][0], reason)
-            self.assertEqual(rows[mode][2], 0)
-        self.assertEqual(rows['absent'][1], 40)
+        rows = {(revision, mode): values for revision, mode, *values in json.loads(result.stdout)}
+        for revision in expressions:
+            successes = [('immediate', 1), ('delayed', 3)]
+            refusals = [('absent', 'ready-timeout'), ('missing-runtime', 'ready-timeout'),
+                        ('missing-listeners', 'ready-timeout'), ('expired', 'ready-timeout'),
+                        ('bad-method', 'ready-shape'), ('bad-id', 'ready-identity'),
+                        ('bad-result', 'ready-shape'), ('throw', 'ready-accessor'),
+                        ('changed', 'ready-changed'), ('clock', 'ready-clock')]
+            if revision == 'original':
+                successes.append(('missing-connection', 1))
+            else:
+                refusals.extend([('missing-connection', 'ready-timeout'), ('false-connection', 'ready-timeout'),
+                                 ('bad-connection', 'ready-shape')])
+            for mode, samples in successes:
+                with self.subTest(revision=revision, mode=mode):
+                    self.assertEqual(rows[revision, mode],
+                                     [[False, [[1, 2]], []], samples, 1, True, ['query', 'contains', 'all']])
+            for mode, reason in refusals:
+                with self.subTest(revision=revision, mode=mode):
+                    self.assertEqual(rows[revision, mode][0], reason)
+                    self.assertEqual(rows[revision, mode][2], 0)
+            self.assertEqual(rows[revision, 'absent'][1], 40)
+
+    def test_unknown_revision_stops_before_worker_attachment_and_evaluation(self):
+        from unittest.mock import patch
+        toolbar = self.toolbar()
+        toolbar.revision = 'unknown'
+        with patch.object(browser, 'evaluate') as evaluate, self.assertRaises(browser.BrowserFailure):
+            toolbar.guard_no_grant()
+        toolbar.attach.assert_not_called()
+        evaluate.assert_not_called()
 
     def test_focus_predicates_have_closed_stage_specific_refusals(self):
         from unittest.mock import Mock, patch
@@ -705,6 +738,55 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
             toolbar.focus.assert_not_called()
             toolbar.wait_status.assert_called_once_with({''})
             self.assertEqual(toolbar.snapshot.call_count, int(case == 'enabled'))
+
+    def test_first_offer_refusals_preserve_the_first_failed_boundary(self):
+        from unittest.mock import Mock, call, patch
+        boundaries = ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant')
+        for failed, label in enumerate(boundaries):
+            for specific in (False, True):
+                toolbar = Mock()
+                toolbar.client = Mock(deadline=100)
+                toolbar.revision = 'original'
+                toolbar.wait_status.return_value = ('ready', {})
+                receipt = Mock(return_value={'offered'})
+                calls = (toolbar.key, toolbar.wait_status, receipt, toolbar.guard_no_grant)
+                expected = 'worker-eval-context' if specific else label
+                error = browser.BrowserFailure(expected) if specific else ValueError('private')
+                if failed in (1, 3):
+                    ordinary = [('ready', {}), error] if failed == 1 else [None, error]
+                    calls[failed].side_effect = ordinary
+                else:
+                    calls[failed].side_effect = error
+                stage = Mock()
+                with (self.subTest(label=label, specific=specific),
+                      patch.object(browser, 'first_browser_reply', return_value={'product': 'Chrome/159.0.8154.112'}),
+                      patch.object(browser, 'confirm_startup'), patch.object(browser, 'markers', receipt),
+                      patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+                      self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$')):
+                    browser.journey(toolbar, Mock(), stage)
+                self.assertEqual(toolbar.key.call_args_list, [call('Enter')])
+                self.assertEqual(toolbar.wait_status.call_args_list, [call({''})] +
+                                 ([call({browser.ORIGINAL_OFFERED})] if failed >= 1 else []))
+                self.assertEqual(receipt.call_args_list, [call(pending=True)] if failed >= 2 else [])
+                self.assertEqual(toolbar.guard_no_grant.call_count, 2 if failed == 3 else 1)
+                self.assertEqual(stage.call_args_list, [call('browser-ready'), call('initial')])
+                self.assertIn(label, browser.FAILURE_STAGES)
+
+    def test_first_offer_receipt_accepts_only_closed_boundaries(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        import review
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failure = subprocess.CalledProcessError(126, 'isolated')
+            for label in ('first-open-key', 'first-offer-arrival', 'first-offer-receipt',
+                          'first-offer-no-grant', 'first-offer-private', 'first-offer-no-grant-extra'):
+                (root / 'status').write_text(label + '\n', encoding='ascii')
+                expected = label if label in ('first-open-key', 'first-offer-arrival', 'first-offer-receipt',
+                                              'first-offer-no-grant') else 'scope'
+                self.assertEqual(review.failure_boundary(root, failure), expected)
 
 
 class EvaluationDiagnosticsTests(unittest.TestCase):
