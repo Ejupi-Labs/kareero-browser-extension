@@ -14,7 +14,7 @@ const flush = async () => { for (let index = 0; index < 12; index++) await Promi
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const plain = value => JSON.parse(JSON.stringify(value));
 
-function mount(entry, { recovery = 'none', handler, permission } = {}) {
+function mount(entry, { recovery = 'none', handler, permission, confirm = true } = {}) {
   const messages = [], prompts = [], windowListeners = new Map(), elements = new Map();
   let closed = 0, selection = { isCollapsed: true, rangeCount: 0 };
   const document = { activeElement: null, hasFocus: () => true, getSelection: () => selection,
@@ -45,7 +45,47 @@ function mount(entry, { recovery = 'none', handler, permission } = {}) {
     ...(entry.attachment ? ['attachment', 'attachment-with-receipt'] : [])]) elements.set('#' + id, new Element(id));
   const window = { close() { closed++; }, addEventListener(type, fn) { windowListeners.set(type, fn); },
     removeEventListener(type) { windowListeners.delete(type); }, getSelection: document.getSelection };
-  const chrome = { runtime: { async sendMessage(message) {
+  let now = 100000;
+  const watchers = [], timers = new Map(), handshakes = [];
+  const schedule = (callback, delay) => {
+    const id = {};
+    timers.set(id, { callback, at: now + delay });
+    return id;
+  };
+  function advance(ms, run = true) {
+    now += ms;
+    if (run) {
+      for (const [id, timer] of timers) {
+        if (timer.at > now) continue;
+        timers.delete(id);
+        timer.callback();
+      }
+    }
+  }
+  function connect(options) {
+    assert.deepEqual(plain(options), { name: 'approved_read_decision' });
+    const listeners = () => {
+      const tasks = new Set();
+      return { addListener: fn => tasks.add(fn), removeListener: fn => tasks.delete(fn),
+        fire(value) { for (const fn of tasks) fn(value); } };
+    };
+    const port = {
+      onMessage: listeners(), onDisconnect: listeners(), closed: false,
+      postMessage(message) {
+        handshakes.push(plain(message));
+        if (confirm) port.onMessage.fire({ state: 'current', deadline: now + 8000 });
+      },
+      disconnect() {
+        if (!port.closed) {
+          port.closed = true;
+          port.onDisconnect.fire();
+        }
+      },
+    };
+    watchers.push(port);
+    return port;
+  }
+  const chrome = { runtime: { connect, async sendMessage(message) {
     messages.push(plain(message));
     if (handler) return handler(plain(message));
     if (message.type === 'approved_read_recovery') return { state: recovery };
@@ -56,9 +96,10 @@ function mount(entry, { recovery = 'none', handler, permission } = {}) {
     throw new Error('Unexpected message');
   } }, permissions: { async request(request) { prompts.push(plain(request)); return permission ? permission(plain(request)) : false; } } };
   const source = readFileSync(fileURLToPath(new URL(entry.file, import.meta.url)), 'utf8');
-  vm.runInNewContext(source, { document, window, chrome, URL, TextEncoder, setTimeout, clearTimeout,
+  vm.runInNewContext(source, { document, window, chrome, URL, TextEncoder, Date: { now: () => now },
+    setTimeout: schedule, clearTimeout: id => timers.delete(id),
     AbortController, HTMLElement: Element, HTMLButtonElement: Element, Node: Element, console });
-  return { document, elements, messages, prompts, get closed() { return closed; },
+  return { document, elements, messages, prompts, watchers, handshakes, advance, timers, get closed() { return closed; },
     at: id => elements.get('#' + id), pagehide: () => windowListeners.get('pagehide')?.({ type: 'pagehide' }),
     select: value => { selection = value; } };
 }
@@ -235,5 +276,68 @@ for (const entry of entries) {
     assert.equal(ui.closed, 0);
     assert.equal(ui.at('status').textContent, 'Browser session ended.');
     assert.equal(ui.prompts.length, 0);
+  });
+}
+
+for (const entry of entries) {
+  test(`${entry.name} allows one prompt only for the same live offer`, async () => {
+    const ui = mount(entry, { confirm: false });
+    await flush();
+    ui.at('approved-read').click();
+    await flush();
+    assert.deepEqual(ui.handshakes, [{ readId: offer.readId, origin }]);
+    const allow = ui.at('allow-origin');
+    allow.click();
+    assert.equal(ui.prompts.length, 0);
+    const port = ui.watchers[0];
+    port.onMessage.fire({ state: 'current', deadline: 100000 });
+    allow.click();
+    assert.equal(ui.prompts.length, 0);
+    assert.equal(port.closed, true);
+    port.onMessage.fire({ state: 'current', deadline: 108000 });
+    allow.click();
+    assert.equal(ui.prompts.length, 0);
+  });
+
+  for (const edge of ['timer', 'late timer', 'native disconnect']) {
+    test(`${entry.name} cannot request permission after ${edge}`, async () => {
+      const ui = mount(entry);
+      await flush();
+      ui.at('approved-read').click();
+      await flush();
+      const allow = ui.at('allow-origin');
+      assert.equal(allow.hidden, false);
+      allow.focus();
+      if (edge === 'native disconnect') ui.watchers[0].disconnect();
+      else ui.advance(8001, edge !== 'late timer');
+      allow.click();
+      await flush();
+      assert.equal(ui.prompts.length, 0);
+      assert.equal(ui.watchers[0].closed, true);
+      assert.equal(ui.timers.size, 0);
+      assert.equal(allow.hidden, false);
+      assert.equal(allow.getAttribute('aria-disabled'), 'true');
+      assert.equal(ui.document.activeElement, allow);
+      assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read']);
+      ui.at('stop').click();
+      await flush();
+      assert.equal(ui.at('status').textContent, 'Browser session ended.');
+    });
+  }
+
+  test(`${entry.name} cannot answer a retired decision even with a late positive browser reply`, async () => {
+    const result = deferred();
+    const ui = mount(entry, { permission: () => result.promise });
+    await flush();
+    ui.at('approved-read').click();
+    await flush();
+    ui.at('allow-origin').click();
+    assert.equal(ui.prompts.length, 1);
+    ui.watchers[0].disconnect();
+    result.resolve(true);
+    await flush();
+    assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read']);
+    assert.equal(ui.timers.size, 0);
+    assert.equal(ui.closed, 0);
   });
 }
