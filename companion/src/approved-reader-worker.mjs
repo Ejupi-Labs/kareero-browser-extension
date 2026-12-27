@@ -5,6 +5,10 @@ export function registerApprovedReader(api) {
   const reader = automaticReader(api);
   const popup = api.runtime.getURL('approved-reader.html');
   api.runtime.onConnect.addListener(port => {
+    if (port.name === 'approved_read_open') {
+      reader.observeOpen(port, popup);
+      return;
+    }
     if (port.name !== 'approved_read_decision') return;
     const { sender } = port;
     if (sender?.id !== api.runtime.id || sender.url !== popup || sender.tab) {
@@ -18,10 +22,6 @@ export function registerApprovedReader(api) {
     if (exactKeys(message, ['type']) && message.type === 'approved_read_recovery') {
       respond(reader.recovery());
       return false;
-    }
-    if (exactKeys(message, ['type']) && message.type === 'start_approved_read') {
-      reader.start().then(respond);
-      return true;
     }
     if (exactKeys(message, ['type', 'readId', 'granted']) && message.type === 'approve_read_origin'
         && typeof message.granted === 'boolean') {

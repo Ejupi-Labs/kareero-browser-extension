@@ -87,10 +87,14 @@ export async function publicationDigest(scope, url, evidence) {
   return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function automaticReader(api, { delay = ms => new Promise(resolve => setTimeout(resolve, ms)), lifetime = 60_000 } = {}) {
+export function automaticReader(api, {
+  delay = ms => new Promise(resolve => setTimeout(resolve, ms)), lifetime = 60_000, windowClients = globalThis.clients,
+} = {}) {
   let current = null;
-  let starting = false;
-  let generation = 0;
+  let starting = null;
+  const unavailable = () => ({ state: 'unavailable' });
+  const startOwner = () => current || starting ? null : (starting = {});
+  const releaseStart = owner => { if (starting === owner) starting = null; };
   const live = session => current === session;
   const valid = session => live(session) && Date.now() < session.deadline;
   const permission = session => api.permissions.contains({ origins: [session.offer.origin + '/*'] });
@@ -139,7 +143,9 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
   }
 
   function end() {
-    generation++;
+    const opening = starting;
+    starting = null;
+    opening?.cancel?.();
     const session = current;
     current = null;
     if (!session) return;
@@ -263,18 +269,12 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
     } catch { if (valid(session)) return result('wrong_document'); stop(); }
   }
 
-  async function start() {
-    if (current || starting) return { state: 'unavailable' };
-    starting = true;
-    const token = ++generation;
+  async function beginReader(windowId) {
+    const port = api.runtime.connectNative(HOST_NAME);
+    const session = { port, windowId, phase: 'hello', deadline: Date.now() + lifetime };
+    current = session;
+    const accepted = new Promise(resolve => { session.resolve = resolve; });
     try {
-      const window = await api.windows.getLastFocused();
-      if (token !== generation || !window?.focused || window.incognito || window.type !== 'normal'
-          || !Number.isInteger(window.id)) return { state: 'unavailable' };
-      const port = api.runtime.connectNative(HOST_NAME);
-      const session = { port, windowId: window.id, phase: 'hello', deadline: Date.now() + lifetime };
-      current = session;
-      const accepted = new Promise(resolve => { session.resolve = resolve; });
       session.timer = setTimeout(() => { if (live(session)) end(); }, lifetime);
       port.onDisconnect.addListener(() => { if (live(session)) end(); });
       port.onMessage.addListener(async frame => {
@@ -298,8 +298,145 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
       });
       port.postMessage({ type: 'automatic_reader_hello', version: 2 });
       return await accepted;
-    } catch { end(); return { state: 'unavailable' }; }
-    finally { starting = false; }
+    } catch {
+      if (live(session)) end();
+      return unavailable();
+    }
+  }
+
+  async function start() {
+    const owner = startOwner();
+    if (!owner) return unavailable();
+    try {
+      const window = await api.windows.getLastFocused();
+      if (starting !== owner || !window?.focused || window.incognito || window.type !== 'normal'
+          || !Number.isInteger(window.id)) return unavailable();
+      return await beginReader(window.id);
+    } catch { return unavailable(); }
+    finally { releaseStart(owner); }
+  }
+
+  function observeOpen(port, popupUrl, blocked = () => false) {
+    const sender = port.sender;
+    const disconnect = () => { try { port.disconnect(); } catch { /* Already closed. */ } };
+    if (port.name !== 'approved_read_open' || sender?.id !== api.runtime.id
+        || sender.url !== popupUrl || sender.tab !== undefined || blocked()) return disconnect();
+    const owner = startOwner();
+    if (!owner) return disconnect();
+
+    const localEnd = performance.now() + 5000;
+    let deadline = localEnd;
+    const listeners = [];
+    let stage = 'request', scope, clientId, sample, timer;
+    const owned = () => starting === owner && performance.now() < deadline && !blocked();
+    const browserId = value => Number.isSafeInteger(value) && value >= 0;
+
+    function retireProof() {
+      stage = 'closed';
+      clearTimeout(timer);
+      for (const [event, listener] of listeners) {
+        try { event.removeListener(listener); } catch { /* The browser endpoint was retired. */ }
+      }
+      listeners.length = 0;
+      releaseStart(owner);
+    }
+
+    function refuse() {
+      if (stage === 'closed') return;
+      retireProof();
+      disconnect();
+    }
+    owner.cancel = refuse;
+
+    function disconnected() {
+      if (stage !== 'closed') retireProof();
+    }
+
+    async function matchesBrowser() {
+      const window = await api.windows.getLastFocused();
+      if (!owned() || window?.type !== 'normal' || window.incognito !== false
+          || typeof window.focused !== 'boolean' || window.id !== scope.windowId) return false;
+      const tabs = await api.tabs.query({ active: true, windowId: scope.windowId });
+      if (!owned() || !Array.isArray(tabs) || tabs.length !== 1) return false;
+      const [tab] = tabs;
+      return tab?.id === scope.tabId && tab.windowId === scope.windowId
+        && tab.active === true && tab.incognito === false;
+    }
+
+    async function popupClient() {
+      const clients = await windowClients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (!owned() || !Array.isArray(clients)) return null;
+      const popups = clients.filter(client => client?.url === popupUrl);
+      const [popup] = popups;
+      return popups.length === 1 && typeof popup.id === 'string' && popup.id.length > 0 && popup.id.length <= 128
+        && popup.focused === true && popup.visibilityState === 'visible' && typeof popup.postMessage === 'function'
+        && (clientId === undefined || clientId === popup.id) ? popup : null;
+    }
+
+    async function challenge() {
+      try {
+        if (!await matchesBrowser()) return refuse();
+        const popup = await popupClient();
+        if (!popup || !owned()) return refuse();
+        clientId = popup.id;
+        sample = crypto.randomUUID();
+        stage = 'answer';
+        popup.postMessage({ type: 'check_approved_popup', sample, windowId: scope.windowId, tabId: scope.tabId });
+      } catch { refuse(); }
+    }
+
+    async function confirm() {
+      try {
+        if (!await matchesBrowser() || !await popupClient() || !owned()) return refuse();
+      } catch { refuse(); return; }
+      // The one opening proof is spent here. Nothing on the popup port
+      // can cancel the native reader after this point. Only End can do so.
+      const { windowId } = scope;
+      retireProof();
+      let reply;
+      try { reply = await beginReader(windowId); } catch { reply = unavailable(); }
+      try { port.postMessage(reply); } catch { /* The originating popup closed. */ }
+      disconnect();
+    }
+
+    function onMessage(message) {
+      if (!owned()) return refuse();
+      if (stage === 'request' && exactKeys(message, ['type', 'windowId', 'tabId', 'expiresAt'])
+          && Number.isSafeInteger(message.expiresAt)
+          && message.type === 'start_approved_read' && browserId(message.windowId) && browserId(message.tabId)) {
+        // Compare both monotonic timelines at the same origin. Dispatch latency
+        // cannot extend the five seconds granted by the originating click.
+        deadline = Math.min(localEnd, message.expiresAt - performance.timeOrigin);
+        if (!owned()) return refuse();
+        clearTimeout(timer);
+        timer = setTimeout(refuse, Math.max(0, deadline - performance.now()));
+        scope = { windowId: message.windowId, tabId: message.tabId };
+        stage = 'sampling';
+        void challenge();
+      } else if (stage === 'answer' && exactKeys(message, ['type', 'sample', 'focused'])
+          && message.type === 'approved_popup_checked' && message.sample === sample && message.focused === true) {
+        stage = 'confirming';
+        void confirm();
+      } else refuse();
+    }
+
+    const tabChanged = id => { if (!scope || scope.tabId === id) refuse(); };
+    try {
+      for (const [event, listener] of [
+        [port.onMessage, onMessage],
+        [port.onDisconnect, disconnected],
+        [api.windows.onFocusChanged, id => { if (!scope || scope.windowId !== id) refuse(); }],
+        [api.windows.onRemoved, id => { if (!scope || scope.windowId === id) refuse(); }],
+        [api.tabs.onActivated, tab => { if (!scope || scope.windowId === tab.windowId && scope.tabId !== tab.tabId) refuse(); }],
+        [api.tabs.onRemoved, tabChanged],
+        [api.tabs.onReplaced, (_added, removed) => tabChanged(removed)],
+        [api.tabs.onUpdated, (id, change) => { if (change.status === 'loading' || 'url' in change) tabChanged(id); }],
+      ]) {
+        event.addListener(listener);
+        listeners.push([event, listener]);
+      }
+      timer = setTimeout(refuse, Math.max(0, deadline - performance.now()));
+    } catch { refuse(); }
   }
   api.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (current?.tabId === tabId && current.phase === 'reading' && (change.status === 'loading' || 'url' in change)) return end();
@@ -319,5 +456,5 @@ export function automaticReader(api, { delay = ms => new Promise(resolve => setT
     return { state: session && valid(session) ? session.decision ?? 'none' : 'none' };
   }
 
-  return { start, approve, end, recovery, observeDecision, isOpen: () => starting || current !== null };
+  return { start, approve, end, recovery, observeDecision, observeOpen, isOpen: () => starting !== null || current !== null };
 }
