@@ -1,7 +1,9 @@
 """Pure in-memory refusal controls; no packaging process or extraction."""
 import io
+import os
 from pathlib import Path
 import stat
+import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -49,6 +51,44 @@ class PackageTests(unittest.TestCase):
         self.assertIn('approved-reader.html', packages.READER)
         self.assertNotIn('approved-reader.html', packages.FULL)
         self.assertTrue(all('..' not in item and not item.startswith('/') for item in packages.FULL | packages.READER))
+
+    def test_prepare_normalizes_every_member_and_ancestor_under_umask_077(self):
+        evidence = {'archive': 'a' * 64, 'manifest': 'b' * 64, 'membership': 'c' * 64}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'checkout'
+            source.mkdir()
+            previous = os.umask(0o077)
+            try:
+                for kind, allowed, archive_name in (
+                    ('full', packages.FULL, 'kareero-browser-session.zip'),
+                    ('reader', packages.READER, 'kareero-companion.zip'),
+                ):
+                    entries = {name: b'synthetic' for name in allowed | {'LICENSE', 'SOURCE.json'}}
+                    def build(*args, **kwargs):
+                        (Path(kwargs['cwd']) / archive_name).write_bytes(b'controlled')
+                    destination = root / kind
+                    with patch.object(packages.subprocess, 'run', side_effect=build), \
+                         patch.object(packages, 'verify', return_value=(entries, evidence)):
+                        self.assertEqual(packages.prepare(source, destination, kind), evidence)
+                    directories = {destination}
+                    for name, contents in entries.items():
+                        path = destination / name
+                        self.assertEqual(path.read_bytes(), contents)
+                        self.assertTrue(stat.S_ISREG(path.lstat().st_mode))
+                        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o644)
+                        self.assertEqual(path.lstat().st_nlink, 1)
+                        parent = path.parent
+                        while parent != destination:
+                            directories.add(parent)
+                            parent = parent.parent
+                    self.assertIn(destination / 'icons', directories)
+                    for path in directories:
+                        self.assertTrue(stat.S_ISDIR(path.lstat().st_mode))
+                        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o755)
+                    self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()}, set(entries))
+            finally:
+                os.umask(previous)
 
 
 if __name__ == '__main__':

@@ -139,3 +139,13 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           compression-level: 0
+      - name: Require the complete keyboard journey for this package
+        run: |
+          /usr/bin/python3 -BIS - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "approved-toolbar" / "summary.json"
+          report = json.loads(path.read_bytes())
+          if report["complete"] is not True:
+              raise SystemExit("Partial toolbar evidence retained. No permission acceptance.")
+          PY

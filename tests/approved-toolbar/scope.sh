@@ -2,7 +2,7 @@
 # Runs only in the throwaway job after the source and browser have been verified.
 set -euo pipefail
 umask 077
-export PATH=/usr/bin:/bin
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $# == 5 && $EUID -eq 0 && $$ -eq 1 ]]
 [[ $1 == /* && $2 == /* && $3 == /* ]]
 case $4:$5 in full:original|reader:original|full:changed|reader:changed) ;; *) exit 1 ;; esac
@@ -17,6 +17,7 @@ root="$case_root/root"
 hostname toolbar
 # The private PID namespace disappears with this process, even on a timeout.
 mount -t tmpfs -o size=1G,mode=755,nosuid,nodev tmpfs "$root"
+mount --make-private "$root"
 cd "$root"
 install -d -m755 usr etc proc var var/cache dev dev/shm visit visit/native
 install -d -m1777 tmp tmp/.X11-unix
@@ -70,7 +71,14 @@ chmod 444 etc/{passwd,group,nsswitch.conf,hosts,machine-id}
 ulimit -c 0
 ulimit -n 4096
 ulimit -u 512
-exec chroot . /usr/bin/setpriv --reuid=61002 --regid=61002 --clear-groups \
+# Make this filesystem the root of the private mount namespace. Chrome must
+# still be able to create a nested user namespace for its own sandbox.
+mkdir -m700 previous-root
+pivot_root . previous-root
+cd /
+umount -l /previous-root
+rmdir /previous-root
+exec /usr/bin/setpriv --reuid=61002 --regid=61002 --clear-groups \
     --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
     /usr/bin/env -i PATH=/usr/bin:/bin HOME=/visit/home USER=viewer LOGNAME=viewer LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     DISPLAY=:87 XAUTHORITY=/visit/xauthority XDG_RUNTIME_DIR=/visit/run \

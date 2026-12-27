@@ -147,6 +147,39 @@ def verify(source, payload, package):
     return entries, {'archive': digest(payload), 'manifest': digest(entries['manifest.json']), 'membership': digest(membership)}
 
 
+def extract(destination, entries):
+    directories = {destination}
+    for name, data in entries.items():
+        parts = name.split('/')
+        if (not parts or any(part in ('', '.', '..') for part in parts)
+                or not isinstance(data, bytes)):
+            fail()
+        path = destination.joinpath(*parts)
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        parent = path.parent
+        while parent != destination:
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                fail()
+            directories.add(parent)
+            parent = parent.parent
+        with path.open('xb') as file:
+            file.write(data)
+        path.chmod(0o644)
+    for directory in directories:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            fail()
+        directory.chmod(0o755)
+    for directory in directories:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755:
+            fail()
+    for name in entries:
+        info = destination.joinpath(*name.split('/')).lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o644:
+            fail()
+
+
 def prepare(source: Path, destination: Path, package: str):
     try:
         if not isinstance(source, Path) or not isinstance(destination, Path) or not source.is_absolute() or not destination.is_absolute() or source.is_symlink() or not source.is_dir() or package not in ('full', 'reader'):
@@ -167,13 +200,7 @@ def prepare(source: Path, destination: Path, package: str):
                 fail()
             entries, evidence = verify(source, archive.read_bytes(), package)
             shutil.rmtree(stage)
-            for name, data in entries.items():
-                path = destination / name
-                path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                with path.open('xb') as file:
-                    file.write(data)
-                path.chmod(0o644)
-            destination.chmod(0o755)
+            extract(destination, entries)
             return evidence
         except BaseException:
             shutil.rmtree(destination)
