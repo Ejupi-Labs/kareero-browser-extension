@@ -1,76 +1,162 @@
-const attach = document.querySelector('#attachment');
-const attachReceipt = document.querySelector('#attachment-with-receipt');
-const automatic = document.querySelector('#approved-read');
+const openPage = document.querySelector('#approved-read');
 const allow = document.querySelector('#allow-origin');
+const site = document.querySelector('#requested-site');
+const stop = document.querySelector('#stop');
 const status = document.querySelector('#status');
-let permission = null;
+const starters = [openPage];
+let version = 0;
+let dismissed = false;
+let offer = null;
+const unconfirmed = 'Site access was not confirmed. End this session, then return to Kareero to request the page again.';
+const unavailable = 'Kareero could not confirm the browser session. Choose End session before trying again.';
 
-async function send(message) {
-  try {
-    const reply = await chrome.runtime.sendMessage(message);
-    if (reply?.state === 'permission_required') {
-      permission = { origin: reply.origin, readId: reply.readId };
-      allow.hidden = false;
-      status.textContent = 'Kareero requests read access to ' + reply.origin + '.';
-      return;
-    }
-    if (reply?.state === 'waiting_for_read' || reply?.state === 'waiting_for_form') {
-      status.textContent = reply.state === 'waiting_for_form'
-        ? 'Kareero is opening the application form for inspection.'
-        : 'Kareero is opening the approved listing.';
-      window.close();
-      return;
-    }
-    if (reply?.state === 'portal_attached') {
-      status.textContent = 'Tab attached to Kareero. Returning to the portal.';
-      window.close();
-      return;
-    }
-    if (reply?.state === 'reader_attached') {
-      status.textContent = 'Tab attached for read-only observation. Results appear in Kareero.';
-      window.close();
-      return;
-    }
-    status.textContent = reply?.state === 'attached' ? 'Tab attached to Kareero.'
-      : reply?.state === 'ended' ? 'Browser session ended.'
-        : 'No active Kareero browser session.';
-  } catch {
-    status.textContent = 'Kareero browser session unavailable.';
-  }
+function current(turn) {
+  return !dismissed && turn === version;
 }
 
-attach.addEventListener('click', event => {
-  if (!event.isTrusted) return;
-  attach.disabled = true;
-  void send({ type: 'attach' }).finally(() => { attach.disabled = false; });
-});
+function enable(control, enabled) {
+  control.setAttribute('aria-disabled', String(!enabled));
+  control.tabIndex = enabled ? 0 : -1;
+}
 
-attachReceipt.addEventListener('click', event => {
-  if (!event.isTrusted) return;
-  attachReceipt.disabled = true;
-  void chrome.permissions.request({ permissions: ['webRequest'] }).catch(() => false)
-    .then(granted => send(granted ? { type: 'attach', verifyReceipt: true } : { type: 'attach' }))
-    .finally(() => { attachReceipt.disabled = false; });
-});
+function show(message, { idle = false, ending = false } = {}) {
+  for (const control of starters) enable(control, idle);
+  enable(stop, !ending);
+  enable(allow, !!offer);
+  status.textContent = message;
+}
 
-automatic.addEventListener('click', event => {
-  if (!event.isTrusted) return;
-  automatic.disabled = true;
-  void send({ type: 'start_approved_read' }).finally(() => { automatic.disabled = false; });
-});
+function action(control, perform) {
+  const available = () => !dismissed && !control.hidden && control.getAttribute('aria-disabled') !== 'true';
+  let blockedPress = false;
+  control.addEventListener('pointerdown', event => {
+    if (event.button === 0) blockedPress = !available();
+  });
+  control.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || !available())) event.preventDefault();
+  });
+  control.addEventListener('click', event => {
+    if (!event.isTrusted || !available() || event.detail > 1 || (event.detail > 0 && blockedPress)) return;
+    void perform(++version);
+  });
+}
 
-allow.addEventListener('click', event => {
-  if (!event.isTrusted || !permission) return;
-  const { origin, readId } = permission;
-  permission = null;
+function clearOffer() {
+  offer = null;
   allow.hidden = true;
-  void chrome.permissions.request({ origins: [origin + '/*'] })
-    .catch(() => false).then(granted => send({ type: 'approve_read_origin', readId, granted }));
+  site.hidden = true;
+  site.textContent = '';
+}
+
+function checkedOffer(reply) {
+  if (!reply || reply.state !== 'permission_required' || Object.keys(reply).length !== 3 ||
+      typeof reply.readId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(reply.readId) ||
+      typeof reply.origin !== 'string' || reply.origin.includes('*')) return null;
+  try {
+    const url = new URL(reply.origin);
+    if (url.protocol !== 'https:' || url.port || url.origin !== reply.origin) return null;
+    return { origin: url.origin, readId: reply.readId };
+  } catch { return null; }
+}
+
+function opened(reply) {
+  if (reply?.state !== 'waiting_for_read' && reply?.state !== 'waiting_for_form') return false;
+  show(reply.state === 'waiting_for_form' ? 'Kareero is opening the application form for inspection.'
+    : 'Kareero is opening the approved listing.');
+  window.close();
+  return true;
+}
+
+action(openPage, async turn => {
+  show('Checking the approved page…');
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'start_approved_read' });
+    if (!current(turn) || opened(reply)) return;
+    offer = checkedOffer(reply);
+    if (!offer) { show(unavailable); return; }
+    site.textContent = offer.origin;
+    site.hidden = false;
+    allow.hidden = false;
+    show('Kareero needs permission to read this site.');
+  } catch { if (current(turn)) show(unavailable); }
 });
 
-document.querySelector('#stop').addEventListener('click', event => {
-  if (!event.isTrusted) return;
-  permission = null;
-  allow.hidden = true;
-  void send({ type: 'end' });
+allow.setAttribute('aria-describedby', 'requested-site');
+action(allow, async turn => {
+  const request = offer;
+  if (!request) return;
+  offer = null;
+  show('Waiting for your site access decision…');
+  let granted = false;
+  try {
+    granted = await chrome.permissions.request({ origins: [request.origin + '/*'] }) === true;
+  } catch { /* A dismissed or unavailable permission dialog grants no access. */ }
+  if (!current(turn)) return;
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'approve_read_origin', readId: request.readId, granted });
+    if (!current(turn) || (granted && opened(reply))) return;
+  } catch { if (!current(turn)) return; }
+  show(unconfirmed);
 });
+
+action(stop, async turn => {
+  clearOffer();
+  show('Ending the browser session…', { ending: true });
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'end' });
+    if (!current(turn)) return;
+    if (reply?.state === 'ended') {
+      show('Browser session ended.', { idle: true });
+      return;
+    }
+  } catch { if (!current(turn)) return; }
+  show('The session end was not confirmed. Choose End session again.');
+});
+
+window.addEventListener('pagehide', () => {
+  dismissed = true;
+  version++;
+  clearOffer();
+});
+
+async function recover(turn) {
+  show('');
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'approved_read_recovery' });
+    if (!current(turn)) return;
+    if (reply?.state === 'none') show('', { idle: true });
+    else if (reply?.state === 'access_unconfirmed') show(unconfirmed);
+    else if (reply?.state === 'permission_pending') {
+      show('A previous site request is unfinished. End this session before asking Kareero to open a page again.');
+    } else show(unavailable);
+  } catch { if (current(turn)) show(unavailable); }
+}
+
+const attach = document.querySelector('#attachment');
+const withReceipt = document.querySelector('#attachment-with-receipt');
+starters.push(attach, withReceipt);
+
+async function attachTab(turn, requestReceipt) {
+  show('Checking the current tab…');
+  let verifyReceipt = false;
+  if (requestReceipt) {
+    try {
+      verifyReceipt = await chrome.permissions.request({ permissions: ['webRequest'] }) === true;
+    } catch { /* Keep the ordinary attachment path without receipt verification. */ }
+    if (!current(turn)) return;
+  }
+  try {
+    const reply = await chrome.runtime.sendMessage(verifyReceipt ? { type: 'attach', verifyReceipt: true } : { type: 'attach' });
+    if (!current(turn)) return;
+    if (reply?.state === 'portal_attached' || reply?.state === 'reader_attached') {
+      show(reply.state === 'portal_attached' ? 'Tab attached to Kareero. Returning to the portal.'
+        : 'Tab attached for read-only observation. Results appear in Kareero.');
+      window.close();
+    } else show(reply?.state === 'attached' ? 'Tab attached to Kareero.' : unavailable);
+  } catch { if (current(turn)) show(unavailable); }
+}
+
+action(attach, turn => attachTab(turn, false));
+action(withReceipt, turn => attachTab(turn, true));
+
+void recover(version);

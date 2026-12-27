@@ -162,3 +162,42 @@ button.secondary:hover { filter: brightness(.92); }
   .listing-preview button { border-color: ButtonText !important; }
   button:focus-visible, .listing-preview :is(summary, .delivery-status):focus-visible { outline-color: Highlight; }
 }
+
+/* Browser Session and the read-only approved reader use the same keyboard layout. */
+.site-session { padding: 16px 18px 18px; background: var(--surface); color: var(--text); overflow-wrap: anywhere; }
+.site-session header { display: flex; align-items: center; gap: .65rem; }
+.site-session header img { flex: none; }
+.site-session h1 { margin: 0; font-size: 1.15rem; line-height: 1.25; letter-spacing: -.015em; }
+.site-session p { margin: .75rem 0 0; }
+.site-session .prompt { font-size: .94rem; color: var(--muted); }
+.site-session button {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin: .67rem 0 0;
+  padding: .6rem .8rem;
+  font: inherit;
+  font-weight: 650;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  scroll-margin-block: .7rem;
+}
+.site-session button[aria-disabled="true"] {
+  color: var(--muted);
+  border-color: var(--border);
+  background: transparent;
+  cursor: default;
+  filter: none;
+}
+.site-session button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.site-session #status { font-size: 1rem; line-height: 1.45; }
+.site-session #status:empty { margin: 0; }
+.site-session #requested-site { margin-top: .35rem; font-weight: 650; unicode-bidi: isolate; }
+.site-session section { border-top: 1px solid var(--border); margin-top: 1.15rem; padding-top: .9rem; }
+.site-session h2 { margin: 0; font-size: .94rem; line-height: 1.4; color: var(--muted); }
+@media (forced-colors: active) {
+  .site-session button[aria-disabled="true"] { border-color: GrayText; color: GrayText; }
+  .site-session button:focus-visible { outline-color: Highlight; }
+}
