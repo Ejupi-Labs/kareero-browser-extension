@@ -2,7 +2,7 @@
 
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import errno
 import fcntl
@@ -82,6 +82,11 @@ FAILURE_STAGES += ('startup-target-reply', 'startup-target-url', 'startup-target
 FAILURE_STAGES += ('startup-target-blank-role', 'startup-target-worker-role', 'startup-target-same-extension',
                    'startup-target-other-extension', 'startup-target-browser-internal', 'startup-target-web',
                    'startup-target-unknown', 'startup-target-browser-component')
+FAILURE_STAGES += ('first-worker-discovery', 'first-worker-attach', 'first-worker-read', 'first-worker-release',
+                   'first-worker-validation', 'first-worker-inventory', 'first-action-inventory',
+                   'first-action-worker-discovery', 'first-action-worker-attach', 'first-action-call',
+                   'first-action-worker-release', 'first-action-target', 'first-action-attach',
+                   'first-action-frame', 'first-action-snapshot', 'first-action-status', 'first-action-enabled')
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -883,21 +888,39 @@ class Toolbar:
         self.popup_session = None
         self.frame_id = None
         self.epoch = None
+        self.first_diagnostic = True
 
     def live_targets(self, popup_allowed=True):
         reply = self.client.request('Target.getTargets')
         return self.targets.verify(reply.get('targetInfos'), popup_allowed=popup_allowed)
 
     @contextmanager
-    def worker(self):
+    def worker(self, *, action=False):
+        prefix = 'first-action-worker' if action else 'first-worker'
+        diagnostic = self.first_diagnostic
         with boundary('exact-worker'):
-            target = wait_for(lambda: self.live_targets().get('worker'), self.client.deadline, 8)
-            require(target is not None)
-            session = self.attach(target)
+            with boundary(prefix + '-discovery' if diagnostic else 'exact-worker'):
+                target = wait_for(lambda: self.live_targets().get('worker'), self.client.deadline, 8)
+                require(target is not None)
+            with boundary(prefix + '-attach' if diagnostic else 'exact-worker'):
+                session = self.attach(target)
+        if not diagnostic:
+            try:
+                yield session
+            finally:
+                self.client.request('Target.detachFromTarget', {'sessionId': session})
+            return
         try:
             yield session
-        finally:
-            self.client.request('Target.detachFromTarget', {'sessionId': session})
+        except BaseException:
+            try:
+                self.client.request('Target.detachFromTarget', {'sessionId': session})
+            except Exception:
+                pass
+            raise
+        else:
+            with boundary(prefix + '-release' if diagnostic else 'exact-worker'):
+                self.client.request('Target.detachFromTarget', {'sessionId': session})
 
     def attach(self, identifier):
         reply = self.client.request('Target.attachToTarget', {'targetId': identifier, 'flatten': True})
@@ -907,34 +930,42 @@ class Toolbar:
 
     def guard_no_grant(self):
         with self.worker() as session:
-            evidence = evaluate(self.client, session, f"""(async () => {{
+            with boundary('first-worker-read') if self.first_diagnostic else nullcontext():
+                evidence = evaluate(self.client, session, f"""(async () => {{
               const tabs = await chrome.tabs.query({{}});
               const grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}});
               const permissions = await chrome.permissions.getAll();
               return [grant, tabs.map(t => [t.id, t.windowId]), permissions.origins || []];
             }})()""")
-        require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
-                and type(evidence[1]) is list and len(evidence[1]) == 1
-                and type(evidence[1][0]) is list and len(evidence[1][0]) == 2
-                and all(type(value) is int and value >= 0 for value in evidence[1][0]))
-        tab = tuple(evidence[1][0])
-        require(self.tab is None or tab == self.tab)
-        self.tab = tab
-        self.live_targets()
+        with boundary('first-worker-validation') if self.first_diagnostic else nullcontext():
+            require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
+                    and type(evidence[1]) is list and len(evidence[1]) == 1
+                    and type(evidence[1][0]) is list and len(evidence[1][0]) == 2
+                    and all(type(value) is int and value >= 0 for value in evidence[1][0]))
+            tab = tuple(evidence[1][0])
+            require(self.tab is None or tab == self.tab)
+            self.tab = tab
+        with boundary('first-worker-inventory') if self.first_diagnostic else nullcontext():
+            self.live_targets()
 
     def open(self):
         with boundary('action-target'):
             previous = self.popup_id
-            require('popup' not in self.live_targets())
+            with boundary('first-action-inventory' if self.first_diagnostic else 'action-target'):
+                require('popup' not in self.live_targets())
             self.targets.accepted_popup = True
-            with self.worker() as session:
-                require(evaluate(self.client, session,
-                                 '(async () => { await chrome.action.openPopup(); return true; })()') is True)
-            target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
-            require(target is not None and target != previous)
+            with self.worker(action=True) as session:
+                with boundary('first-action-call' if self.first_diagnostic else 'action-target'):
+                    require(evaluate(self.client, session,
+                                     '(async () => { await chrome.action.openPopup(); return true; })()') is True)
+            with boundary('first-action-target' if self.first_diagnostic else 'action-target'):
+                target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
+                require(target is not None and target != previous)
             self.popup_id = target
-            self.popup_session = self.attach(target)
-            self.frame_id = self.frame()
+            with boundary('first-action-attach' if self.first_diagnostic else 'action-target'):
+                self.popup_session = self.attach(target)
+            with boundary('first-action-frame' if self.first_diagnostic else 'action-target'):
+                self.frame_id = self.frame()
             self.epoch = None
 
     def frame(self):
@@ -1007,8 +1038,11 @@ class Toolbar:
             require(taken and current() == start)
 
     def wait_status(self, choices, span=5):
-        return wait_for(lambda: (view['status'], view) if (view := self.snapshot()).get('status') in choices else None,
-                        self.client.deadline, span)
+        def inspect():
+            with boundary('first-action-snapshot') if self.first_diagnostic else nullcontext():
+                view = self.snapshot()
+            return (view['status'], view) if view.get('status') in choices else None
+        return wait_for(inspect, self.client.deadline, span)
 
 
 def startup_time(deadline):
@@ -1497,10 +1531,13 @@ def journey(toolbar, capture, stage):
 
     with boundary('action-target'):
         toolbar.open()
-        require(toolbar.wait_status({''}) is not None)
+        with boundary('first-action-status'):
+            require(toolbar.wait_status({''}) is not None)
         if toolbar.revision == 'changed':
-            require(wait_for(lambda: toolbar.snapshot()['controls']['approved-read']['enabled'],
-                             client.deadline, 5))
+            with boundary('first-action-enabled'):
+                require(wait_for(lambda: toolbar.snapshot()['controls']['approved-read']['enabled'],
+                                 client.deadline, 5))
+    toolbar.first_diagnostic = False
     toolbar.focus('approved-read', '', site=False, allow='hidden')
     toolbar.observe(capture, 'initial', '', site=False, allow='hidden', active='approved-read')
     stage('initial')

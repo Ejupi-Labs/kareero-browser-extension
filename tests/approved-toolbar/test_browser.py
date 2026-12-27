@@ -439,6 +439,98 @@ class EarlyDiagnosticTests(unittest.TestCase):
                 self.assertEqual(client.request.call_count, int(len(alive) == 2))
 
 
+class FirstToolbarDiagnosticsTests(unittest.TestCase):
+    def toolbar(self):
+        from unittest.mock import Mock
+        client = Mock(deadline=100)
+        client.request.return_value = {}
+        targets = Mock()
+        toolbar = browser.Toolbar(client, targets, 'full', 'changed', {}, 42)
+        toolbar.live_targets = Mock(return_value={'worker': 'w'})
+        toolbar.attach = Mock(return_value='session')
+        toolbar.frame = Mock(return_value=('frame', 'epoch'))
+        return toolbar
+
+    def test_worker_first_boundaries_and_original_failure_survives_failed_detach(self):
+        from unittest.mock import patch
+        cases = ('discovery', 'attach', 'read', 'release', 'validation', 'inventory', 'read-and-release')
+        for case in cases:
+            toolbar = self.toolbar()
+            if case == 'discovery': toolbar.live_targets.return_value = {}
+            if case == 'attach': toolbar.attach.side_effect = ValueError('private')
+            if case in ('release', 'read-and-release'): toolbar.client.request.side_effect = ValueError('private')
+            if case == 'inventory': toolbar.live_targets.side_effect = [{'worker': 'w'}, ValueError('private')]
+            evidence = [False, [[1, 2]], []] if case != 'validation' else [True, [[1, 2]], []]
+            failure = ValueError('private') if case in ('read', 'read-and-release') else None
+            label = {'discovery': 'first-worker-discovery', 'attach': 'first-worker-attach',
+                     'read': 'first-worker-read', 'read-and-release': 'first-worker-read',
+                     'release': 'first-worker-release', 'validation': 'first-worker-validation',
+                     'inventory': 'first-worker-inventory'}[case]
+            def wait(predicate, *_): return predicate()
+            with (self.subTest(case=case), patch.object(browser, 'wait_for', side_effect=wait),
+                  patch.object(browser, 'evaluate', side_effect=failure, return_value=evidence),
+                  self.assertRaisesRegex(browser.BrowserFailure, '^' + label + '$')):
+                toolbar.guard_no_grant()
+            if case in ('read', 'read-and-release', 'release', 'validation', 'inventory'):
+                toolbar.client.request.assert_called_once_with('Target.detachFromTarget', {'sessionId': 'session'})
+
+    def test_first_action_boundaries_and_order_without_extra_calls(self):
+        from unittest.mock import patch
+        for case in ('inventory', 'worker-discovery', 'worker-attach', 'call', 'release', 'target', 'attach', 'frame', 'success'):
+            toolbar = self.toolbar()
+            toolbar.live_targets.side_effect = [{'worker': 'w'}, {'worker': 'w'}, {'worker': 'w', 'popup': 'p'}]
+            if case == 'inventory': toolbar.live_targets.side_effect = [{'worker': 'w', 'popup': 'p'}]
+            if case == 'worker-discovery': toolbar.live_targets.side_effect = [{'worker': 'w'}, {}]
+            if case == 'worker-attach': toolbar.attach.side_effect = ValueError('private')
+            if case == 'release': toolbar.client.request.side_effect = ValueError('private')
+            if case == 'target': toolbar.live_targets.side_effect = [{'worker': 'w'}, {'worker': 'w'}, {'worker': 'w'}]
+            if case == 'attach': toolbar.attach.side_effect = ['session', ValueError('private')]
+            if case == 'frame': toolbar.frame.side_effect = ValueError('private')
+            def wait(predicate, *_): return predicate()
+            label = 'first-action-worker-release' if case == 'release' else 'first-action-' + case
+            with (self.subTest(case=case), patch.object(browser, 'wait_for', side_effect=wait),
+                  patch.object(browser, 'evaluate', return_value=case != 'call') as evaluate):
+                if case == 'success':
+                    toolbar.open()
+                    self.assertEqual(toolbar.popup_id, 'p')
+                    self.assertEqual(toolbar.attach.call_args_list[0].args, ('w',))
+                    self.assertEqual(toolbar.attach.call_args_list[1].args, ('p',))
+                    toolbar.client.request.assert_called_once_with('Target.detachFromTarget', {'sessionId': 'session'})
+                    evaluate.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^' + label + '$'):
+                        toolbar.open()
+
+    def test_first_snapshot_is_the_existing_status_read_and_later_reads_keep_old_behavior(self):
+        from unittest.mock import Mock, patch
+        toolbar = self.toolbar()
+        toolbar.snapshot = Mock(side_effect=ValueError('private'))
+        with patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^first-action-snapshot$'):
+                toolbar.wait_status({''})
+            toolbar.first_diagnostic = False
+            with self.assertRaises(ValueError):
+                toolbar.wait_status({''})
+        self.assertEqual(toolbar.snapshot.call_count, 2)
+
+    def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
+        from unittest.mock import Mock, patch
+        for case in ('status', 'enabled'):
+            toolbar = Mock()
+            toolbar.client = Mock(deadline=100)
+            toolbar.targets = Mock(invalid=False)
+            toolbar.revision = 'changed'
+            toolbar.wait_status.return_value = None if case == 'status' else ('', {})
+            toolbar.snapshot.return_value = {'controls': {'approved-read': {'enabled': False}}}
+            with (self.subTest(case=case), patch.object(browser, 'first_browser_reply', return_value={'product': 'Chrome/159.0.8154.112'}),
+                  patch.object(browser, 'confirm_startup'), patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+                  self.assertRaisesRegex(browser.BrowserFailure, '^first-action-' + case + '$')):
+                browser.journey(toolbar, Mock(), Mock())
+            toolbar.focus.assert_not_called()
+            toolbar.wait_status.assert_called_once_with({''})
+            self.assertEqual(toolbar.snapshot.call_count, int(case == 'enabled'))
+
+
 class StartupSandboxTests(unittest.TestCase):
     blank = {'targetId': 'blank', 'url': 'about:blank', 'type': 'page'}
     worker = {'targetId': 'worker', 'url': browser.EXTENSION + 'browser-session.mjs',
