@@ -92,11 +92,14 @@ EVAL_CLASSES = ('command', 'context', 'transport', 'timeout', 'detached', 'targe
                 'result', 'value', 'oversized', 'nontrue')
 FAILURE_STAGES += tuple(f'{phase}-{kind}' for phase in ('worker-eval', 'action-eval') for kind in EVAL_CLASSES)
 WORKER_OPERATIONS = ('tabs-query', 'permissions-contains', 'permissions-get-all')
-FIRST_WORKER_OPERATIONS = ('tabs-missing', 'tabs-not-callable', 'tabs-sync', 'tabs-rejected')
+FIRST_WORKER_OPERATIONS = ('tabs-missing', 'tabs-not-callable', 'tabs-sync', 'tabs-rejected',
+                           'tabs-accessor', 'tabs-lookup', 'tabs-invocation')
 FAILURE_STAGES += tuple('worker-eval-' + operation for operation in WORKER_OPERATIONS + FIRST_WORKER_OPERATIONS)
 ACTION_EVENT_REASONS = tuple(f'action-event-{event}-{reason}'
     for event in ('created', 'changed')
     for reason in ('shape', 'parent', 'context', 'identity', 'lifetime', 'address', 'order', 'owner'))
+ACTION_EVENT_REASONS += tuple(f'action-event-changed-{reason}' for reason in
+    ('unsupported-type', 'kind-direction', 'kind-before-address', 'kind-after-address'))
 ACTION_EVENT_REASONS += ('action-event-destroyed-lifetime',)
 FAILURE_STAGES += ACTION_EVENT_REASONS
 
@@ -258,7 +261,8 @@ class Targets:
     def popup_shape(self, target, method=None):
         identifier, kind, context = (target.get(key) for key in ('targetId', 'type', 'browserContextId'))
         self.event_check(self.valid_identity(identifier), method, 'identity')
-        self.event_check(kind in ('page', 'other'), method, 'shape')
+        self.event_check(kind in ('page', 'other'), method,
+                         'unsupported-type' if method == 'Target.targetInfoChanged' else 'shape')
         self.event_check(self.valid_identity(context), method, 'context')
         self.event_check(not {'openerId', 'openerFrameId', 'parentFrameId', 'parentId', 'subtype'}.intersection(target), method, 'parent')
         self.event_check(target.get('canAccessOpener', False) is False, method, 'parent')
@@ -281,10 +285,19 @@ class Targets:
         else:
             self.event_check(method == 'Target.targetInfoChanged', method, 'order')
             self.event_check(shape[0] == self.popup[0], method, 'identity')
-            self.event_check(shape[1] == self.popup[1], method, 'shape')
+            changed_kind = shape[1] != self.popup[1]
+            if changed_kind:
+                self.event_check(self.popup[1] == 'other' and shape[1] == 'page', method, 'kind-direction')
+                self.event_check(self.pending, method, 'kind-after-address')
+                self.event_check(url == self.popup_url, method, 'kind-before-address')
             self.event_check(shape[2] == self.popup[2], method, 'context')
             self.event_check(url == self.popup_url, method, 'address')
             self.event_check(not self.pending or self.opening is not None, method, 'lifetime')
+            if changed_kind:
+                self.event_check(self.opening is not None and self.worker_seen == self.opening[0]
+                                 and self.blank is not None and self.blank_context == self.opening[1],
+                                 method, 'owner')
+                self.popup = shape
             self.pending = False
 
     def kind(self, target):
@@ -1181,11 +1194,11 @@ class Toolbar:
         with self.worker() as session:
             with boundary('first-worker-read') if self.first_diagnostic else nullcontext():
                 query = ("""let api, query, pending;
-              try { api = chrome.tabs; } catch { return 'tabs-sync'; }
+              try { api = chrome.tabs; } catch { return 'tabs-accessor'; }
               if (api == null) return 'tabs-missing';
-              try { query = api.query; } catch { return 'tabs-sync'; }
+              try { query = api.query; } catch { return 'tabs-lookup'; }
               if (typeof query !== 'function') return 'tabs-not-callable';
-              try { pending = Reflect.apply(query, api, [{}]); } catch { return 'tabs-sync'; }
+              try { pending = Reflect.apply(query, api, [{}]); } catch { return 'tabs-invocation'; }
               try { tabs = await pending; } catch { return 'tabs-rejected'; }"""
                          if self.first_diagnostic else
                          "try { tabs = await chrome.tabs.query({}); } catch { return 'tabs-query'; }")

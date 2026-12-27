@@ -568,7 +568,7 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
 const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
 (async () => {
   const results = [];
-  for (const mode of ['missing', 'noncallable', 'sync', 'reject', 'success']) {
+  for (const mode of ['missing', 'accessor', 'lookup', 'noncallable', 'sync', 'reject', 'success']) {
     let calls = 0, correct = true;
     const tabs = {query: function(arg) {
       calls++; correct = correct && this === tabs && arguments.length === 1 &&
@@ -578,8 +578,10 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
       return Promise.resolve([{id: 1, windowId: 2}]);
     }};
     if (mode === 'noncallable') tabs.query = 4;
+    if (mode === 'lookup') Object.defineProperty(tabs, 'query', {get() { throw new Error('private'); }});
     const chrome = {tabs: mode === 'missing' ? undefined : tabs,
       permissions: {contains: async () => false, getAll: async () => ({origins: []})}};
+    if (mode === 'accessor') Object.defineProperty(chrome, 'tabs', {get() { throw new Error('private'); }});
     const result = await eval(expression);
     results.push([result, calls, correct]);
   }
@@ -589,8 +591,8 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
         result = subprocess.run(['node', '-e', script], input=expression, text=True,
                                 capture_output=True, timeout=5, check=True)
         self.assertEqual(json.loads(result.stdout), [
-            ['tabs-missing', 0, True], ['tabs-not-callable', 0, True],
-            ['tabs-sync', 1, True], ['tabs-rejected', 1, True],
+            ['tabs-missing', 0, True], ['tabs-accessor', 0, True], ['tabs-lookup', 0, True],
+            ['tabs-not-callable', 0, True], ['tabs-invocation', 1, True], ['tabs-rejected', 1, True],
             [[False, [[1, 2]], []], 1, True]])
 
     def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
@@ -747,6 +749,8 @@ class PopupIdentityTests(unittest.TestCase):
             'direct': ([self.event('Created', popup)], popup),
             'pending': ([self.event('Created', pending), self.event('InfoChanged', popup)], popup),
             'inventory-only': ([], popup),
+            'inventory-resolve': ([self.event('Created', pending)], {**popup, 'type': 'page'}),
+            'inventory-kind-mismatch': ([self.event('Created', pending)], popup),
             'no-created': ([self.event('InfoChanged', pending)], popup),
             'empty-known': ([self.event('InfoChanged', {**self.blank, 'url': ''})], popup),
             'changed-owner': ([self.event('InfoChanged', {**worker, 'targetId': 'replaced'})], popup),
@@ -771,7 +775,23 @@ class PopupIdentityTests(unittest.TestCase):
                                 self.event('Created', {**popup, 'targetId': 'second'})], popup),
             'duplicate': ([self.event('Created', pending), self.event('Created', popup)], popup),
             'changed-kind': ([self.event('Created', pending),
-                              self.event('InfoChanged', {**popup, 'type': 'page'})], popup),
+                              self.event('InfoChanged', {**popup, 'type': 'page'})], {**popup, 'type': 'page'}),
+            'kind-empty': ([self.event('Created', pending), self.event('InfoChanged',
+                           {**pending, 'type': 'page'})], popup),
+            'kind-reverse': ([self.event('Created', {**pending, 'type': 'page'}),
+                              self.event('InfoChanged', popup)], popup),
+            'kind-late': ([self.event('Created', popup), self.event('InfoChanged',
+                          {**popup, 'type': 'page'})], popup),
+            'kind-crossed': ([self.event('Created', pending), self.event('InfoChanged',
+                             {**popup, 'type': 'page', 'browserContextId': 'foreign'})], popup),
+            'kind-replaced': ([self.event('Created', pending), self.event('InfoChanged',
+                              {**popup, 'type': 'page', 'targetId': 'other'})], popup),
+            'kind-parent': ([self.event('Created', pending), self.event('InfoChanged',
+                           {**popup, 'type': 'page', 'openerId': 'blank'})], popup),
+            'kind-unsupported': ([self.event('Created', pending), self.event('InfoChanged',
+                                {**popup, 'type': 'iframe'})], popup),
+            'kind-twice': ([self.event('Created', pending), self.event('InfoChanged',
+                           {**popup, 'type': 'page'}), self.event('InfoChanged', popup)], popup),
             'lost': ([self.event('Created', pending),
                       {'method': 'Target.targetDestroyed', 'params': {'targetId': 'popup'}}], popup),
             'reuse': ([self.event('Created', previous)], previous),
@@ -789,6 +809,8 @@ class PopupIdentityTests(unittest.TestCase):
             yield from events
             yield {'id': 4, 'sessionId': 'worker-session', 'result': {'result': {'value': True}}}
             yield {'id': 5, 'result': {}}
+            if scenario in ('inventory-resolve', 'inventory-kind-mismatch'):
+                yield self.event('InfoChanged', {**popup, 'type': 'page'})
             yield {'id': 6, 'result': {'targetInfos': [*start, offered]}}
             yield {'id': 7, 'result': {'sessionId': 'popup-session'}}
 
@@ -804,7 +826,7 @@ class PopupIdentityTests(unittest.TestCase):
             methods.append(browser.json.loads(packet[:-1])['method'])
             return len(packet)
 
-        positive = scenario in ('direct', 'pending')
+        positive = scenario in ('direct', 'pending', 'changed-kind', 'inventory-resolve')
         with (patch.object(browser.time, 'monotonic', return_value=0),
               patch.object(client, 'transfer'), patch.object(browser.os, 'write', side_effect=write),
               patch.object(client, 'message', side_effect=replies()),
@@ -831,10 +853,13 @@ class PopupIdentityTests(unittest.TestCase):
 
     def test_both_opens_require_creation_and_confirmed_live_membership(self):
         for later in (False, True):
-            for scenario in ('direct', 'pending', 'inventory-only', 'no-created', 'empty-known',
+            for scenario in ('direct', 'pending', 'inventory-resolve', 'inventory-kind-mismatch',
+                             'inventory-only', 'no-created', 'empty-known',
                              'missing-context', 'different-context', 'missing-url', 'wrong-role', 'wrong-address',
                              'opener', 'parent', 'subtype', 'malformed', 'second-created', 'duplicate',
-                             'changed-kind', 'lost', 'unresolved', 'late-resolution', 'crossed-inventory',
+                             'changed-kind', 'kind-empty', 'kind-reverse', 'kind-late', 'kind-crossed',
+                             'kind-replaced', 'kind-parent', 'kind-unsupported', 'kind-twice',
+                             'lost', 'unresolved', 'late-resolution', 'crossed-inventory',
                              'known-empty-change'):
                 with self.subTest(later=later, scenario=scenario):
                     self.exercise(scenario, later)
@@ -858,7 +883,14 @@ class PopupIdentityTests(unittest.TestCase):
             'malformed': 'action-event-created-identity',
             'second-created': 'action-event-created-order',
             'duplicate': 'action-event-created-order',
-            'changed-kind': 'action-event-changed-shape',
+            'kind-empty': 'action-event-changed-kind-before-address',
+            'kind-reverse': 'action-event-changed-kind-direction',
+            'kind-late': 'action-event-changed-kind-after-address',
+            'kind-crossed': 'action-event-changed-context',
+            'kind-replaced': 'action-event-changed-identity',
+            'kind-parent': 'action-event-changed-parent',
+            'kind-unsupported': 'action-event-changed-unsupported-type',
+            'kind-twice': 'action-event-changed-kind-direction',
             'known-empty-change': 'action-event-changed-address',
             'lost': 'action-event-destroyed-lifetime',
         }
@@ -891,6 +923,28 @@ class PopupIdentityTests(unittest.TestCase):
             toolbar.open()
         client.request.assert_called_once_with('Target.getTargets')
         self.assertIsNone(gate.opening)
+
+    def test_closed_event_labels_reject_forged_created_transition(self):
+        for reason in ('unsupported-type', 'kind-direction', 'kind-before-address', 'kind-after-address'):
+            forged = 'action-event-created-' + reason
+            self.assertNotIn(forged, browser.ACTION_EVENT_REASONS)
+            self.assertNotIn(forged, browser.FAILURE_STAGES)
+            with self.subTest(reason=reason), self.assertRaisesRegex(browser.BrowserFailure, '^first-action-call$'):
+                with browser.boundary('first-action-call'):
+                    raise browser.BrowserFailure(forged)
+            self.assertIn('action-event-changed-' + reason, browser.FAILURE_STAGES)
+
+    def test_confirmed_original_cannot_change_kind_after_action_closes(self):
+        gate = browser.Targets('full')
+        worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker'}
+        popup = {'targetId': 'popup', 'url': gate.popup_url, 'type': 'other', 'browserContextId': 'context'}
+        gate.verify([self.blank, worker], popup_allowed=False)
+        gate.arm_open('worker', 'context')
+        gate.event('Target.targetCreated', {'targetInfo': popup})
+        gate.retire_open('popup')
+        gate.event('Target.targetInfoChanged', {'targetInfo': {**popup, 'type': 'page'}})
+        self.assertTrue(gate.invalid)
+        self.assertFalse(gate.confirmed_popup('popup'))
 
     def test_pending_inventory_is_not_confirmation_and_late_resolution_is_rejected(self):
         gate = browser.Targets('full')
