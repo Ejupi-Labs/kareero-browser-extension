@@ -104,9 +104,12 @@ ACTION_EVENT_REASONS += tuple(f'action-event-changed-{reason}' for reason in
 ACTION_EVENT_REASONS += ('action-event-destroyed-lifetime',)
 FAILURE_STAGES += ACTION_EVENT_REASONS
 FOCUS_STAGES = ('initial', 'offer', 'return', 'end')
-FOCUS_FAILURES = ('snapshot', 'content', 'document', 'control', 'enabled', 'ring', 'view', 'key', 'exhausted')
+FOCUS_FAILURES = ('snapshot', 'content', 'document', 'control', 'enabled', 'ring', 'view', 'key', 'exhausted', 'lines')
 FAILURE_STAGES += tuple(f'focus-{stage}-{failure}' for stage in FOCUS_STAGES for failure in FOCUS_FAILURES)
-FAILURE_STAGES += ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant')
+FAILURE_STAGES += ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant', 'popup-lines')
+OFFER_STATUS = ('empty', 'checking', 'unavailable', 'unconfirmed', 'other', 'unread')
+OFFER_RECEIPT = ('none', 'refused', 'closed', 'offered', 'offered-closed', 'conflict')
+FAILURE_STAGES += tuple(f'offer-timeout-{status}-{receipt}' for status in OFFER_STATUS for receipt in OFFER_RECEIPT)
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -1133,17 +1136,46 @@ def popup_view(raw, package, revision, status, *, site, allow, active=None):
         require(raw['site'] is not None and raw['site']['visible'] and raw['site']['text'] == SITE)
     else:
         require(raw['site'] is None or (not raw['site']['visible'] and raw['site']['text'] == ''))
-    lines = {'Kareero Companion', *(LABELS[name] for name, value in controls.items() if value['visible'])}
-    if revision == 'changed':
+    observed = raw['lines']
+    if revision == 'original':
+        names = (['attachment', 'attachment-with-receipt'] if package == 'full' else []) + ['approved-read', 'allow-origin', 'stop']
+        labels = [LABELS[name] for name in names if controls[name]['visible']]
+        tail = ([status] if status else []) + ([SITE] if site else [])
+        valid = (type(observed) is list and all(type(line) is str and line and line == line.strip() for line in observed)
+                 and observed[:1] == ['Kareero Companion'] and (not tail or observed[-len(tail):] == tail))
+        body = observed[1:len(observed) - len(tail) if tail else None] if valid else []
+        offset = 0
+        for line in body:
+            remaining = line
+            while remaining and offset < len(labels):
+                label = labels[offset]
+                if not remaining.startswith(label):
+                    break
+                remaining = remaining[len(label):]
+                offset += 1
+                if remaining:
+                    if not remaining.startswith(' '):
+                        break
+                    remaining = remaining.lstrip(' ')
+                    if not remaining:
+                        break
+            if remaining:
+                valid = False
+                break
+        if not valid or offset != len(labels):
+            raise BrowserFailure('popup-lines')
+    else:
+        lines = {'Kareero Companion', *(LABELS[name] for name, value in controls.items() if value['visible'])}
         lines.add('Open the page you approved in Kareero.')
         if package == 'full':
             lines.add('Use the current tab')
-    if status:
-        lines.add(status)
-    if site:
-        lines.add(SITE)
-    require(type(raw['lines']) is list and all(type(line) is str for line in raw['lines'])
-            and len(raw['lines']) == len(lines) and set(raw['lines']) == lines)
+        if status:
+            lines.add(status)
+        if site:
+            lines.add(SITE)
+        if not (type(observed) is list and all(type(line) is str for line in observed)
+                and len(observed) == len(lines) and set(observed) == lines):
+            raise BrowserFailure('popup-lines')
     if active is not None:
         require(raw['focused'] and raw['active'] == active and controls[active]['focusVisible'])
         x, y, width, height = controls[active]['rectangle']
@@ -1162,6 +1194,7 @@ class Toolbar:
         self.frame_id = None
         self.epoch = None
         self.first_diagnostic = True
+        self.offer_status = 'unread'
 
     def live_targets(self, popup_allowed=True):
         reply = self.client.request('Target.getTargets')
@@ -1373,6 +1406,8 @@ class Toolbar:
                     stop('snapshot')
                 try:
                     view = popup_view(raw, self.package, self.revision, status, site=site, allow=allow)
+                except BrowserFailure as error:
+                    stop('lines' if str(error) == 'popup-lines' else 'content')
                 except Exception:
                     stop('content')
                 if not view['focused']:
@@ -1433,8 +1468,34 @@ class Toolbar:
         def inspect():
             with boundary('first-action-snapshot') if self.first_diagnostic else nullcontext():
                 view = self.snapshot()
+            self.offer_status = offer_status_category(view.get('status'))
             return (view['status'], view) if view.get('status') in choices else None
         return wait_for(inspect, self.client.deadline, span)
+
+
+def offer_status_category(value):
+    if type(value) is not str:
+        return 'unread'
+    if value == '':
+        return 'empty'
+    if value == 'Checking the approved page…':
+        return 'checking'
+    if value in ('Kareero could not confirm the browser session. Choose End session before trying again.',
+                 'No active Kareero browser session.', 'Kareero browser session unavailable.'):
+        return 'unavailable'
+    if value in (UNCONFIRMED, PENDING):
+        return 'unconfirmed'
+    return 'other'
+
+
+def offer_receipt_category():
+    try:
+        found = markers()
+    except (BrowserFailure, OSError, ValueError):
+        return 'conflict'
+    return {frozenset(): 'none', frozenset({'refused'}): 'refused', frozenset({'closed'}): 'closed',
+            frozenset({'offered'}): 'offered', frozenset({'offered', 'closed'}): 'offered-closed'}.get(
+                frozenset(found), 'conflict')
 
 
 def startup_time(deadline):
@@ -1937,8 +1998,11 @@ def journey(toolbar, capture, stage):
     with boundary('first-open-key'):
         toolbar.key('Enter')
     offered_status = ORIGINAL_OFFERED if toolbar.revision == 'original' else OFFERED
+    toolbar.offer_status = 'unread'
     with boundary('first-offer-arrival'):
-        require(toolbar.wait_status({offered_status}) is not None)
+        if toolbar.wait_status({offered_status}) is None:
+            status = toolbar.offer_status if toolbar.offer_status in OFFER_STATUS else 'unread'
+            raise BrowserFailure(f'offer-timeout-{status}-{offer_receipt_category()}')
     with boundary('first-offer-receipt'):
         require(wait_for(lambda: markers(pending=True) == {'offered'}, client.deadline, 3))
     offered_at, offered_clock = time.monotonic(), time.time()

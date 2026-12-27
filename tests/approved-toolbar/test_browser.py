@@ -697,6 +697,7 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
             for reason in browser.FOCUS_FAILURES:
                 raw = make()
                 if reason == 'content': raw['headings'] = []
+                if reason == 'lines': raw['lines'] = ['Kareero Companion', 'unexpected']
                 if reason == 'document': raw['focused'] = False
                 if reason == 'control': raw['active'] = 'foreign'
                 if reason == 'enabled': raw['controls']['approved-read']['enabled'] = False
@@ -721,6 +722,79 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
         with self.assertRaisesRegex(browser.BrowserFailure, '^focus$'):
             with browser.boundary('focus'):
                 raise browser.BrowserFailure('focus-initial-private')
+
+    def test_original_inline_lines_and_independent_geometry(self):
+        def box(name, visible=True):
+            return {'rectangle': [0, 0, 20, 20], 'visible': visible, 'enabled': True,
+                    'text': browser.LABELS[name], 'focusVisible': True}
+        controls = {name: box(name, name != 'allow-origin') for name in
+                    ('attachment', 'attachment-with-receipt', 'approved-read', 'allow-origin', 'stop')}
+        names = [browser.LABELS[name] for name in ('attachment', 'attachment-with-receipt', 'approved-read', 'stop')]
+        raw = {'url': browser.EXTENSION + browser.PACKAGES['full'][1], 'action': True,
+               'headings': ['Kareero Companion'], 'width': 300, 'height': 300, 'epoch': 1,
+               'status': '', 'site': None, 'controls': controls, 'focused': True, 'active': 'approved-read', 'lines': []}
+        for lines in (['Kareero Companion', *names], ['Kareero Companion', ' '.join(names)],
+                      ['Kareero Companion', ' '.join(names[:2]), names[2], names[3]]):
+            raw['lines'] = lines
+            self.assertIs(browser.popup_view(raw, 'full', 'original', '', site=False, allow='hidden'), raw)
+        for lines in (['Kareero Companion', names[1], names[0], *names[2:]],
+                      ['Kareero Companion', names[0], names[1], names[2]],
+                      ['Kareero Companion', *names, names[-1]],
+                      ['Kareero Companion', names[0], names[1][:10], names[1][10:], *names[2:]],
+                      ['Kareero Companion', ' '.join(names) + ' extra'],
+                      ['Kareero Companion', names[0].replace(' ', '\t', 1), *names[1:]]):
+            raw['lines'] = lines
+            with self.subTest(lines=lines), self.assertRaisesRegex(browser.BrowserFailure, '^popup-lines$'):
+                browser.popup_view(raw, 'full', 'original', '', site=False, allow='hidden')
+        raw['lines'] = ['Kareero Companion', *names]
+        raw['controls']['attachment']['rectangle'] = [float('nan'), 0, 20, 20]
+        with self.assertRaisesRegex(browser.BrowserFailure, '^browser-guard$'):
+            browser.popup_view(raw, 'full', 'original', '', site=False, allow='hidden')
+
+    def test_offer_timeout_final_category_and_bounded_receipt(self):
+        from unittest.mock import Mock, patch
+        for status, category in ((None, 'unread'), ('', 'empty'), ('Checking the approved page…', 'checking'),
+                                 ('No active Kareero browser session.', 'unavailable'),
+                                 (browser.UNCONFIRMED, 'unconfirmed'), ('private text', 'other')):
+            self.assertEqual(browser.offer_status_category(status), category)
+        for receipt, category in ((set(), 'none'), ({'refused'}, 'refused'), ({'closed'}, 'closed'),
+                                  ({'offered'}, 'offered'), ({'offered', 'closed'}, 'offered-closed'),
+                                  ({'denied'}, 'conflict'), ({'refused', 'offered'}, 'conflict')):
+            with patch.object(browser, 'markers', return_value=receipt) as read:
+                self.assertEqual(browser.offer_receipt_category(), category)
+                read.assert_called_once_with()
+        with patch.object(browser, 'markers', side_effect=OSError('private')):
+            self.assertEqual(browser.offer_receipt_category(), 'conflict')
+        toolbar = self.toolbar()
+        toolbar.first_diagnostic = False
+        toolbar.snapshot = Mock(side_effect=[{'status': ''}, {'status': 'Checking the approved page…'}, {'status': 'private'}])
+        with patch.object(browser, 'wait_for', side_effect=lambda inspect, *_: [inspect() for _ in range(3)] and None):
+            self.assertIsNone(toolbar.wait_status({'offer'}))
+        self.assertEqual(toolbar.offer_status, 'other')
+        self.assertEqual(toolbar.snapshot.call_count, 3)
+        import review
+        self.assertNotIn('offer-timeout-private-none', review.CHECKPOINTS)
+        self.assertIn('offer-timeout-other-conflict', review.CHECKPOINTS)
+
+    def test_offer_expiry_uses_one_fixture_read_after_last_existing_snapshot(self):
+        from unittest.mock import Mock, call, patch
+        toolbar = Mock()
+        toolbar.client = Mock(deadline=100)
+        toolbar.revision = 'original'
+        def wait(choices):
+            if choices == {''}:
+                return ('', {})
+            toolbar.offer_status = 'checking'
+            return None
+        toolbar.wait_status.side_effect = wait
+        with (patch.object(browser, 'first_browser_reply', return_value={'product': 'Chrome/159.0.8154.112'}),
+              patch.object(browser, 'confirm_startup'), patch.object(browser, 'markers', return_value={'offered'}) as receipt,
+              self.assertRaisesRegex(browser.BrowserFailure, '^offer-timeout-checking-offered$')):
+            browser.journey(toolbar, Mock(), Mock())
+        receipt.assert_called_once_with()
+        self.assertEqual(toolbar.key.call_args_list, [call('Enter')])
+        self.assertEqual(toolbar.wait_status.call_args_list, [call({''}), call({browser.ORIGINAL_OFFERED})])
+        self.assertEqual(toolbar.guard_no_grant.call_count, 1)
 
     def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
         from unittest.mock import Mock, patch
