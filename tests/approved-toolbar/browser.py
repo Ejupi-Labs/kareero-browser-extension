@@ -56,7 +56,8 @@ PROMPT_RESULTS = ('present', 'absent', 'binding', 'support', 'owner', 'owner-emp
                   'deadline', *TREE_REFUSALS)
 PROMPT_TRANSPORT_FAILURES = ('stdout', 'stderr', 'missing', 'malformed', 'unclosed', 'exit', 'interrupted')
 PROMPT_FAILURES = (*PROMPT_RESULTS[2:], *PROMPT_TRANSPORT_FAILURES)
-PROMPT_REPLIES = {(value + '\n').encode('ascii'): value for value in PROMPT_RESULTS}
+CLOSED_PROMPT_RESULTS = {'closed-present': 'present', 'closed-absent': 'absent'}
+PROMPT_REPLIES = {(value + '\n').encode('ascii'): value for value in (*PROMPT_RESULTS, *CLOSED_PROMPT_RESULTS)}
 PROMPT_REPLY_LIMIT = max(map(len, PROMPT_REPLIES))
 PROMPT_RETIREMENT = .15
 PROMPT_REFUSALS = (*(f'prompt-before-{result}' for result in ('present', *PROMPT_FAILURES)),
@@ -227,6 +228,7 @@ class Targets:
         self.worker_seen = None
         self.opening = None
         self.popup = None
+        self.destroyed_popup = None
         self.pending = False
         self.used_targets = set()
         self.invalid = False
@@ -434,6 +436,7 @@ class Targets:
                          or self.popup is not None and identifier == self.popup[0])):
                 self.action_failure = 'action-event-destroyed-lifetime'
             if self.popup is not None and identifier == self.popup[0]:
+                self.destroyed_popup = identifier
                 if self.opening is not None:
                     self.invalid = True
                 self.popup, self.pending = None, False
@@ -1220,8 +1223,11 @@ class Toolbar:
         self.first_diagnostic = True
         self.offer_status = 'unread'
 
-    def live_targets(self, popup_allowed=True):
-        reply = self.client.request('Target.getTargets')
+    def live_targets(self, popup_allowed=True, *, absolute=None):
+        if absolute is None:
+            reply = self.client.request('Target.getTargets')
+        else:
+            reply = self.client.request('Target.getTargets', absolute=absolute)
         return self.targets.verify(reply.get('targetInfos'), popup_allowed=popup_allowed)
 
     @contextmanager
@@ -1913,7 +1919,7 @@ def run_prompt_observer(command, environment, deadline):
                     raise BrowserFailure('browser-retirement') from None
 
 
-def prompt_state(toolbar, deadline=None):
+def prompt_state(toolbar, deadline=None, *, after_enter=False):
     if deadline is None:
         deadline = toolbar.client.deadline
     end = min(deadline, toolbar.client.deadline, time.monotonic() + 3)
@@ -1925,11 +1931,42 @@ def prompt_state(toolbar, deadline=None):
             return 'bus'
     except (AttributeError, TypeError, ValueError):
         return 'bus'
+    if type(toolbar.package) is not str or toolbar.package not in PACKAGES:
+        return 'unavailable'
     environment = {**toolbar.environment, 'KAREERO_PRIVATE_ACCESSIBILITY_GUID': validated[1] or ''}
     arguments = (*session_id, *access_id, int((end - PROMPT_RETIREMENT) * 1_000_000_000))
     try:
-        return run_prompt_observer(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
-                                    '--observe-native-prompt', str(toolbar.pid), *map(str, arguments)), environment, end)
+        # Only an exact target inventory plus the existing distinguished
+        # target's destruction can prove the toolbar closed after Enter.
+        def popup_binding():
+            try:
+                live = toolbar.live_targets(absolute=end)
+            except BrowserFailure as error:
+                if str(error) == 'browser-retirement':
+                    raise
+                return None
+            if live.get('popup') == toolbar.popup_id and toolbar.targets.confirmed_popup(toolbar.popup_id):
+                return 'open'
+            if ('popup' not in live and toolbar.targets.popup is None and not toolbar.targets.invalid
+                    and Targets.valid_identity(toolbar.popup_id) and toolbar.targets.destroyed_popup == toolbar.popup_id):
+                return 'closed'
+            return None
+
+        prior = popup_binding() if after_enter else None
+        if after_enter and prior is None:
+            return 'unavailable'
+        verdict = run_prompt_observer(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
+                                       '--observe-native-prompt', toolbar.package, str(toolbar.pid), *map(str, arguments)),
+                                      environment, end)
+        if verdict not in ('present', 'absent', *CLOSED_PROMPT_RESULTS):
+            return verdict
+        if not after_enter:
+            return verdict if verdict in ('present', 'absent') else 'dialog-other'
+        if time.monotonic() >= end or popup_binding() != prior or time.monotonic() >= end:
+            return 'unavailable'
+        if verdict in CLOSED_PROMPT_RESULTS:
+            return CLOSED_PROMPT_RESULTS[verdict] if prior == 'closed' else 'dialog-other'
+        return verdict if prior == 'open' else 'dialog-other'
     except OSError:
         return 'unavailable'
 
@@ -1952,7 +1989,7 @@ def wait_for_prompt(toolbar, expected, span):
     opposite = 'absent' if expected == 'present' else 'present'
     outcome = 'deadline'
     while time.monotonic() < deadline:
-        outcome = prompt_state(toolbar, deadline)
+        outcome = prompt_state(toolbar, deadline, after_enter=True)
         if outcome != opposite:
             return outcome
         remaining = deadline - time.monotonic()
@@ -1964,7 +2001,7 @@ def wait_for_prompt(toolbar, expected, span):
 def escape_owned(toolbar, prompt):
     # Check X ownership before and after the independent native sample.
     window = focused_window(toolbar)
-    require(prompt_state(toolbar) == prompt and focused_window(toolbar) == window)
+    require(prompt_state(toolbar, after_enter=prompt == 'present') == prompt and focused_window(toolbar) == window)
     desktop_command(('/usr/bin/xdotool', 'key', 'Escape'), toolbar.environment, toolbar.client)
 
 
@@ -1990,6 +2027,7 @@ ACCESS_OBJECT = '/org/a11y/bus'
 REGISTRY = 'org.a11y.atspi.Registry'
 ACCESSIBLE = 'org.a11y.atspi.Accessible'
 TEXT = 'org.a11y.atspi.Text'
+DOCUMENT = 'org.a11y.atspi.Document'
 ROOT_OBJECT = '/org/a11y/atspi/accessible/root'
 UNIQUE_NAME = re.compile(r':[0-9]{1,10}\.[0-9]{1,10}')
 OBJECT_PATH = re.compile(r'/org/a11y/atspi/accessible(?:/[A-Za-z0-9_]{1,80}){1,8}')
@@ -2129,7 +2167,7 @@ def require_native_child(reference, app):
     sample_require(reference != app, 'app-return')
 
 
-def scan_native_prompt(bus, atspi, app):
+def scan_native_prompt(bus, atspi, app, package):
     states, roles = atspi.StateType, atspi.Role
     dialogs, child_lists = [], []
     active, completed = set(), {}
@@ -2142,12 +2180,16 @@ def scan_native_prompt(bus, atspi, app):
         'ENTRY', 'PASSWORD_TEXT', 'LINK',
     ))
     shown_window = False
+    toolbars, verified = {}, {}
 
     def native_state(reference):
         flags = bus.accessible(reference, 'GetState', '(au)', reason='node-state')
         sample_require(type(flags) is list and len(flags) == 2 and
                        all(type(flag) is int and 0 <= flag < 2**32 for flag in flags), 'node-state')
-        return lambda flag: bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
+        return tuple(flags)
+
+    def has(flags, state):
+        return bool(flags[int(state) // 32] & (1 << (int(state) % 32)))
 
     def native_role(reference):
         role = bus.accessible(reference, 'GetRole', '(u)', reason='node-role')
@@ -2159,35 +2201,43 @@ def scan_native_prompt(bus, atspi, app):
         except (ValueError, OverflowError, TypeError):
             raise PromptSampleFailure('node-role') from None
 
-    def visit(reference, depth, ancestors_shown=True, dialog=None):
-        nonlocal shown_window
-        sample_require(len(active) + len(completed) < 480 and depth <= 24, 'tree-limit')
-        require_native_child(reference, app)
-        sample_require(reference not in active, 'ancestor-cycle')
-        if reference in completed:
-            raise PromptSampleFailure(completed[reference])
-        role, has = native_role(reference), native_state(reference)
-        sample_require(not has(states.DEFUNCT), 'node-defunct')
-        if role in opaque_roles:
-            completed[reference] = 'shared-opaque'
-            return
-        active.add(reference)
-        shown = ancestors_shown and has(states.VISIBLE) and has(states.SHOWING)
-        if shown and role in window_roles:
-            shown_window = True
-        if shown and role in dialog_roles:
-            sample_require(dialog is None, 'dialog-nested')
-            dialog = {'buttons': [], 'text': []}
-            dialogs.append(dialog)
-        if shown and dialog is not None:
+    def own_facts(reference):
+        role, flags = native_role(reference), native_state(reference)
+        sample_require(not has(flags, states.DEFUNCT), 'node-defunct')
+        return role, flags
+
+    def showing(flags):
+        return has(flags, states.VISIBLE) and has(flags, states.SHOWING)
+
+    def toolbar_document(reference):
+        for name, expected in (('URI', EXTENSION + PACKAGES[package][1]), ('Title', 'Kareero Companion')):
+            observed = bus.accessible(reference, 'GetAttributeValue', '(s)', ('(s)', (name,)),
+                                      DOCUMENT, reason='dialog-data')
+            sample_require(type(observed) is str and observed == expected, 'dialog-other')
+
+    def canonical_parent(reference):
+        value = bus.accessible(reference, 'Get', '(v)', ('(ss)', (ACCESSIBLE, 'Parent')),
+                               PROPERTIES, inner='(so)', reason='dialog-data')
+        sample_require(type(value) is tuple and len(value) == 2 and all(type(item) is str for item in value)
+                       and UNIQUE_NAME.fullmatch(value[0]) is not None and OBJECT_PATH.fullmatch(value[1]) is not None
+                       and len(value[1]) <= 180, 'dialog-data')
+        sample_require(value[0] == app[0] and value != reference, 'node-owner')
+        return value
+
+    def read_question(dialog):
+        evidence = {'buttons': [], 'text': []}
+        for reference, role, flags, shown in dialog['members']:
+            if not shown:
+                continue
             name = bus.accessible(reference, 'Get', '(v)', ('(ss)', (ACCESSIBLE, 'Name')), PROPERTIES,
                                   inner='s', reason='dialog-data')
             sample_require(type(name) is str and len(name) <= 1024, 'dialog-data')
             if role == roles.PUSH_BUTTON:
-                sample_require(has(states.ENABLED) and has(states.SENSITIVE), 'dialog-data')
-                dialog['buttons'].append(name)
+                sample_require(has(flags, states.ENABLED) and has(flags, states.SENSITIVE), 'dialog-data')
+                evidence['buttons'].append(name)
             else:
-                dialog['text'].append(name)
+                sample_require(role not in control_roles, 'dialog-other')
+                evidence['text'].append(name)
                 interfaces = bus.accessible(reference, 'GetInterfaces', '(as)', reason='dialog-data')
                 sample_require(type(interfaces) is list and len(interfaces) <= 32 and
                                all(type(item) is str and 0 < len(item) <= 160 for item in interfaces)
@@ -2200,43 +2250,121 @@ def scan_native_prompt(bus, atspi, app):
                         text = bus.accessible(reference, 'GetText', '(s)', ('(ii)', (0, length)), TEXT,
                                               reason='dialog-data')
                         sample_require(type(text) is str and len(text) == length, 'dialog-data')
-                        dialog['text'].append(text)
+                        evidence['text'].append(text)
+        return dialog_has_offer(evidence)
+
+    def verify_toolbar(dialog, *, reread_children):
+        reference = dialog['reference']
+        sample_require(canonical_parent(reference) == dialog['canonical'], 'node-changed')
+        for ancestor in dict.fromkeys(ancestor for path in dialog['paths'] for ancestor in path):
+            sample_require(own_facts(ancestor) == verified[ancestor], 'node-changed')
+        for member, role, flags, _shown in dialog['members']:
+            sample_require(own_facts(member) == (role, flags), 'node-changed')
+        for document, role, flags, _shown in dialog['opaque']:
+            sample_require(own_facts(document) == (role, flags), 'node-changed')
+            toolbar_document(document)
+        if reread_children:
+            for member, expected in dialog['children']:
+                current = bus.children(member, 100, app=app, duplicate='reread-repeat')
+                sample_require(current == expected, 'node-changed')
+
+    def visit(reference, path, depth, ancestors_shown=True, dialog=None):
+        nonlocal shown_window
+        sample_require(len(active) + len(completed) < 480 and depth <= 24, 'tree-limit')
+        require_native_child(reference, app)
+        parent = path[-1]
+        sample_require(reference not in active, 'ancestor-cycle')
+        if reference in completed:
+            toolbar = toolbars.get(reference)
+            if toolbar is None:
+                raise PromptSampleFailure(completed[reference])
+            parents = toolbar['parents']
+            sample_require(dialog is None and ancestors_shown and len(parents) == 1
+                           and parent != parents[0] and toolbar['canonical'] in (parents[0], parent),
+                           'shared-dialog')
+            toolbar['paths'].append(path)
+            verify_toolbar(toolbar, reread_children=True)
+            parents.append(parent)
+            return
+
+        role, flags = own_facts(reference)
+        verified[reference] = (role, flags)
+        shown = ancestors_shown and showing(flags)
+        if role in opaque_roles:
+            if dialog is not None:
+                dialog['opaque'].append((reference, role, flags, shown))
+            completed[reference] = 'shared-opaque'
+            return
+        active.add(reference)
+        if shown and role in window_roles:
+            shown_window = True
+        own_dialog = role in dialog_roles
+        if own_dialog:
+            sample_require(dialog is None, 'dialog-nested')
+            sample_require(all(verified[owner][0] not in window_roles or showing(verified[owner][1])
+                               for owner in path), 'window-hidden')
+            sample_require(shown, 'dialog-other')
+            dialog = {'reference': reference, 'parents': [parent], 'paths': [path],
+                      'members': [], 'opaque': [], 'children': []}
+            dialogs.append(dialog)
+        if dialog is not None:
+            dialog['members'].append((reference, role, flags, shown))
+
         children = bus.children(reference, 100, app=app, duplicate='child-duplicate')
         child_lists.append((reference, children, 100))
+        if dialog is not None:
+            dialog['children'].append((reference, children))
         for child in children:
-            visit(child, depth + 1, shown, dialog)
+            visit(child, (*path, reference), depth + 1, shown, dialog)
         active.remove(reference)
         if role in window_roles:
             completed[reference] = 'shared-window'
-        elif role in dialog_roles:
+        elif own_dialog:
             completed[reference] = 'shared-dialog'
+            if dialog['opaque']:
+                sample_require(len(dialog['opaque']) == 1, 'dialog-count')
+                document, kind, _flags, visible = dialog['opaque'][0]
+                sample_require(role == roles.DIALOG and kind == roles.DOCUMENT_WEB and visible
+                               and all(kind not in control_roles for _, kind, _, _ in dialog['members']),
+                               'dialog-other')
+                toolbar_document(document)
+                dialog['canonical'] = canonical_parent(reference)
+                toolbars[reference] = dialog
         elif role in control_roles:
             completed[reference] = 'shared-control'
         else:
             completed[reference] = 'shared-other'
 
-    sample_require(native_role(app) == roles.APPLICATION, 'node-role')
-    sample_require(not native_state(app)(states.DEFUNCT), 'node-defunct')
+    app_facts = own_facts(app)
+    sample_require(app_facts[0] == roles.APPLICATION, 'node-role')
+    verified[app] = app_facts
     children = bus.children(app, 16, app=app, duplicate='root-duplicate')
     sample_require(bool(children), 'empty-window')
     child_lists.append((app, children, 16))
     for child in children:
-        visit(child, 0)
+        visit(child, (app,), 0)
+    sample_require(shown_window, 'window-hidden')
+    sample_require(len(toolbars) <= 1, 'dialog-count')
+    questions = [dialog for dialog in dialogs if dialog['reference'] not in toolbars]
+    sample_require(len(questions) <= 1, 'dialog-count')
+    if questions:
+        sample_require(read_question(questions[0]), 'dialog-other')
+    for toolbar in toolbars.values():
+        sample_require(toolbar['canonical'] in toolbar['parents'], 'shared-dialog')
+        verify_toolbar(toolbar, reread_children=False)
     for reference, expected, maximum in child_lists:
         current = bus.children(reference, maximum, app=app, duplicate='reread-repeat')
         sample_require(current == expected, 'node-changed')
-    sample_require(shown_window, 'window-hidden')
-    if not dialogs:
-        return 'absent'
-    sample_require(len(dialogs) == 1, 'dialog-count')
-    sample_require(dialog_has_offer(dialogs[0]), 'dialog-other')
-    return 'present'
+    verdict = 'present' if questions else 'absent'
+    return verdict if toolbars else 'closed-' + verdict
 
 
-def native_prompt(pid, session_id, access_id, deadline):
+def native_prompt(pid, session_id, access_id, deadline, package):
     """One read of the stock accessibility service on the admitted private sockets."""
     if not 0 < deadline - time.monotonic() <= 3:
         return 'deadline'
+    if type(package) is not str or package not in PACKAGES:
+        return 'unavailable'
     observed_session = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
     guid = os.environ.get('KAREERO_PRIVATE_ACCESSIBILITY_GUID')
     if (os.getuid() != VIEWER or os.geteuid() != VIEWER or os.environ.get('DISPLAY') != ':87'
@@ -2272,7 +2400,7 @@ def native_prompt(pid, session_id, access_id, deadline):
         sample_require(len(matches) == 1, 'owner-duplicate')
         app, = matches
         sample_require(access.identity(app[0], 'GetConnectionUnixUser', 'owner') == VIEWER, 'owner')
-        verdict = scan_native_prompt(access, atspi, app)
+        verdict = scan_native_prompt(access, atspi, app, package)
         sample_require(access.children(root, 32, reason='owner') == original, 'owner-changing')
         sample_require(access.identity(app[0], 'GetConnectionUnixProcessID', 'owner') == pid and
                        access.identity(app[0], 'GetConnectionUnixUser', 'owner') == VIEWER, 'owner')
@@ -2494,19 +2622,20 @@ def journey(toolbar, capture, stage):
 
 
 def write_prompt_reply(arguments):
-    require(len(arguments) == 8 and arguments[0] == '--observe-native-prompt'
-            and re.fullmatch(r'[1-9][0-9]{0,9}', arguments[1])
-            and all(re.fullmatch(r'(?:0|[1-9][0-9]{0,19})', item) for item in arguments[2:7])
-            and re.fullmatch(r'[1-9][0-9]{0,4}', arguments[7]))
-    pid, session_dev, session_ino, access_dev, access_ino, deadline_ns, fd = map(int, arguments[1:])
+    require(len(arguments) == 9 and arguments[0] == '--observe-native-prompt' and arguments[1] in PACKAGES
+            and re.fullmatch(r'[1-9][0-9]{0,9}', arguments[2])
+            and all(re.fullmatch(r'(?:0|[1-9][0-9]{0,19})', item) for item in arguments[3:8])
+            and re.fullmatch(r'[1-9][0-9]{0,4}', arguments[8]))
+    package = arguments[1]
+    pid, session_dev, session_ino, access_dev, access_ino, deadline_ns, fd = map(int, arguments[2:])
     session_id, access_id = (session_dev, session_ino), (access_dev, access_ino)
     require(socket_witness(session_id) and socket_witness(access_id) and session_id != access_id)
     require(fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode)
             and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY)
     os.set_inheritable(fd, False)
     try:
-        verdict = native_prompt(pid, session_id, access_id, deadline_ns / 1_000_000_000)
-        require(verdict in PROMPT_RESULTS)
+        verdict = native_prompt(pid, session_id, access_id, deadline_ns / 1_000_000_000, package)
+        require(verdict in (*PROMPT_RESULTS, *CLOSED_PROMPT_RESULTS))
         reply = (verdict + '\n').encode('ascii')
         require(os.write(fd, reply) == len(reply))
     finally:

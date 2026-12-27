@@ -163,7 +163,7 @@ class NativePromptControls(unittest.TestCase):
         for show in (False, True):
             with self.subTest(show=show):
                 fixture = DirectPromptFixture(prompt=show)
-                self.assertEqual(fixture.run(), 'present' if show else 'absent')
+                self.assertEqual(fixture.run(), 'closed-present' if show else 'closed-absent')
                 self.assertEqual(fixture.calls.count((fixture.app, 'GetChildren')), 2)
                 self.assertEqual(fixture.calls.count((fixture.window, 'GetChildren')), 2)
                 self.assertEqual(fixture.calls.count((fixture.root, 'GetChildren')), 2)
@@ -173,6 +173,81 @@ class NativePromptControls(unittest.TestCase):
                     if ref in (fixture.app, fixture.window, fixture.root):
                         self.assertNotIn(method, ('Get', 'GetText', 'GetInterfaces'))
                 self.assertEqual(fixture.clients_at_start, 2)
+
+    def test_only_the_exact_package_toolbar_projection_can_identify_a_clear_or_prompt_sample(self):
+        for package in ('full', 'reader'):
+            for prompt in (False, True):
+                for mutation in (None, 'canonical-second', 'single-edge'):
+                    with self.subTest(package=package, prompt=prompt, mutation=mutation):
+                        fixture = DirectPromptFixture(package=package, prompt=prompt, projection=True, mutation=mutation)
+                        self.assertEqual(fixture.run(), 'present' if prompt else 'absent')
+                        expected_witnesses = 2 if mutation == 'single-edge' else 3
+                        self.assertEqual(fixture.calls.count((fixture.toolbar, 'Get')), expected_witnesses)
+                        self.assertEqual(fixture.calls.count((fixture.toolbar_web, 'GetAttributeValue')), expected_witnesses * 2)
+                        for reference, method in fixture.calls:
+                            if reference == fixture.web:
+                                self.assertIn(method, ('GetRole', 'GetState'))
+                            if reference == fixture.toolbar_web:
+                                self.assertIn(method, ('GetRole', 'GetState', 'GetAttributeValue'))
+
+    def test_projection_refuses_crossed_switches_hidden_documents_and_extra_structure(self):
+        for mutation, outcome in (
+                ('wrong-package', 'dialog-other'), ('missing-uri', 'dialog-other'),
+                ('spoofed-title', 'dialog-other'), ('background-page', 'dialog-other'),
+                ('attribute-type', 'dialog-data'), ('parent-type', 'dialog-data'),
+                ('crossed-parent', 'node-owner'), ('crossed-toolbar-owner', 'node-owner'),
+                ('outside-parent', 'shared-dialog'), ('changed-parent', 'node-changed'),
+                ('changed-uri', 'dialog-other'), ('changed-toolbar', 'node-changed'),
+                ('extra-control', 'dialog-other'), ('extra-document', 'dialog-count'),
+                ('hidden-toolbar', 'dialog-other'), ('hidden-toolbar-web', 'dialog-other'),
+                ('hidden-projection', 'shared-dialog'), ('nested-toolbar', 'dialog-nested'),
+                ('third-edge', 'shared-dialog'), ('sibling-toolbar', 'child-duplicate'),
+                ('repeat-document', 'child-duplicate'), ('wrong-site', 'dialog-other'),
+                ('unexpected-action', 'dialog-other')):
+            with self.subTest(mutation=mutation):
+                fixture = DirectPromptFixture(prompt=True, projection=True, mutation=mutation)
+                self.assertEqual(fixture.run(), outcome)
+                self.assertFalse(any(reference[0] == ':1.8' for reference, _ in fixture.calls))
+                self.assertNotIn((fixture.toolbar_web, 'GetChildren'), fixture.calls)
+                self.assertNotIn((fixture.toolbar_web, 'GetText'), fixture.calls)
+
+    def test_toolbar_absence_requires_independent_stable_closure_after_enter(self):
+        from unittest.mock import Mock, patch
+
+        address = 'unix:path=/visit/run/at-spi/bus_87'
+        toolbar = Mock(pid=42, package='reader', popup_id='popup-id', environment={},
+                       accessibility=((4, 5), address, (4, 6)))
+        toolbar.client.deadline = 100
+        toolbar.targets.invalid = False
+        for native, lifecycle, expected in (
+                ('closed-absent', ('closed', 'closed'), 'absent'),
+                ('closed-present', ('closed', 'closed'), 'present'),
+                ('present', ('open', 'open'), 'present'),
+                ('absent', ('open', 'open'), 'absent'),
+                ('closed-present', ('open', 'open'), 'dialog-other'),
+                ('present', ('closed', 'closed'), 'dialog-other'),
+                ('closed-present', ('open', 'closed'), 'unavailable'),
+                ('closed-present', ('inventory-only',), 'unavailable'),
+                ('closed-present', ('unproven',), 'unavailable')):
+            with self.subTest(native=native, lifecycle=lifecycle):
+                states = iter(lifecycle)
+
+                def targets(*, absolute):
+                    self.assertLessEqual(absolute, 4)
+                    state = next(states)
+                    toolbar.targets.popup = None if state in ('closed', 'inventory-only') else ('popup-id',)
+                    toolbar.targets.destroyed_popup = 'popup-id' if state == 'closed' else None
+                    toolbar.targets.confirmed_popup.return_value = state == 'open'
+                    return {'popup': 'popup-id'} if state == 'open' else {}
+
+                toolbar.live_targets.side_effect = targets
+                with (patch.object(browser.time, 'monotonic', return_value=1),
+                      patch.object(browser, 'run_prompt_observer', return_value=native) as observer):
+                    self.assertEqual(browser.prompt_state(toolbar, after_enter=True), expected)
+                    self.assertEqual(observer.call_count, int(lifecycle[0] in ('open', 'closed')))
+        with (patch.object(browser.time, 'monotonic', return_value=1),
+              patch.object(browser, 'run_prompt_observer', return_value='closed-absent')):
+            self.assertEqual(browser.prompt_state(toolbar), 'dialog-other')
 
     def test_native_owner_classification_uses_the_original_single_sample(self):
         for mutation, expected in (
@@ -331,7 +406,7 @@ class NativePromptControls(unittest.TestCase):
         from unittest.mock import Mock, patch
 
         address = 'unix:path=/visit/run/at-spi/bus_87,guid=' + 'a' * 32
-        toolbar = Mock(pid=42, environment={'PATH': '/usr/bin:/bin'}, accessibility=((4, 5), address, (4, 6)))
+        toolbar = Mock(pid=42, package='reader', environment={'PATH': '/usr/bin:/bin'}, accessibility=((4, 5), address, (4, 6)))
         toolbar.client.deadline = 100
         with (patch.object(browser.time, 'monotonic', return_value=1),
               patch.object(browser, 'run_prompt_observer', return_value='present') as observe):
@@ -341,7 +416,7 @@ class NativePromptControls(unittest.TestCase):
                 command, environment, deadline = call.args
                 wire_ns = str(int((end - browser.PROMPT_RETIREMENT) * 1_000_000_000))
                 self.assertEqual(command, ('/usr/bin/python3', '-ISB', str(Path(browser.__file__).resolve()),
-                                           '--observe-native-prompt', '42', '4', '5', '4', '6', wire_ns))
+                                           '--observe-native-prompt', 'reader', '42', '4', '5', '4', '6', wire_ns))
                 self.assertEqual(environment, {**toolbar.environment, 'KAREERO_PRIVATE_ACCESSIBILITY_GUID': 'a' * 32})
                 self.assertEqual(deadline, end)
         with patch.object(browser, 'run_prompt_observer', side_effect=FileNotFoundError):
@@ -444,7 +519,7 @@ class NativePromptControls(unittest.TestCase):
         try:
             with (patch.object(browser.time, 'monotonic', return_value=16),
                   patch.object(browser, 'native_atspi') as loader):
-                browser.write_prompt_reply(['--observe-native-prompt', '42', '4', '5', '4', '6', '15000000000', str(write)])
+                browser.write_prompt_reply(['--observe-native-prompt', 'reader', '42', '4', '5', '4', '6', '15000000000', str(write)])
             loader.assert_not_called()
             self.assertEqual(os.read(read, 100), b'deadline\n')
             self.assertEqual(os.read(read, 100), b'')
@@ -463,14 +538,14 @@ class NativePromptControls(unittest.TestCase):
             os.set_inheritable(write, True)
             stdout, stderr = io.StringIO(), io.StringIO()
 
-            def verified(pid, session, access, deadline):
-                self.assertEqual((pid, session, access, deadline), (42, (4, 5), (4, 6), 15))
+            def verified(pid, session, access, deadline, package):
+                self.assertEqual((pid, session, access, deadline, package), (42, (4, 5), (4, 6), 15, 'reader'))
                 self.assertFalse(os.get_inheritable(write))
                 return 'absent'
 
             with (patch.object(browser, 'native_prompt', side_effect=verified),
                   redirect_stdout(stdout), redirect_stderr(stderr)):
-                browser.write_prompt_reply(['--observe-native-prompt', '42', '4', '5', '4', '6', '15000000000', str(write)])
+                browser.write_prompt_reply(['--observe-native-prompt', 'reader', '42', '4', '5', '4', '6', '15000000000', str(write)])
             self.assertEqual(stdout.getvalue(), '')
             self.assertEqual(stderr.getvalue(), '')
             self.assertEqual(os.read(read, 100), b'absent\n')
@@ -522,8 +597,15 @@ class DirectPromptFixture:
     other = (':1.7', '/org/a11y/atspi/accessible/7')
     branch = (':1.7', '/org/a11y/atspi/accessible/8')
 
-    def __init__(self, *, prompt=False, mutation=None):
+    toolbar = (':1.7', '/org/a11y/atspi/accessible/9')
+    toolbar_web = (':1.7', '/org/a11y/atspi/accessible/10')
+    third = (':1.7', '/org/a11y/atspi/accessible/11')
+    extra_web = (':1.7', '/org/a11y/atspi/accessible/12')
+    extra_button = (':1.7', '/org/a11y/atspi/accessible/13')
+
+    def __init__(self, *, prompt=False, mutation=None, projection=False, package='reader'):
         self.prompt, self.mutation = prompt, mutation
+        self.projection, self.package = projection, package
         self.calls = []
         self.clients_at_start = 0
 
@@ -553,7 +635,7 @@ class DirectPromptFixture:
               patch.object(browser.time, 'monotonic', return_value=1),
               patch.object(browser, 'private_socket', side_effect=socket),
               patch.object(browser, 'native_atspi', return_value=((atspi, gio, glib), None))):
-            outcome = browser.native_prompt(42, (1, 2), (1, 3), 4)
+            outcome = browser.native_prompt(42, (1, 2), (1, 3), 4, self.package)
         atspi.init.assert_not_called()
         return outcome
 
@@ -588,11 +670,27 @@ class DirectPromptFixture:
                 return [self.window, self.branch]
             return [self.window]
         if ref == self.branch:
+            if self.projection:
+                return [self.toolbar]
             repeated = {'shared-opaque': self.web, 'shared-window': self.window, 'shared-dialog': self.dialog,
                         'shared-control': self.allow, 'shared-other': self.other, 'ancestor-window': self.window}
             return [repeated[self.mutation]]
-        if ref == self.other:
-            return []
+        if ref in (self.other, self.third):
+            return [self.toolbar] if ref == self.third and self.mutation == 'third-edge' else []
+        if ref == self.toolbar:
+            if self.mutation == 'crossed-toolbar-owner':
+                return [(':1.8', self.toolbar_web[1])]
+            if self.mutation == 'extra-document':
+                return [self.toolbar_web, self.extra_web]
+            if self.mutation == 'extra-control':
+                return [self.toolbar_web, self.allow]
+            if self.mutation == 'nested-toolbar':
+                return [self.toolbar_web, self.other]
+            if self.mutation == 'repeat-document':
+                return [self.toolbar_web, self.toolbar_web]
+            if self.mutation == 'changed-toolbar' and self.calls.count((ref, 'GetChildren')) > 1:
+                return []
+            return [self.toolbar_web]
         if ref == self.window:
             if self.mutation == 'wrong-reference':
                 return [(':1.7', '/unexpected')]
@@ -612,6 +710,13 @@ class DirectPromptFixture:
                 return [self.web, self.other, self.dialog, self.branch]
             if self.mutation == 'changed-children' and self.calls.count((ref, 'GetChildren')) > 1:
                 return [self.embedded, self.web, self.dialog]
+            if self.projection:
+                projection = [self.toolbar, self.branch] if self.mutation != 'single-edge' else [self.toolbar]
+                if self.mutation == 'third-edge':
+                    projection.append(self.third)
+                if self.mutation == 'sibling-toolbar':
+                    projection.append(self.toolbar)
+                return [self.web, *projection, *([self.dialog] if self.prompt else [])]
             bubbles = [self.other] if self.mutation in ('existing-dialog', 'another-dialog') else []
             return [self.web, self.embedded, *bubbles, *([self.dialog] if self.prompt else [])]
         if ref == self.dialog:
@@ -619,8 +724,10 @@ class DirectPromptFixture:
                 return [self.other]
             if self.mutation == 'second-dialog':
                 return [self.allow, self.deny, self.dialog]
+            if self.mutation == 'unexpected-action':
+                return [self.allow, self.deny, self.extra_button]
             return [self.allow, self.deny]
-        assert ref in (self.allow, self.deny)
+        assert ref in (self.allow, self.deny, self.extra_button)
         return []
 
     def query(self, address, owner, path, interface, method, parameters, answer, flags, timeout, cancellable):
@@ -661,7 +768,10 @@ class DirectPromptFixture:
                  self.embedded: 'EMBEDDED', self.dialog: 'DIALOG', self.allow: 'PUSH_BUTTON', self.deny: 'PUSH_BUTTON'}
         roles[self.other] = 'PANEL' if self.mutation in (
             'shared-opaque', 'shared-dialog', 'shared-control', 'shared-other', 'ancestor-window') else 'DIALOG'
-        roles[self.branch] = 'PANEL'
+        roles[self.branch] = roles[self.third] = 'PANEL'
+        roles[self.toolbar] = 'DIALOG'
+        roles[self.extra_button] = 'PUSH_BUTTON'
+        roles[self.toolbar_web] = roles[self.extra_web] = 'DOCUMENT_WEB'
         if self.mutation in ('unknown-role', 'invalid-role'):
             roles[self.window] = self.mutation.split('-')[0].upper()
         if method == 'GetRole':
@@ -673,17 +783,48 @@ class DirectPromptFixture:
             if self.mutation == 'service-error' and ref == self.window:
                 raise RuntimeError('private diagnostic')
             states = [self.States.VISIBLE, self.States.SHOWING, self.States.ENABLED, self.States.SENSITIVE]
-            if self.mutation == 'unverified-window' and ref == self.window:
+            if ((self.mutation == 'unverified-window' and ref == self.window)
+                    or (self.mutation == 'hidden-toolbar' and ref == self.toolbar)
+                    or (self.mutation == 'hidden-projection' and ref == self.branch)
+                    or (self.mutation == 'hidden-toolbar-web' and ref == self.toolbar_web)):
                 states.remove(self.States.SHOWING)
             if self.mutation == 'defunct' and ref == self.dialog:
                 states.append(self.States.DEFUNCT)
             return Variant(answer, ([0, sum(1 << (value - 32) for value in states)],))
+        if ref == self.toolbar and method == 'Get':
+            assert parameters.signature == '(ss)' and parameters.value == (browser.ACCESSIBLE, 'Parent')
+            assert interface == browser.PROPERTIES and answer == '(v)'
+            parent = self.window
+            if self.mutation == 'canonical-second':
+                parent = self.branch
+            elif self.mutation == 'changed-parent' and self.calls.count((ref, method)) > 1:
+                parent = self.branch
+            elif self.mutation == 'outside-parent':
+                parent = self.third
+            elif self.mutation == 'crossed-parent':
+                parent = (':1.8', self.window[1])
+            return Variant(answer, (Variant('(s)' if self.mutation == 'parent-type' else '(so)', parent),))
+        if ref == self.toolbar_web and method == 'GetAttributeValue':
+            assert interface == browser.DOCUMENT and answer == '(s)' and parameters.signature == '(s)'
+            name, = parameters.value
+            assert name in ('URI', 'Title')
+            package = ('full' if self.package == 'reader' else 'reader') if self.mutation == 'wrong-package' else self.package
+            value = browser.EXTENSION + browser.PACKAGES[package][1] if name == 'URI' else 'Kareero Companion'
+            if self.mutation == 'missing-uri' and name == 'URI':
+                value = ''
+            if self.mutation == 'spoofed-title' and name == 'Title':
+                value += ' copied'
+            if self.mutation == 'changed-uri' and name == 'URI' and self.calls.count((ref, method)) > 2:
+                value += '?changed'
+            if self.mutation == 'background-page' and name == 'URI':
+                value = 'about:blank'
+            return Variant('(u)' if self.mutation == 'attribute-type' else answer, (value,))
         if ref == self.other:
             if method == 'GetInterfaces':
                 return Variant(answer, ([browser.ACCESSIBLE],))
             assert method == 'Get' and parameters.value == (browser.ACCESSIBLE, 'Name')
             return Variant(answer, (Variant('s', 'Toolbar'),))
-        assert ref in (self.dialog, self.allow, self.deny)
+        assert ref in (self.dialog, self.allow, self.deny, self.extra_button)
         text = 'Read data on ' + ('example.invalid' if self.mutation == 'wrong-site' else 'careers.example.invalid')
         if method == 'GetInterfaces':
             assert ref == self.dialog and interface == browser.ACCESSIBLE and answer == '(as)' and parameters is None
@@ -694,7 +835,7 @@ class DirectPromptFixture:
                 assert ref == self.dialog
                 return Variant(answer, (Variant('u' if self.mutation == 'wrong-length-type' else 'i', len(text)),))
             assert parameters.value == (browser.ACCESSIBLE, 'Name')
-            name = {self.dialog: '', self.allow: 'Allow', self.deny: 'Cancel'}[ref]
+            name = {self.dialog: '', self.allow: 'Allow', self.deny: 'Cancel', self.extra_button: 'Later'}[ref]
             if self.mutation == 'wrong-name' and ref == self.deny:
                 name = 'Allow'
             return Variant(answer, (Variant('u' if self.mutation == 'wrong-variant' else 's', name),))
