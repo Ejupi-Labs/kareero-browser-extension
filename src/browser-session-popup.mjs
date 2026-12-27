@@ -41,8 +41,57 @@ function action(control, perform) {
   });
 }
 
-function clearOffer() {
+let observer = null;
+
+function releaseObserver() {
+  const prior = observer;
+  observer = null;
   offer = null;
+  if (!prior) return;
+  clearTimeout(prior.timer);
+  try { prior.port.disconnect(); } catch { /* Already closed. */ }
+}
+
+function retireDecision(owner) {
+  if (observer !== owner) return;
+  version++;
+  releaseObserver();
+  show(unconfirmed);
+}
+
+function watchDecision(request, turn) {
+  const port = chrome.runtime.connect({ name: 'approved_read_decision' });
+  const owner = { port, timer: null, deadline: null };
+  observer = owner;
+  port.onDisconnect.addListener(() => retireDecision(owner));
+  port.onMessage.addListener(reply => {
+    if (observer !== owner) return;
+    if (!current(turn) || owner.deadline !== null || reply?.state !== 'current' ||
+        Object.keys(reply).length !== 2 || !Number.isSafeInteger(reply.deadline)) {
+      retireDecision(owner);
+      return;
+    }
+    const remaining = reply.deadline - Date.now();
+    if (remaining <= 0 || remaining > 60_000) {
+      retireDecision(owner);
+      return;
+    }
+    clearTimeout(owner.timer);
+    owner.deadline = reply.deadline;
+    owner.timer = setTimeout(() => retireDecision(owner), remaining);
+    offer = request;
+    site.textContent = request.origin;
+    site.hidden = false;
+    allow.hidden = false;
+    show('Kareero needs permission to read this site.');
+  });
+  // An unanswered local handshake must never expose an unverified action.
+  owner.timer = setTimeout(() => retireDecision(owner), 10_000);
+  try { port.postMessage(request); } catch { retireDecision(owner); }
+}
+
+function clearOffer() {
+  releaseObserver();
   allow.hidden = true;
   site.hidden = true;
   site.textContent = '';
@@ -72,26 +121,26 @@ action(openPage, async turn => {
   try {
     const reply = await chrome.runtime.sendMessage({ type: 'start_approved_read' });
     if (!current(turn) || opened(reply)) return;
-    offer = checkedOffer(reply);
-    if (!offer) { show(unavailable); return; }
-    site.textContent = offer.origin;
-    site.hidden = false;
-    allow.hidden = false;
-    show('Kareero needs permission to read this site.');
+    const request = checkedOffer(reply);
+    if (!request) { show(unavailable); return; }
+    watchDecision(request, turn);
   } catch { if (current(turn)) show(unavailable); }
 });
 
 allow.setAttribute('aria-describedby', 'requested-site');
 action(allow, async turn => {
-  const request = offer;
-  if (!request) return;
+  const request = offer, owner = observer;
+  if (!request || !owner) return;
+  if (Date.now() >= owner.deadline) { retireDecision(owner); return; }
   offer = null;
   show('Waiting for your site access decision…');
   let granted = false;
   try {
     granted = await chrome.permissions.request({ origins: [request.origin + '/*'] }) === true;
   } catch { /* A dismissed or unavailable permission dialog grants no access. */ }
-  if (!current(turn)) return;
+  if (!current(turn) || observer !== owner) return;
+  if (Date.now() >= owner.deadline) { retireDecision(owner); return; }
+  releaseObserver();
   try {
     const reply = await chrome.runtime.sendMessage({ type: 'approve_read_origin', readId: request.readId, granted });
     if (!current(turn) || (granted && opened(reply))) return;
