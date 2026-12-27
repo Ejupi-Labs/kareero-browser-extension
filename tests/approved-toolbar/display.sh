@@ -2,9 +2,10 @@
 set -euo pipefail
 umask 077
 cd /visit
+printf '%s\n' display-account >result/status
 [[ $(id -u) == 61002 && $(id -g) == 61002 && $DISPLAY == :87 ]]
 [[ $(awk 'NR>2{print $1}' /proc/net/dev) == lo: ]]
-mkdir -m700 "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$HOME/.local"
+mkdir -p -m700 "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$HOME/.local"
 printf '%s\n' display >result/status
 # Only this temporary display receives the browser's keyboard input.
 xauth -f "$HOME/display.auth" add "$DISPLAY" . "$(mcookie)"
@@ -29,6 +30,6 @@ for i in {1..100}; do
 done
 xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id # 0x'
 kill -0 "$xserver" "$wm"
-printf '%s\n' startup >result/status
+printf '%s\n' display-ready >result/status
 /usr/bin/python3 -Bs /visit/check/session.py "$1" "$2"
 kill -0 "$xserver" "$wm"

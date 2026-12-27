@@ -24,6 +24,14 @@ PARTIAL = {"prompt-unverified", "refusal-unverified", "recovery-unverified", "of
 CHECKPOINTS = ("identity", "prepare", "build", "verify-package", "scope", "display",
                "window-manager", "startup", "inventory", "closed", "publish")
 CHECKPOINTS += tuple(browser.STAGES) + tuple(browser.FAILURE_STAGES)
+CHECKPOINTS += ("account", "session-bus", "display-account", "display-ready")
+SETUP = {
+    31: "offline-namespace", 32: "private-name", 33: "private-root",
+    34: "private-filesystems", 35: "display-devices", 36: "read-only-system",
+    37: "browser-files", 38: "output-access", 39: "account-files", 40: "bus-identity",
+    41: "scope-limits", 42: "change-root", 43: "retire-outer-root", 44: "account-transition",
+}
+CHECKPOINTS += tuple(SETUP.values())
 HASH = re.compile(r"[a-f0-9]{64}")
 
 
@@ -115,6 +123,18 @@ def snapshot(repo, outer, revision, package, change):
         subjects.git(repo, "worktree", "remove", str(destination))
 
 
+def failure_boundary(output, error):
+    fallback = SETUP.get(error.returncode, "scope") if isinstance(error, subprocess.CalledProcessError) else "scope"
+    try:
+        raw = read(output / "status", 64)
+        marker = raw.decode("ascii").removesuffix("\n")
+        if marker in CHECKPOINTS and raw == (marker + "\n").encode() and fallback in ("scope", "account-transition"):
+            return marker
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+
 def run(repo, work, tools, package, revision, change):
     require(package in CASES and revision in subjects.revisions())
     proof = snapshot(repo, work, revision, package, change)
@@ -128,11 +148,8 @@ def run(repo, work, tools, package, revision, change):
                "--propagation", "private", "--mount-proc", "--ipc", "--uts", "--pid", "--net",
                "--fork", "--kill-child", "--", "/usr/bin/bash", str(FILES / "scope.sh"),
                str(tools), str(FILES), str(work), package, revision, deadline=135)
-    except Exception:
-        if (output / "status").is_file():
-            marker = read(output / "status", 64).decode("ascii").strip()
-            if marker in CHECKPOINTS:
-                change(marker)
+    except Exception as error:
+        change(failure_boundary(output, error))
         raise
     change("inventory")
     require((work / "root").is_dir() and not list((work / "root").iterdir()))

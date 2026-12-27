@@ -4,6 +4,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -14,6 +15,25 @@ import review
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_setup_errors_retain_only_the_last_trusted_boundary(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            early = subprocess.CalledProcessError(37, "isolated")
+            late = subprocess.CalledProcessError(44, "isolated")
+            unknown = subprocess.CalledProcessError(126, "isolated")
+            self.assertEqual(review.failure_boundary(folder, early), "browser-files")
+            self.assertEqual(review.failure_boundary(folder, unknown), "scope")
+            filename = folder / "status"
+            filename.write_text("display-ready\n")
+            self.assertEqual(review.failure_boundary(folder, early), "browser-files")
+            self.assertEqual(review.failure_boundary(folder, late), "display-ready")
+            for malformed in ("stale", "display\nextra", "window-manager\n\n", "x" * 100):
+                filename.write_text(malformed)
+                self.assertEqual(review.failure_boundary(folder, late), "account-transition")
+            filename.unlink()
+            filename.mkdir()
+            self.assertEqual(review.failure_boundary(folder, late), "account-transition")
+
     def sample(self, directory):
         root = Path(directory)
         image = Image.new("RGB", (352, 240), "white")
