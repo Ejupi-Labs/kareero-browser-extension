@@ -34,6 +34,8 @@ SETUP = {
     41: "scope-limits", 42: "change-root", 43: "retire-outer-root", 44: "account-transition",
 }
 CHECKPOINTS += tuple(SETUP.values())
+CHECKPOINTS += ("accessibility-enable", "accessibility-address", "accessibility-display",
+                "accessibility-registry", "accessibility-ready")
 HASH = re.compile(r"[a-f0-9]{64}")
 
 

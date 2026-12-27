@@ -128,7 +128,7 @@ boundary=44
 /usr/bin/setpriv --reuid=61002 --regid=61002 --clear-groups \
     --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
     /usr/bin/env -i PATH=/usr/bin:/bin HOME=/visit/home USER=viewer LOGNAME=viewer LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-    DISPLAY=:87 XAUTHORITY=/visit/xauthority XDG_RUNTIME_DIR=/visit/run \
+    GSETTINGS_BACKEND=memory DISPLAY=:87 XAUTHORITY=/visit/xauthority XDG_RUNTIME_DIR=/visit/run \
     XDG_CONFIG_HOME=/visit/home/.config XDG_CACHE_HOME=/visit/home/.cache \
     KAREERO_FIXTURE_EXTENSION_ORIGIN=chrome-extension://ecmebohahpppjkdmbelpjhgjajogncjk/ \
     /usr/bin/bash -c '

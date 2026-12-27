@@ -7,11 +7,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import pixels
 import review
+import session
 
 
 class ReceiptTests(unittest.TestCase):
@@ -94,9 +96,64 @@ class ReceiptTests(unittest.TestCase):
         (root / "status").write_text("prompt-unverified\n")
         return root, report
 
+    def test_only_the_same_owned_display_and_private_registry_can_start_a_visit(self):
+        address = "unix:path=/visit/run/at-spi/bus_87,guid=" + "a" * 32
+        display = ('AT_SPI_BUS(STRING) = "' + address + '"\n').encode()
+        reply = b"method return time=123 sender=:1.1 -> destination=:1.2 serial=2 reply_serial=1\n"
+        rows = [reply, reply + b"   variant       boolean true\n",
+                reply + ('   string "' + address + '"\n').encode(), display,
+                reply + b"   uint32 1\n", reply + b"   uint32 61002\n"]
+        stops = ("accessibility-enable", "accessibility-address", "accessibility-display",
+                 "accessibility-registry", "accessibility-ready")
+        self.assertTrue(set(stops).issubset(review.CHECKPOINTS))
+        for index, value in (
+                (0, b"not a bus response"), (1, reply + b"   variant boolean false\n"),
+                (2, rows[2].replace(b"/visit/run", b"/run/user/1000")),
+                (2, rows[2].replace(b"bus_87", b"bus_88")), (2, rows[2] + b"unexpected\n"),
+                (2, rows[2].replace(b"bus_87", b"bus_87;unix:abstract=other")),
+                (3, display.replace(b"bus_87", b"bus_88")), (3, display + display),
+                (4, reply + b"   uint32 0\n"), (5, reply + b"   uint32 0\n")):
+            calls = Mock(side_effect=rows[:index] + [value] + rows[index + 1:])
+            marks = []
+            with self.subTest(step=index), patch.object(session, "bus_identity", return_value=(8, 1)):
+                with self.assertRaises(ValueError):
+                    session.accessibility_desktop(calls, marks.append)
+                self.assertEqual(calls.call_count, index + 1)
+                self.assertNotIn("accessibility-ready", marks)
+        for last in ((8, 2), (8, 3)):
+            commands = Mock(side_effect=rows)
+            marks = []
+            with patch.object(session, "bus_identity", side_effect=[(8, 1), (8, 2), (8, 1), last]):
+                if last == (8, 3):
+                    with self.assertRaises(ValueError):
+                        session.accessibility_desktop(commands, marks.append)
+                    self.assertNotIn("accessibility-ready", marks)
+                else:
+                    session.accessibility_desktop(commands, marks.append)
+                    self.assertEqual(marks, list(stops))
+            self.assertEqual(commands.call_count, 6)
+            destinations = [call.args[0][1] for call in commands.call_args_list]
+            self.assertEqual(destinations, ["--session"] * 3 + ["-root"] + ["--bus=" + address] * 2)
+
+    def test_an_unavailable_registry_cannot_start_a_browser(self):
+        with patch.object(session.Path, "cwd", return_value=session.ROOT), \
+                patch.object(session.os, "getuid", return_value=session.VIEWER), \
+                patch.object(session.os, "getgid", return_value=session.VIEWER), \
+                patch.dict(session.os.environ, {"KAREERO_FIXTURE_EXTENSION_ORIGIN": session.EXTENSION}, clear=True), \
+                patch.object(session.Path, "read_text", return_value="head\nhead\nlo: 0\n"), \
+                patch.object(session.Path, "iterdir", return_value=[session.RESULT / "status"]), \
+                patch.object(session, "prepare_accessibility", side_effect=ValueError), \
+                patch.object(session, "register") as register, patch.object(session.browser, "visit") as visit:
+            with self.assertRaises(ValueError):
+                session.run("reader", "changed")
+            register.assert_not_called()
+            visit.assert_not_called()
+
     def test_an_observer_stop_cannot_be_a_dismissal_or_recovered_decision(self):
         stops = {"prompt-unverified", "prompt-before-binding", "prompt-before-support", "prompt-before-owner",
                  "prompt-before-tree", "prompt-before-present", "prompt-before-deadline", "prompt-before-unavailable",
+                 "prompt-before-owner-empty", "prompt-before-owner-excessive", "prompt-before-owner-changing",
+                 "prompt-before-owner-unmatched", "prompt-before-owner-duplicate",
                  "prompt-after-missing", "prompt-after-unverified"}
         self.assertEqual(stops, review.PROMPT_STOP)
         with tempfile.TemporaryDirectory() as work:

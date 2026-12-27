@@ -193,7 +193,48 @@ class NativePromptControls(unittest.TestCase):
         app = node('APPLICATION', node('FRAME'))
         atspi.get_desktop = lambda _: node('DESKTOP', app, app)
         with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
-            self.assertEqual(browser.native_prompt(42), 'owner')
+            self.assertEqual(browser.native_prompt(42), 'owner-duplicate')
+
+    def test_native_owner_classification_uses_the_original_single_sample(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        match = Mock(get_process_id=Mock(return_value=42))
+        other = Mock(get_process_id=Mock(return_value=43))
+        for counts, children, expected in (
+                ([0], [], 'owner-empty'), ([33], [], 'owner-excessive'),
+                ([1, 2], [match], 'owner-changing'), ([1, 1], [other], 'owner-unmatched'),
+                ([2, 2], [match, match], 'owner-duplicate')):
+            with self.subTest(expected=expected):
+                desktop = Mock(get_child_count=Mock(side_effect=counts),
+                               get_child_at_index=Mock(side_effect=children.__getitem__))
+                atspi = SimpleNamespace(get_desktop=Mock(return_value=desktop))
+                with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
+                    self.assertEqual(browser.native_prompt(42), expected)
+                self.assertEqual(desktop.get_child_count.call_count, len(counts))
+                self.assertEqual(desktop.get_child_at_index.call_count, len(children))
+
+    def test_isolated_environment_enables_accessibility_without_host_address(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        expected = {'HOME': '/visit/home', 'DISPLAY': ':87', 'XAUTHORITY': '/visit/xauthority',
+                    'XDG_RUNTIME_DIR': '/visit/run', 'XDG_CONFIG_HOME': '/visit/home/.config',
+                    'XDG_CACHE_HOME': '/visit/home/.cache', 'KAREERO_FIXTURE_EXTENSION_ORIGIN': browser.EXTENSION,
+                    'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/visit/run/bus', 'AT_SPI_BUS_ADDRESS': 'untrusted'}
+        def read(path, **_):
+            return 'CapEff: 0\nCapPrm: 0\n' if str(path) == '/proc/self/status' else ''
+        with patch.dict(browser.os.environ, expected, clear=True), \
+             patch.object(browser.os, 'uname', return_value=SimpleNamespace(machine='x86_64')), \
+             patch.object(browser.os, 'getuid', return_value=123), patch.object(browser.os, 'geteuid', return_value=123), \
+             patch.object(browser.os, 'getgid', return_value=123), patch.object(browser.os, 'getegid', return_value=123), \
+             patch.object(browser.socket, 'if_nameindex', return_value=[(1, 'lo')]), \
+             patch.object(browser.Path, 'read_text', read):
+            result = browser.isolated_env()
+        self.assertEqual(result['ACCESSIBILITY_ENABLED'], '1')
+        self.assertNotIn('AT_SPI_BUS_ADDRESS', result)
+        self.assertEqual(result['DBUS_SESSION_BUS_ADDRESS'], 'unix:path=/visit/run/bus')
+        self.assertEqual(result['DISPLAY'], ':87')
 
     def test_refused_prompt_stops_the_real_journey_without_escape_or_repeat(self):
         from unittest.mock import Mock, call, patch

@@ -45,7 +45,8 @@ INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
-PROMPT_FAILURES = ('binding', 'support', 'owner', 'tree', 'deadline', 'unavailable')
+PROMPT_FAILURES = ('binding', 'support', 'owner', 'owner-empty', 'owner-excessive', 'owner-changing',
+                   'owner-unmatched', 'owner-duplicate', 'tree', 'deadline', 'unavailable')
 PROMPT_RESULTS = ('present', 'absent', *PROMPT_FAILURES)
 PROMPT_REFUSALS = (*(f'prompt-before-{result}' for result in ('present', *PROMPT_FAILURES)),
                    'prompt-after-missing', 'prompt-after-unverified')
@@ -650,7 +651,7 @@ def isolated_env():
     require(re.fullmatch(r'unix:(?:path=/tmp/|path=/visit/|abstract=/tmp/|abstract=/visit/)[A-Za-z0-9._/-]{1,160}'
                          r'(?:,guid=[a-f0-9]{32})?', bus))
     return {**expected, 'DBUS_SESSION_BUS_ADDRESS': bus, 'PATH': '/usr/bin:/bin',
-            'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+            'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'ACCESSIBILITY_ENABLED': '1'}
 
 
 def launch_resources():
@@ -1930,8 +1931,10 @@ def native_prompt(pid):
     try:
         desktop = Atspi.get_desktop(0)
         count = desktop.get_child_count()
-        if not 0 < count <= 32:
-            return 'owner'
+        if count <= 0:
+            return 'owner-empty'
+        if count > 32:
+            return 'owner-excessive'
         apps = []
         for index in range(count):
             app = desktop.get_child_at_index(index)
@@ -1939,8 +1942,12 @@ def native_prompt(pid):
                 return 'tree'
             if app.get_process_id() == pid:
                 apps.append(app)
-        if desktop.get_child_count() != count or len(apps) != 1:
-            return 'owner'
+        if desktop.get_child_count() != count:
+            return 'owner-changing'
+        if not apps:
+            return 'owner-unmatched'
+        if len(apps) != 1:
+            return 'owner-duplicate'
         return scan_native_prompt(Atspi, apps[0], pid)
     except Exception:
         return 'tree'
