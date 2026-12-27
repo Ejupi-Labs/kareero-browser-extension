@@ -601,7 +601,26 @@ class StartupSandboxTests(unittest.TestCase):
                 self.invoke_with([good, event_target], [[self.renderer(20)]], [((20, 200), True)],
                                  stop='startup-target-identity')
 
+    def test_invalid_target_interrupts_a_process_reply_before_a_later_valid_frame(self):
+        from unittest.mock import patch
+        gate = browser.Targets('full')
+        gate.startup_active = True
+        event = {'method': 'Target.targetCreated', 'params': {'targetInfo': {**self.blank, 'url': ''}}}
+        valid = {'id': 1, 'result': {'processInfo': [self.renderer(20)]}}
+        with patch.object(browser.os, 'set_blocking'):
+            client = browser.Pipe(5, 6, 90, gate)
+        with (patch.object(browser.time, 'monotonic', return_value=0),
+              patch.object(client, 'transfer'), patch.object(browser.os, 'write', side_effect=lambda _, data: len(data)),
+              patch.object(client, 'message', side_effect=[event, valid]) as messages,
+              patch.object(browser, 'proc_service') as proof):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^startup-target-url$'):
+                browser.process_inventory(client, 5)
+            self.assertEqual(messages.call_count, 1)
+            proof.assert_not_called()
+            self.assertTrue(gate.invalid)
+
     def test_service_identity_cannot_supply_a_renderer_or_hide_a_duplicate(self):
+        from unittest.mock import patch
         from itertools import repeat
         services = [{'id': pid, 'type': name, 'cpuTime': 0.1}
                     for pid, name in enumerate(sorted(browser.SERVICE_TYPES), start=22)]
@@ -611,7 +630,9 @@ class StartupSandboxTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in proof], [20, 20])
         for extra, reason in ((self.renderer(22), 'startup-process-id'),
                               ({**self.renderer(21), 'type': 'renderer.mojom.Service'}, 'startup-service-proof')):
-            self.invoke_with([[self.blank]], [[*with_renderer, extra]], [], stop=reason)
+            with patch.object(browser, 'proc_service', side_effect=browser.BrowserFailure('startup-service-proof')) as proof:
+                self.invoke_with([[self.blank]], [[*with_renderer, extra]], [], stop=reason)
+                self.assertEqual(proof.call_count, int(reason == 'startup-service-proof'))
 
     def test_malformed_process_report_is_not_pending(self):
         good = self.renderer(20)

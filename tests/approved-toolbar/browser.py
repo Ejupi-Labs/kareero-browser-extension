@@ -324,8 +324,8 @@ class Pipe:
             if type(frame.get('method')) is not str or type(frame.get('params', {})) is not dict:
                 raise ReplyFailure('malformed')
             self.targets.event(frame['method'], frame.get('params', {}))
-            if self.targets.startup_active:
-                require(not self.targets.invalid)
+            if self.targets.startup_active and self.targets.invalid:
+                raise BrowserFailure(self.targets.startup_failure or 'startup-target-rejected')
 
     def close_diagnostics(self):
         fd = self.diagnostics
