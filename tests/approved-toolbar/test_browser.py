@@ -533,6 +533,66 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
             self.assertIn('worker-eval-' + operation, browser.FAILURE_STAGES)
             self.assertIsNone(toolbar.tab)
 
+    def test_first_query_closed_labels_and_later_unrecognized_values(self):
+        from unittest.mock import patch
+        for label in browser.FIRST_WORKER_OPERATIONS:
+            for first in (True, False):
+                toolbar = self.toolbar()
+                toolbar.first_diagnostic = first
+                with (self.subTest(label=label, first=first),
+                      patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+                      patch.object(browser, 'evaluate', return_value=label) as evaluate,
+                      self.assertRaises(browser.BrowserFailure) as failure):
+                    toolbar.guard_no_grant()
+                self.assertEqual(str(failure.exception), ('worker-eval-' + label) if first else 'browser-guard')
+                expression = evaluate.call_args.args[2]
+                if first:
+                    self.assertIn('Reflect.apply(query, api, [{}])', expression)
+                    self.assertEqual(expression.count('Reflect.apply(query, api, [{}])'), 1)
+                else:
+                    self.assertIn('chrome.tabs.query({})', expression)
+                self.assertIsNone(toolbar.tab)
+        self.assertNotIn('worker-eval-unrecognized', browser.FAILURE_STAGES)
+
+    def test_first_query_expression_preserves_receiver_and_one_call(self):
+        import json
+        import subprocess
+        from unittest.mock import patch
+        toolbar = self.toolbar()
+        with (patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+              patch.object(browser, 'evaluate', return_value=[False, [[1, 2]], []]) as evaluate):
+            toolbar.guard_no_grant()
+        expression = evaluate.call_args.args[2]
+        # Isolated in-memory JavaScript stubs only: no browser or host access.
+        script = r"""
+const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
+(async () => {
+  const results = [];
+  for (const mode of ['missing', 'noncallable', 'sync', 'reject', 'success']) {
+    let calls = 0, correct = true;
+    const tabs = {query: function(arg) {
+      calls++; correct = correct && this === tabs && arguments.length === 1 &&
+        JSON.stringify(arg) === '{}';
+      if (mode === 'sync') throw new Error('private');
+      if (mode === 'reject') return Promise.reject(new Error('private'));
+      return Promise.resolve([{id: 1, windowId: 2}]);
+    }};
+    if (mode === 'noncallable') tabs.query = 4;
+    const chrome = {tabs: mode === 'missing' ? undefined : tabs,
+      permissions: {contains: async () => false, getAll: async () => ({origins: []})}};
+    const result = await eval(expression);
+    results.push([result, calls, correct]);
+  }
+  process.stdout.write(JSON.stringify(results));
+})().catch(() => { process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '-e', script], input=expression, text=True,
+                                capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(result.stdout), [
+            ['tabs-missing', 0, True], ['tabs-not-callable', 0, True],
+            ['tabs-sync', 1, True], ['tabs-rejected', 1, True],
+            [[False, [[1, 2]], []], 1, True]])
+
     def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
         from unittest.mock import Mock, patch
         for case in ('status', 'enabled'):
@@ -675,7 +735,7 @@ class PopupIdentityTests(unittest.TestCase):
         gate.event('Target.targetInfoChanged', {'targetInfo': {**worker, 'browserContextId': 'foreign'}})
         self.assertTrue(gate.invalid)
 
-    def exercise(self, scenario, later=False):
+    def exercise(self, scenario, later=False, expected=None):
         from unittest.mock import patch
         gate = browser.Targets('full')
         worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker'}
@@ -689,10 +749,16 @@ class PopupIdentityTests(unittest.TestCase):
             'inventory-only': ([], popup),
             'no-created': ([self.event('InfoChanged', pending)], popup),
             'empty-known': ([self.event('InfoChanged', {**self.blank, 'url': ''})], popup),
+            'changed-owner': ([self.event('InfoChanged', {**worker, 'targetId': 'replaced'})], popup),
             'known-empty-change': ([self.event('Created', popup), self.event('InfoChanged', pending)], popup),
             'missing-context': ([self.event('Created', {k: v for k, v in pending.items()
                                                        if k != 'browserContextId'})], popup),
             'different-context': ([self.event('Created', {**pending, 'browserContextId': 'foreign'})], popup),
+            'changed-context': ([self.event('Created', pending), self.event('InfoChanged',
+                                {**popup, 'browserContextId': 'foreign'})], popup),
+            'changed-identity': ([self.event('Created', pending), self.event('InfoChanged',
+                                 {**popup, 'targetId': 'other'})], popup),
+            'worker-owner': ([self.event('Created', {**pending, 'targetId': 'worker'})], popup),
             'missing-url': ([self.event('Created', {k: v for k, v in pending.items() if k != 'url'})], popup),
             'wrong-role': ([self.event('Created', {**pending, 'type': 'iframe'})], popup),
             'wrong-address': ([self.event('Created', pending),
@@ -749,8 +815,11 @@ class PopupIdentityTests(unittest.TestCase):
                 self.assertEqual(toolbar.popup_id, 'popup')
                 frame.assert_called_once_with()
             else:
-                with self.assertRaises(browser.BrowserFailure):
+                with self.assertRaises(browser.BrowserFailure) as failure:
                     toolbar.open()
+                if expected is not None:
+                    self.assertEqual(str(failure.exception), expected)
+                    self.assertIn(expected, browser.FAILURE_STAGES)
                 frame.assert_not_called()
         self.assertIsNone(gate.opening)
         self.assertEqual(methods.count('Runtime.evaluate'), 1)
@@ -770,6 +839,46 @@ class PopupIdentityTests(unittest.TestCase):
                 with self.subTest(later=later, scenario=scenario):
                     self.exercise(scenario, later)
         self.exercise('reuse', later=True)
+
+    def test_first_action_event_classification_uses_the_real_pipe(self):
+        cases = {
+            'no-created': 'action-event-changed-order',
+            'empty-known': 'action-event-changed-order',
+            'changed-owner': 'action-event-changed-owner',
+            'missing-context': 'action-event-created-context',
+            'different-context': 'action-event-created-context',
+            'changed-context': 'action-event-changed-context',
+            'changed-identity': 'action-event-changed-identity',
+            'worker-owner': 'action-event-created-owner',
+            'missing-url': 'action-event-created-address',
+            'wrong-role': 'action-event-created-shape',
+            'wrong-address': 'action-event-changed-address',
+            'opener': 'action-event-created-parent',
+            'parent': 'action-event-created-parent',
+            'malformed': 'action-event-created-identity',
+            'second-created': 'action-event-created-order',
+            'duplicate': 'action-event-created-order',
+            'changed-kind': 'action-event-changed-shape',
+            'known-empty-change': 'action-event-changed-address',
+            'lost': 'action-event-destroyed-lifetime',
+        }
+        for scenario, expected in cases.items():
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario, expected=expected)
+
+    def test_valid_and_pending_events_do_not_record_a_diagnostic(self):
+        gate = browser.Targets('full')
+        gate.blank = 'blank'
+        gate.blank_context = 'context'
+        gate.worker_seen = 'worker'
+        gate.arm_open('worker', 'context')
+        gate.action_diagnostic = True
+        popup = {'targetId': 'popup', 'url': '', 'type': 'page', 'browserContextId': 'context'}
+        gate.event('Target.targetCreated', {'targetInfo': popup})
+        self.assertIsNone(gate.action_failure)
+        gate.event('Target.targetInfoChanged', {'targetInfo': {**popup, 'url': gate.popup_url}})
+        self.assertIsNone(gate.action_failure)
+        self.assertFalse(gate.invalid)
 
     def test_missing_original_context_stops_before_worker_acquisition(self):
         from unittest.mock import Mock
