@@ -1,4 +1,6 @@
 """Synthetic, offline subject-admission controls."""
+import hashlib
+import io
 import stat
 import unittest
 import zipfile
@@ -8,6 +10,24 @@ import subjects
 
 
 class SubjectTests(unittest.TestCase):
+    def test_archive_digest_binds_complete_length_and_content_in_bounded_reads(self):
+        class Limited(io.BytesIO):
+            def read(self, size=-1):
+                self.assert_read_size(size)
+                return super().read(size)
+
+            @staticmethod
+            def assert_read_size(size):
+                if not 0 < size <= 1024 * 1024:
+                    raise AssertionError('unbounded read')
+
+        original = b'fixed synthetic archive' * 60000
+        expected = hashlib.sha256(original).hexdigest()
+        subjects.archive_digest(Limited(original), len(original), expected)
+        for value in (original[:-1], original + b'x', b'X' + original[1:]):
+            with self.subTest(length=len(value)), self.assertRaises(ValueError):
+                subjects.archive_digest(Limited(value), len(original), expected)
+
     def environment(self):
         sha = 'a' * 40
         return {'GITHUB_SHA': sha, 'GITHUB_EVENT_NAME': 'workflow_dispatch',

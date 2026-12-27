@@ -66,6 +66,13 @@ FAILURE_STAGES += (*(f'chrome-stderr-{name}' for name in STDERR_CLASSES),
                    'combined-namespace-denied', 'combined-namespace-unavailable', 'combined-namespace-probe')
 
 
+EARLY_OUTPUT = {None: 'no-output', 'unconfirmed': 'unreadable-output', 'unclassified': 'unclassified-output'}
+EARLY_EXITS = tuple(stage for stage in FAILURE_STAGES
+                    if stage in ('first-response', 'process-exit')
+                    or stage.startswith(('first-response-', 'process-exit-')))
+FAILURE_STAGES += tuple(f'{stage}-{condition}' for stage in EARLY_EXITS for condition in EARLY_OUTPUT.values())
+
+
 class BrowserFailure(Exception):
     """The driver can expose only a fixed failure category."""
 
@@ -436,18 +443,23 @@ def fatal_source(rows):
     return 'fatal-' + category if category else 'unconfirmed'
 
 
+def complete_lines(data):
+    if not 0 < len(data) < STDERR_LIMIT or not data.endswith(b'\n'):
+        return False
+    rows = data[:-1].split(b'\n')
+    return len(rows) <= 160 and all(
+        0 < len(row) <= 2048 and all(32 <= value <= 126 for value in row) for row in rows
+    )
+
+
 def diagnostic_class(data):
     if not data:
         return None
-    if len(data) >= STDERR_LIMIT or not data.endswith(b'\n'):
+    if not complete_lines(data):
         return 'unconfirmed'
     rows = data[:-1].split(b'\n')
-    if len(rows) > 160:
-        return 'unconfirmed'
     classes = set()
     for row in rows:
-        if not row or len(row) > 2048 or any(value < 32 or value > 126 for value in row):
-            return 'unconfirmed'
         message = LOG_PREFIX.sub(b'', row, count=1)
         matched = {kind for kind, pattern in DIAGNOSTICS if re.fullmatch(pattern, message)}
         if not matched:
@@ -482,7 +494,10 @@ def read_diagnostic(fd):
         data = os.pread(fd, size, 0) if size else b''
         if len(data) != size or os.lseek(fd, 0, os.SEEK_CUR) != size:
             return 'unconfirmed'
-        return diagnostic_class(data)
+        category = diagnostic_class(data)
+        if category == 'unconfirmed' and complete_lines(data):
+            return 'unclassified'
+        return category
     except OSError:
         return 'unconfirmed'
 
@@ -1066,16 +1081,22 @@ def visit(package, revision, capture, stage):
 
 
 def failed_first_reply(client, failure):
-    diagnostic = read_diagnostic(client.diagnostics) if type(getattr(client, 'diagnostics', None)) is int else None
-    if diagnostic is not None and diagnostic != 'unconfirmed':
-        raise BrowserFailure('chrome-stderr-' + diagnostic) from None
-    if isinstance(failure, ProcessExit) and failure.kind:
-        raise BrowserFailure('process-exit-' + failure.kind) from None
-    if isinstance(failure, ReplyFailure):
-        raise BrowserFailure('first-response-' + failure.kind) from None
-    if diagnostic == 'unconfirmed':
-        raise BrowserFailure('chrome-stderr-unconfirmed') from None
-    raise failure
+    diagnostic = (read_diagnostic(client.diagnostics)
+                  if type(getattr(client, 'diagnostics', None)) is int else 'unconfirmed')
+    if diagnostic not in EARLY_OUTPUT:
+        stage = 'chrome-stderr-' + diagnostic
+        require(stage in FAILURE_STAGES)
+        raise BrowserFailure(stage) from None
+    if isinstance(failure, ProcessExit):
+        stage = 'process-exit' + ('-' + failure.kind if failure.kind else '')
+    elif isinstance(failure, ReplyFailure):
+        stage = 'first-response-' + failure.kind
+    elif isinstance(failure, BrowserFailure) and str(failure) == 'process-exit':
+        stage = 'process-exit'
+    else:
+        stage = 'first-response'
+    require(stage in EARLY_EXITS)
+    raise BrowserFailure(stage + '-' + EARLY_OUTPUT[diagnostic]) from None
 
 
 def first_browser_reply(client, pid):

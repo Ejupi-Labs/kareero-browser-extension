@@ -114,6 +114,20 @@ def inventory(infos):
     return seen
 
 
+def archive_digest(file, size, expected):
+    require(type(size) is int and size > 0 and type(expected) is str
+            and re.fullmatch(r'[0-9a-f]{64}', expected) is not None)
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        maximum = min(1024 * 1024, remaining)
+        block = file.read(maximum)
+        require(type(block) is bytes and 0 < len(block) <= maximum)
+        digest.update(block)
+        remaining -= len(block)
+    require(file.read(1) == b'' and digest.hexdigest() == expected)
+
+
 def chrome(archive: Path, destination: Path):
     try:
         require(isinstance(archive, Path) and archive.is_absolute() and isinstance(destination, Path)
@@ -122,7 +136,7 @@ def chrome(archive: Path, destination: Path):
         with os.fdopen(fd, 'rb') as file:
             before = os.fstat(file.fileno())
             require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size == CHROME_SIZE)
-            require(hashlib.file_digest(file, 'sha256').hexdigest() == CHROME_SHA256)
+            archive_digest(file, CHROME_SIZE, CHROME_SHA256)
             file.seek(0)
             with zipfile.ZipFile(file) as bundle:
                 inventory(bundle.infolist())

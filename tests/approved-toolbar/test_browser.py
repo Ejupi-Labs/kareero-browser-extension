@@ -211,7 +211,8 @@ class StartupBoundaryTests(unittest.TestCase):
     def test_first_response_version_discovery_and_inventory_are_distinct(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
-        for failure, expected in (('first', 'first-response'), ('exit', 'process-exit'),
+        for failure, expected in (('first', 'first-response-unreadable-output'),
+                                  ('exit', 'process-exit-unreadable-output'),
                                   ('version', 'browser-version'), ('discovery', 'target-discovery'),
                                   ('inventory', 'initial-inventory')):
             with self.subTest(failure=failure):
@@ -311,6 +312,27 @@ class EarlyDiagnosticTests(unittest.TestCase):
             with self.subTest(refused=refused):
                 self.assertEqual(browser.diagnostic_class(refused), 'unconfirmed')
 
+    def test_complete_unattributed_records_do_not_claim_a_diagnostic(self):
+        from unittest.mock import patch
+        fatal = b'[27:12:1111/130200.000000:FATAL:zygote_host_impl_linux.cc:113] Check failed.\n'
+        unknown = b'Unrecognized startup message\n'
+        for data, expected in (
+            (unknown, 'unclassified'), (fatal + unknown, 'unclassified'),
+            (fatal * 2, 'unclassified'), (unknown + fatal[:-1], 'unconfirmed'),
+            (unknown + b'\x00\n', 'unconfirmed'), (unknown + b'\n', 'unconfirmed'),
+            (unknown * 161, 'unconfirmed'), (b'x' * 2049 + b'\n', 'unconfirmed'),
+        ):
+            with self.subTest(length=len(data), category=expected), \
+                 patch.object(browser.os, 'lseek', return_value=len(data)), \
+                 patch.object(browser.os, 'pread', return_value=data):
+                self.assertEqual(browser.read_diagnostic(19), expected)
+        with patch.object(browser.os, 'lseek', side_effect=OSError('unavailable')):
+            self.assertEqual(browser.read_diagnostic(19), 'unconfirmed')
+        labels = {stage + '-' + label for stage in browser.EARLY_EXITS for label in browser.EARLY_OUTPUT.values()}
+        self.assertTrue(labels.issubset(browser.FAILURE_STAGES))
+        self.assertTrue(all(len(item.encode('ascii')) + 1 <= 64 for item in labels))
+        self.assertFalse(labels.intersection(browser.STAGES))
+
     def test_fixed_size_buffer_and_changes_during_read_fail_closed(self):
         from unittest.mock import patch
         raw = b'No usable sandbox!\n'
@@ -386,12 +408,15 @@ class EarlyDiagnosticTests(unittest.TestCase):
         from unittest.mock import Mock, patch
         trap = browser.ProcessExit(SimpleNamespace(si_code=browser.os.CLD_DUMPED, si_status=browser.signal.SIGTRAP))
         for failure, alive, diagnostic, expected in (
-            (browser.ReplyFailure('empty'), [None, None], None, 'first-response-empty'),
-            (browser.ReplyFailure('malformed'), [None, None], None, 'first-response-malformed'),
-            (browser.ReplyFailure('timeout'), [None, None], None, 'first-response-timeout'),
-            (OSError('private'), [None, None], 'unconfirmed', 'chrome-stderr-unconfirmed'),
-            (OSError('private'), [None, trap], 'unconfirmed', 'process-exit-trap'),
-            (browser.ReplyFailure('timeout'), [None, None], 'unconfirmed', 'first-response-timeout'),
+            (browser.ReplyFailure('empty'), [None, None], None, 'first-response-empty-no-output'),
+            (browser.ReplyFailure('malformed'), [None, None], None, 'first-response-malformed-no-output'),
+            (browser.ReplyFailure('timeout'), [None, None], None, 'first-response-timeout-no-output'),
+            (OSError('private'), [None, None], 'unconfirmed', 'first-response-unreadable-output'),
+            (OSError('private'), [None, trap], 'unconfirmed', 'process-exit-trap-unreadable-output'),
+            (OSError('private'), [trap], 'unclassified', 'process-exit-trap-unclassified-output'),
+            (OSError('private'), [None, trap], None, 'process-exit-trap-no-output'),
+            (browser.ReplyFailure('timeout'), [None, None], 'unconfirmed', 'first-response-timeout-unreadable-output'),
+            (browser.ReplyFailure('empty'), [None, None], 'unclassified', 'first-response-empty-unclassified-output'),
             (OSError('private'), [trap], 'proc', 'chrome-stderr-proc'),
             (OSError('private'), [trap], 'fatal-zygote', 'chrome-stderr-fatal-zygote'),
         ):
