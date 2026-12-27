@@ -55,6 +55,15 @@ FAILURE_STAGES = ('admission', 'startup', 'sandbox', 'exact-worker', 'action-tar
                   'namespace-probe', 'pipe-setup', 'process-spawn', 'process-exit', 'first-response',
                   'browser-version', 'target-discovery', 'initial-inventory')
 
+STDERR_LIMIT = 32 * 1024
+STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
+                  'thread', 'ipc', 'permission', 'pipes', 'format', 'unconfirmed')
+EXIT_SIGNALS = {signal.SIGABRT: 'abort', signal.SIGTRAP: 'trap', signal.SIGSEGV: 'segmentation',
+                signal.SIGTERM: 'terminated', signal.SIGKILL: 'killed'}
+FAILURE_STAGES += (*(f'chrome-stderr-{name}' for name in STDERR_CLASSES),
+                   *(f'process-exit-{name}' for name in (*EXIT_SIGNALS.values(), 'other-signal')),
+                   'first-response-empty', 'first-response-malformed', 'first-response-timeout')
+
 
 class BrowserFailure(Exception):
     """The driver can expose only a fixed failure category."""
@@ -62,6 +71,20 @@ class BrowserFailure(Exception):
 
 class CommandFailure(BrowserFailure):
     pass
+
+
+class ReplyFailure(BrowserFailure):
+    def __init__(self, kind):
+        super().__init__('browser-protocol')
+        self.kind = kind
+
+
+class ProcessExit(BrowserFailure):
+    def __init__(self, result):
+        super().__init__('process-exit')
+        self.kind = None
+        if getattr(result, 'si_code', None) in (os.CLD_KILLED, os.CLD_DUMPED):
+            self.kind = EXIT_SIGNALS.get(getattr(result, 'si_status', None), 'other-signal')
 
 
 def require(condition):
@@ -161,27 +184,35 @@ class Pipe:
         self.buffer = bytearray()
         self.number = 0
         self.messages = 0
+        self.diagnostics = None
         os.set_blocking(reader, False)
         os.set_blocking(writer, False)
 
     def transfer(self, fd, writing, deadline):
         remaining = min(self.deadline, deadline) - time.monotonic()
-        require(remaining > 0)
+        if remaining <= 0:
+            raise ReplyFailure('timeout')
         read, write, _ = select.select([] if writing else [fd], [fd] if writing else [], [], remaining)
-        require(bool(write if writing else read))
+        if not (write if writing else read):
+            raise ReplyFailure('timeout')
 
     def message(self, deadline):
         while b'\0' not in self.buffer:
             self.transfer(self.reader, False, deadline)
             part = os.read(self.reader, 65536)
-            require(part)
+            if not part:
+                raise ReplyFailure('malformed' if self.buffer else 'empty')
             self.buffer.extend(part)
-            require(len(self.buffer) <= FRAME_LIMIT + 65536)
+            if len(self.buffer) > FRAME_LIMIT + 65536:
+                raise ReplyFailure('malformed')
         end = self.buffer.index(0)
-        require(0 < end <= FRAME_LIMIT)
         self.messages += 1
-        require(self.messages <= EVENT_LIMIT)
-        result = decode_message(bytes(self.buffer[:end]))
+        if not 0 < end <= FRAME_LIMIT or self.messages > EVENT_LIMIT:
+            raise ReplyFailure('malformed')
+        try:
+            result = decode_message(bytes(self.buffer[:end]))
+        except BrowserFailure:
+            raise ReplyFailure('malformed') from None
         del self.buffer[:end + 1]
         return result
 
@@ -201,15 +232,30 @@ class Pipe:
         while True:
             frame = self.message(deadline)
             if 'id' in frame:
-                result = read_reply(frame, self.number, session)
+                try:
+                    result = read_reply(frame, self.number, session)
+                except CommandFailure:
+                    raise
+                except BrowserFailure:
+                    raise ReplyFailure('malformed') from None
                 require(not self.targets.invalid)
                 return result
-            require(type(frame.get('method')) is str and type(frame.get('params', {})) is dict)
+            if type(frame.get('method')) is not str or type(frame.get('params', {})) is not dict:
+                raise ReplyFailure('malformed')
             self.targets.event(frame['method'], frame.get('params', {}))
 
+    def close_diagnostics(self):
+        fd = self.diagnostics
+        self.diagnostics = None
+        if fd is not None:
+            os.close(fd)
+
     def close(self):
-        os.close(self.reader)
-        os.close(self.writer)
+        try:
+            os.close(self.reader)
+            os.close(self.writer)
+        finally:
+            self.close_diagnostics()
 
 
 def isolated_env():
@@ -310,7 +356,90 @@ def process_alive(pid):
     # WNOWAIT preserves the exit status for retire(), including on an early exit.
     result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     if result is not None:
-        raise BrowserFailure('process-exit')
+        raise ProcessExit(result)
+
+
+LOG_PREFIX = re.compile(rb'\[[0-9]+:[0-9]+:[0-9/.:]+:(?:ERROR|FATAL|WARNING):[a-zA-Z0-9_./():-]+\] ')
+DIAGNOSTICS = (
+    ('loader', rb'(?:/tools/chrome-linux64/)?chrome: error while loading shared libraries: '
+               rb'[A-Za-z0-9_.+-]+: (?:cannot open shared object file|failed to map segment from shared object): '
+               rb'(?:No such file or directory|Permission denied|Operation not permitted)'),
+    ('apparmor', rb'(?:AppArmor denied (?:creation of )?(?:the )?user namespace|AppArmor: (?:Permission denied|Operation not permitted))\.?'),
+    ('sandbox', rb'No usable sandbox!(?: [ -~]*)?|The SUID sandbox helper binary was found, but is not configured correctly\.[ -~]*'),
+    ('namespace', rb'Failed to move to new namespace: [ -~]+: (?:Operation not permitted|Permission denied|Invalid argument)'
+                  rb'(?: \([0-9]+\))?|(?:unshare|clone|clone3)(?:\(\))? failed: (?:Operation not permitted|Permission denied|Invalid argument)'
+                  rb'(?: \([0-9]+\))?'),
+    ('crashpad', rb'chrome_crashpad_handler: --database is required'
+                 rb'|(?:Unable|Failed) to (?:start|launch) (?:the )?(?:crashpad|crash handler)[ -~]*'),
+    ('proc', rb'(?:readlink(?:at)?|ReadSymbolicLink|read link) ?(?:\()?["\x27]?/proc/(?:self|thread-self)/exe["\x27]?\)?'
+             rb'(?::| failed:) (?:No such file or directory|Invalid argument|Permission denied)(?: \([0-9]+\))?'
+             rb'|(?:Failed|Unable) to read(?:link)? /proc/(?:self|thread-self)/exe(?:: [ -~]+)?'),
+    ('display', rb'Missing X server or \$DISPLAY|The platform failed to initialize\.\s*Exiting\.'
+                rb'|(?:Failed to connect to|Cannot open) (?:the )?(?:X server|X display|display)(?::? [ -~]+)?'),
+    ('profile', rb'(?:Failed to create|Cannot create) (?:the )?(?:profile directory|user data directory|a ProcessSingleton)[ -~]*'
+                rb'|Failed to (?:create|open) [ -~]*/Singleton(?:Lock|Socket|Cookie): [ -~]+'),
+    ('thread', rb'(?:pthread_create|Thread creation)(?::| failed:) (?:Resource temporarily unavailable|Operation not permitted)'
+               rb'(?: \([0-9]+\))?'),
+    ('ipc', rb'Failed to (?:initialize|create) (?:Mojo|IPC)(?: [ -~]+)?'
+            rb'|Failed to connect to the bus: (?:Failed to connect to socket|Could not parse server address)[ -~]*'),
+    ('permission', rb'(?:Permission denied|Operation not permitted)(?: \([0-9]+\))?'
+                   rb'|(?:open|access|execve)(?:\([ -~]+\)| [ -~]+): (?:Permission denied|Operation not permitted)(?: \([0-9]+\))?'),
+    ('pipes', rb'Remote debugging pipe file descriptors are not open\.?'
+              rb'|Failed to (?:read|write|open) (?:the )?(?:DevTools|remote debugging) pipe[ -~]*'),
+    ('format', rb'(?:/tools/chrome-linux64/)?chrome: (?:cannot execute binary file: Exec format error|Exec format error)'
+               rb'|(?:/tools/chrome-linux64/)?chrome: [A-Za-z0-9_.+/-]+: (?:invalid ELF header|wrong ELF class: ELFCLASS(?:32|64))'),
+)
+
+
+def diagnostic_class(data):
+    if not data:
+        return None
+    if len(data) >= STDERR_LIMIT or not data.endswith(b'\n'):
+        return 'unconfirmed'
+    rows = data[:-1].split(b'\n')
+    if len(rows) > 160:
+        return 'unconfirmed'
+    classes = set()
+    for row in rows:
+        if not row or len(row) > 2048 or any(value < 32 or value > 126 for value in row):
+            return 'unconfirmed'
+        message = LOG_PREFIX.sub(b'', row, count=1)
+        matched = {kind for kind, pattern in DIAGNOSTICS if re.fullmatch(pattern, message)}
+        if not matched:
+            return 'unconfirmed'
+        classes.update(matched)
+    return next(iter(classes)) if len(classes) == 1 else 'unconfirmed'
+
+
+def diagnostic_buffer():
+    fd = os.memfd_create('chrome-stderr', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        # Keep the source away from the child-side stdio/DevTools targets.
+        if fd < 5:
+            moved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+            os.close(fd)
+            fd = moved
+        os.ftruncate(fd, STDERR_LIMIT)
+        seals = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == seals)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_diagnostic(fd):
+    try:
+        size = os.lseek(fd, 0, os.SEEK_CUR)
+        if not 0 <= size < STDERR_LIMIT:
+            return 'unconfirmed'
+        data = os.pread(fd, size, 0) if size else b''
+        if len(data) != size or os.lseek(fd, 0, os.SEEK_CUR) != size:
+            return 'unconfirmed'
+        return diagnostic_class(data)
+    except OSError:
+        return 'unconfirmed'
 
 
 def launch(environment, targets, deadline):
@@ -334,6 +463,8 @@ def launch(environment, targets, deadline):
         with boundary('pipe-setup'):
             inbound, command = pipe()
             reply, outbound = pipe()
+            diagnostics = diagnostic_buffer()
+            descriptors.append(diagnostics)
         flags = ('--remote-debugging-pipe', '--user-data-dir=/visit/profile',
                  '--load-extension=/visit/extension', '--disable-extensions-except=/visit/extension',
                  '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
@@ -341,8 +472,8 @@ def launch(environment, targets, deadline):
                  '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,700', 'about:blank')
         with boundary('pipe-setup'):
             actions = [(os.POSIX_SPAWN_OPEN, fd, '/dev/null', mode, 0)
-                       for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
-            actions += [(os.POSIX_SPAWN_DUP2, inbound, 3), (os.POSIX_SPAWN_DUP2, outbound, 4)]
+                       for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY))]
+            actions += [(os.POSIX_SPAWN_DUP2, diagnostics, 2), (os.POSIX_SPAWN_DUP2, inbound, 3), (os.POSIX_SPAWN_DUP2, outbound, 4)]
             if hasattr(os, 'POSIX_SPAWN_CLOSEFROM'):
                 actions.append((os.POSIX_SPAWN_CLOSEFROM, 5))
             else:
@@ -361,8 +492,10 @@ def launch(environment, targets, deadline):
             pid = os.posix_spawn(CHROME, (CHROME, *flags), environment, file_actions=actions, setsid=True)
         with boundary('pipe-setup'):
             client = Pipe(reply, command, deadline, targets)
+            client.diagnostics = diagnostics
         descriptors.remove(reply)
         descriptors.remove(command)
+        descriptors.remove(diagnostics)
         return pid, client
     except BaseException:
         if pid is not None:
@@ -886,16 +1019,48 @@ def visit(package, revision, capture, stage):
             retire(pid, client)
 
 
+def failed_first_reply(client, failure):
+    diagnostic = read_diagnostic(client.diagnostics) if type(getattr(client, 'diagnostics', None)) is int else None
+    if diagnostic is not None and diagnostic != 'unconfirmed':
+        raise BrowserFailure('chrome-stderr-' + diagnostic) from None
+    if isinstance(failure, ProcessExit) and failure.kind:
+        raise BrowserFailure('process-exit-' + failure.kind) from None
+    if isinstance(failure, ReplyFailure):
+        raise BrowserFailure('first-response-' + failure.kind) from None
+    if diagnostic == 'unconfirmed':
+        raise BrowserFailure('chrome-stderr-unconfirmed') from None
+    raise failure
+
+
+def first_browser_reply(client, pid):
+    with boundary('first-response'):
+        try:
+            try:
+                process_alive(pid)
+            except BrowserFailure as failure:
+                failed_first_reply(client, failure)
+            try:
+                version = client.request('Browser.getVersion', timeout=8)
+            except Exception as failure:
+                try:
+                    process_alive(pid)
+                except BrowserFailure as exit_failure:
+                    failed_first_reply(client, exit_failure)
+                failed_first_reply(client, failure)
+            process_alive(pid)
+            return version
+        finally:
+            if type(getattr(client, 'diagnostics', None)) is int:
+                # The child retains fd 2; no diagnostic read occurs after a verified reply.
+                try:
+                    client.close_diagnostics()
+                except OSError:
+                    pass
+
+
 def journey(toolbar, capture, stage):
     client, targets = toolbar.client, toolbar.targets
-    with boundary('first-response'):
-        process_alive(toolbar.pid)
-        try:
-            version = client.request('Browser.getVersion', timeout=8)
-        except Exception:
-            process_alive(toolbar.pid)
-            raise
-        process_alive(toolbar.pid)
+    version = first_browser_reply(client, toolbar.pid)
     with boundary('browser-version'):
         require(version.get('product') == 'Chrome/159.0.8154.112')
     with boundary('target-discovery'):

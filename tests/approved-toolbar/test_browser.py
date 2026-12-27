@@ -197,8 +197,138 @@ class StartupBoundaryTests(unittest.TestCase):
             spawn.assert_not_called()
         with patch.object(browser.os, 'pipe2', side_effect=[(3, 4), (5, 6)]), \
              patch.object(browser.fcntl, 'fcntl', side_effect=[10, 11, 12, 13]), \
-             patch.object(browser.os, 'close'), patch.object(browser.os, 'listdir', return_value=[]), \
+             patch.object(browser.os, 'close') as close, patch.object(browser.os, 'listdir', return_value=[]), \
+             patch.object(browser, 'diagnostic_buffer', return_value=14), \
              patch.object(browser.os, 'posix_spawn', side_effect=OSError('private spawn')) as spawn:
             with self.assertRaisesRegex(browser.BrowserFailure, '^process-spawn$'):
                 browser.launch({}, object(), 10)
             spawn.assert_called_once()
+            actions = spawn.call_args.kwargs['file_actions']
+            self.assertIn((browser.os.POSIX_SPAWN_DUP2, 14, 2), actions)
+            close.assert_any_call(14)
+
+
+class EarlyDiagnosticTests(unittest.TestCase):
+    def test_only_complete_unambiguous_stock_startup_messages_receive_a_class(self):
+        prefix = b'[81:81:1122/150210.994932:ERROR:process/start.cc:113] '
+        bare_loader = (b'/tools/chrome-linux64/chrome: error while loading shared libraries: libnss3.so: '
+                       b'cannot open shared object file: No such file or directory')
+        examples = {
+            'loader': bare_loader,
+            'apparmor': prefix + b'AppArmor denied creation of the user namespace.',
+            'sandbox': prefix + b'No usable sandbox! Generic guidance can mention AppArmor.',
+            'namespace': prefix + b'Failed to move to new namespace: PID namespaces supported: Operation not permitted (1)',
+            'crashpad': b'chrome_crashpad_handler: --database is required',
+            'proc': prefix + b'readlink(/proc/self/exe): Invalid argument (22)',
+            'display': prefix + b'Missing X server or $DISPLAY',
+            'profile': prefix + b'Failed to create /visit/profile/SingletonLock: Permission denied',
+            'thread': prefix + b'pthread_create: Resource temporarily unavailable (11)',
+            'ipc': prefix + b'Failed to connect to the bus: Failed to connect to socket /closed/private',
+            'permission': prefix + b'open /private/synthetic: Permission denied',
+            'pipes': prefix + b'Remote debugging pipe file descriptors are not open.',
+            'format': b'/tools/chrome-linux64/chrome: lib.so: invalid ELF header',
+        }
+        for kind, raw in examples.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(browser.diagnostic_class(raw + b'\n'), kind)
+                self.assertEqual(browser.diagnostic_class(raw + b'\n' + raw + b'\n'), kind)
+                self.assertEqual(browser.diagnostic_class(raw), 'unconfirmed')
+        self.assertIsNone(browser.diagnostic_class(b''))
+        for data in (bare_loader + b'\n' + examples['display'] + b'\n',
+                     bare_loader + b'\n' + b'private unrelated output\n',
+                     b'private URL with phrase Missing X server or $DISPLAY\n', b'\xff\n',
+                     b'\n', b'x' * browser.STDERR_LIMIT + b'\n'):
+            self.assertEqual(browser.diagnostic_class(data), 'unconfirmed')
+
+    def test_fixed_size_buffer_and_changes_during_read_fail_closed(self):
+        from unittest.mock import patch
+        raw = b'No usable sandbox!\n'
+        for size in (-1, browser.STDERR_LIMIT):
+            with self.subTest(size=size), patch.object(browser.os, 'lseek', return_value=size), \
+                 patch.object(browser.os, 'pread') as read:
+                self.assertEqual(browser.read_diagnostic(19), 'unconfirmed')
+                read.assert_not_called()
+        for end, data, expected in ((len(raw), raw, 'sandbox'), (len(raw) + 1, raw, 'unconfirmed'),
+                                    (len(raw), raw[:-1], 'unconfirmed')):
+            with self.subTest(end=end, data=data), patch.object(browser.os, 'lseek', side_effect=[len(raw), end]), \
+                 patch.object(browser.os, 'pread', return_value=data) as read:
+                self.assertEqual(browser.read_diagnostic(19), expected)
+                read.assert_called_once_with(19, len(raw), 0)
+
+    def test_memfd_shape_is_preallocated_sealed_and_retired_on_failed_preparation(self):
+        from unittest.mock import patch
+        seals = browser.fcntl.F_SEAL_GROW | browser.fcntl.F_SEAL_SHRINK | browser.fcntl.F_SEAL_SEAL
+        for found in (seals, 0):
+            with self.subTest(found=found), patch.object(browser.os, 'memfd_create', return_value=8) as create, \
+                 patch.object(browser.os, 'ftruncate') as allocate, patch.object(browser.os, 'close') as close, \
+                 patch.object(browser.fcntl, 'fcntl', side_effect=[0, found]) as seal:
+                if found:
+                    self.assertEqual(browser.diagnostic_buffer(), 8)
+                    close.assert_not_called()
+                else:
+                    with self.assertRaises(browser.BrowserFailure):
+                        browser.diagnostic_buffer()
+                    close.assert_called_once_with(8)
+                create.assert_called_once_with('chrome-stderr', browser.os.MFD_CLOEXEC | browser.os.MFD_ALLOW_SEALING)
+                allocate.assert_called_once_with(8, browser.STDERR_LIMIT)
+                seal.assert_any_call(8, browser.fcntl.F_ADD_SEALS, seals)
+
+    def test_real_anonymous_descriptor_cannot_grow_or_shrink(self):
+        descriptor = browser.diagnostic_buffer()
+        try:
+            self.assertEqual(browser.os.fstat(descriptor).st_size, browser.STDERR_LIMIT)
+            self.assertFalse(browser.os.get_inheritable(descriptor))
+            self.assertIsNone(browser.read_diagnostic(descriptor))
+            for length in (0, browser.STDERR_LIMIT + 1):
+                with self.assertRaises(OSError):
+                    browser.os.ftruncate(descriptor, length)
+            raw = b'Remote debugging pipe file descriptors are not open.\n'
+            self.assertEqual(browser.os.write(descriptor, raw), len(raw))
+            self.assertEqual(browser.read_diagnostic(descriptor), 'pipes')
+            browser.os.lseek(descriptor, browser.STDERR_LIMIT, browser.os.SEEK_SET)
+            with self.assertRaises(OSError):
+                browser.os.write(descriptor, b'x')
+            self.assertEqual(browser.read_diagnostic(descriptor), 'unconfirmed')
+        finally:
+            browser.os.close(descriptor)
+
+    def test_first_reply_success_and_post_reply_exit_never_sample_diagnostics(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        version = {'product': 'Chrome/159.0.8154.112'}
+        for fail in (None, browser.ProcessExit(SimpleNamespace(si_code=browser.os.CLD_KILLED,
+                                                                 si_status=browser.signal.SIGKILL))):
+            with self.subTest(fail=fail), patch.object(browser, 'process_alive', side_effect=[None, fail]), \
+                 patch.object(browser, 'read_diagnostic') as read:
+                client = Mock(diagnostics=11)
+                client.request.return_value = version
+                if fail is None:
+                    self.assertEqual(browser.first_browser_reply(client, 21), version)
+                else:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^process-exit$'):
+                        browser.first_browser_reply(client, 21)
+                read.assert_not_called()
+                client.close_diagnostics.assert_called_once_with()
+
+    def test_first_reply_failures_emit_only_fixed_reason_and_never_request_again(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        trap = browser.ProcessExit(SimpleNamespace(si_code=browser.os.CLD_DUMPED, si_status=browser.signal.SIGTRAP))
+        for failure, alive, diagnostic, expected in (
+            (browser.ReplyFailure('empty'), [None, None], None, 'first-response-empty'),
+            (browser.ReplyFailure('malformed'), [None, None], None, 'first-response-malformed'),
+            (browser.ReplyFailure('timeout'), [None, None], None, 'first-response-timeout'),
+            (OSError('private'), [None, None], 'unconfirmed', 'chrome-stderr-unconfirmed'),
+            (OSError('private'), [None, trap], 'unconfirmed', 'process-exit-trap'),
+            (browser.ReplyFailure('timeout'), [None, None], 'unconfirmed', 'first-response-timeout'),
+            (OSError('private'), [trap], 'proc', 'chrome-stderr-proc'),
+        ):
+            with self.subTest(expected=expected), patch.object(browser, 'process_alive', side_effect=alive), \
+                 patch.object(browser, 'read_diagnostic', return_value=diagnostic) as read:
+                client = Mock(diagnostics=11)
+                client.request.side_effect = failure
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + expected + '$'):
+                    browser.first_browser_reply(client, 21)
+                read.assert_called_once_with(11)
+                client.close_diagnostics.assert_called_once_with()
+                self.assertEqual(client.request.call_count, int(len(alive) == 2))
