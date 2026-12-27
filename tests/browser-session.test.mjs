@@ -413,6 +413,7 @@ test('only the Browser Session popup may ask for passive site decision recovery'
     { ...popup, tab: { id: 8 } },
   ]) assert.equal(dispatch(message, sender, assert.fail), false);
   assert.equal(dispatch({ ...message, readId: 'untrusted' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'start_approved_read' }, popup, assert.fail), false);
   const responses = [];
   assert.equal(dispatch(message, popup, value => responses.push(value)), false);
   assert.deepEqual(responses, [{ state: 'none' }]);

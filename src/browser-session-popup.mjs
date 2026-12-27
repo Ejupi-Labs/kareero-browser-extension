@@ -116,10 +116,98 @@ function opened(reply) {
   return true;
 }
 
+let opening = null;
+
+function retireOpening() {
+  const owner = opening;
+  if (!owner) return;
+  opening = null;
+  owner.finish(null);
+}
+
+function openFromPopup(turn) {
+  // Anchor the worker deadline to this action, including a cold worker start.
+  const expiresAt = Math.floor(performance.timeOrigin + performance.now()) + 5000;
+  const inTime = () => performance.timeOrigin + performance.now() < expiresAt;
+  // Connect in the trusted activation, before any asynchronous observation.
+  const port = chrome.runtime.connect({ name: 'approved_read_open' });
+  return new Promise(resolve => {
+    let done = false, challenged = false, windowId, tabId;
+    const listeners = [];
+    const watch = (event, fn) => { event.addListener(fn); listeners.push(() => event.removeListener(fn)); };
+    const finish = reply => {
+      if (done) return;
+      done = true;
+      if (opening?.port === port) opening = null;
+      clearTimeout(timer);
+      for (const remove of listeners) remove();
+      try { port.disconnect(); } catch { /* Already closed. */ }
+      resolve(reply);
+    };
+    const fail = () => finish(null);
+    opening = { port, finish };
+    const timer = setTimeout(fail, 5000);
+    const listen = (target, type, fn) => {
+      target.addEventListener(type, fn);
+      listeners.push(() => target.removeEventListener(type, fn));
+    };
+    listen(window, 'blur', fail);
+    listen(window, 'pagehide', fail);
+    listen(document, 'visibilitychange', () => { if (document.visibilityState !== 'visible') fail(); });
+    watch(chrome.tabs.onActivated, fail);
+    watch(chrome.tabs.onRemoved, fail);
+    watch(chrome.tabs.onReplaced, fail);
+    watch(chrome.tabs.onUpdated, (id, change) => {
+      if ((tabId === undefined || id === tabId) && (change.status === 'loading' || 'url' in change)) fail();
+    });
+    watch(chrome.windows.onFocusChanged, id => { if (windowId === undefined || id !== windowId) fail(); });
+    watch(port.onDisconnect, fail);
+    watch(port.onMessage, reply => {
+      if (!challenged || !current(turn)) return fail();
+      finish(reply);
+    });
+    const focused = async () => {
+      const owner = await chrome.windows.getCurrent();
+      const tabs = await chrome.tabs.query({ active: true, windowId });
+      return !done && inTime() && current(turn) && owner?.id === windowId && owner.type === 'normal' && owner.incognito === false &&
+        chrome.extension.getViews({ type: 'popup' }).includes(window) && document.visibilityState === 'visible' && document.hasFocus() &&
+        Array.isArray(tabs) && tabs.length === 1 && tabs[0]?.id === tabId && tabs[0].windowId === windowId &&
+        tabs[0].active === true && tabs[0].incognito === false;
+    };
+    listen(navigator.serviceWorker, 'message', async event => {
+      const data = event.data;
+      if (done) return;
+      if (challenged || event.source?.scriptURL !== chrome.runtime.getURL('browser-session.mjs') ||
+          !data || Object.keys(data).sort().join(',') !== 'sample,tabId,type,windowId' ||
+          data.type !== 'check_approved_popup' || data.windowId !== windowId || data.tabId !== tabId ||
+          typeof data.sample !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(data.sample)) return fail();
+      challenged = true;
+      try {
+        if (!await focused() || !inTime()) return fail();
+        port.postMessage({ type: 'approved_popup_checked', sample: data.sample, focused: true });
+        clearTimeout(timer);
+      } catch { fail(); }
+    });
+    void (async () => {
+      try {
+        const owner = await chrome.windows.getCurrent();
+        if (done || !current(turn) || !Number.isSafeInteger(owner?.id) || owner.id < 0 ||
+            owner.type !== 'normal' || owner.incognito !== false) return fail();
+        windowId = owner.id;
+        const tabs = await chrome.tabs.query({ active: true, windowId });
+        if (done || !Array.isArray(tabs) || tabs.length !== 1 || !Number.isSafeInteger(tabs[0]?.id) || tabs[0].id < 0) return fail();
+        tabId = tabs[0].id;
+        if (!await focused() || !inTime()) return fail();
+        port.postMessage({ type: 'start_approved_read', windowId, tabId, expiresAt });
+      } catch { fail(); }
+    })();
+  });
+}
+
 action(openPage, async turn => {
   show('Checking the approved page…');
   try {
-    const reply = await chrome.runtime.sendMessage({ type: 'start_approved_read' });
+    const reply = await openFromPopup(turn);
     if (!current(turn) || opened(reply)) return;
     const request = checkedOffer(reply);
     if (!request) { show(unavailable); return; }
@@ -149,6 +237,7 @@ action(allow, async turn => {
 });
 
 action(stop, async turn => {
+  retireOpening();
   clearOffer();
   show('Ending the browser session…', { ending: true });
   try {
@@ -165,6 +254,7 @@ action(stop, async turn => {
 window.addEventListener('pagehide', () => {
   dismissed = true;
   version++;
+  retireOpening();
   clearOffer();
 });
 

@@ -53,11 +53,9 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
   assert.deepEqual(recovery, [{ state: 'none' }]);
   assert.equal(windowReads(), 0);
 
-  const started = await new Promise(resolve => {
-    assert.equal(dispatch({ type: 'start_approved_read' }, origin, resolve), true);
-  });
-  assert.deepEqual(started, { state: 'unavailable' });
-  assert.equal(windowReads(), 1);
+  // Open now requires a live popup challenge on a single initiating port.
+  assert.equal(dispatch({ type: 'start_approved_read' }, origin, assert.fail), false);
+  assert.equal(windowReads(), 0);
   const unboundApproval = await new Promise(resolve => {
     assert.equal(dispatch({ type: 'approve_read_origin', readId: 'draft', granted: true }, origin, resolve), true);
   });

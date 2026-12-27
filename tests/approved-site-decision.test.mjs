@@ -5,19 +5,20 @@ import vm from 'node:vm';
 import test from 'node:test';
 
 const entries = [
-  { name: 'full', file: '../src/browser-session-popup.mjs', attachment: true },
-  { name: 'read-only', file: '../companion/src/approved-reader-popup.mjs', attachment: false },
+  { name: 'full', file: '../src/browser-session-popup.mjs', worker: 'browser-session.mjs', attachment: true },
+  { name: 'read-only', file: '../companion/src/approved-reader-popup.mjs', worker: 'approved-reader-worker.mjs', attachment: false },
 ];
 const origin = 'https://workshop.example';
 const offer = { state: 'permission_required', origin, readId: '11111111-1111-4111-8111-111111111111' };
-const flush = async () => { for (let index = 0; index < 12; index++) await Promise.resolve(); };
+const flush = async () => { for (let index = 0; index < 64; index++) await Promise.resolve(); };
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const plain = value => JSON.parse(JSON.stringify(value));
 
-function mount(entry, { recovery = 'none', handler, permission, confirm = true } = {}) {
+function mount(entry, { recovery = 'none', handler, permission, confirm = true, autoChallenge = true } = {}) {
   const messages = [], prompts = [], windowListeners = new Map(), elements = new Map();
   let closed = 0, selection = { isCollapsed: true, rangeCount: 0 };
-  const document = { activeElement: null, hasFocus: () => true, getSelection: () => selection,
+  const document = { activeElement: null, visibilityState: 'visible', hasFocus: () => true, getSelection: () => selection,
+    addEventListener() {}, removeEventListener() {},
     querySelector(selector) { return elements.get(selector) ?? null; },
     getElementById(id) { return elements.get('#' + id) ?? null; } };
   class Element {
@@ -43,8 +44,10 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true }
   }
   for (const id of ['approved-read', 'allow-origin', 'requested-site', 'status', 'stop',
     ...(entry.attachment ? ['attachment', 'attachment-with-receipt'] : [])]) elements.set('#' + id, new Element(id));
-  const window = { close() { closed++; }, addEventListener(type, fn) { windowListeners.set(type, fn); },
-    removeEventListener(type) { windowListeners.delete(type); }, getSelection: document.getSelection };
+  const window = { close() { closed++; }, addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn); },
+    removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); }, getSelection: document.getSelection };
+  const fireWindow = type => { for (const fn of [...(windowListeners.get(type) ?? [])]) fn({ type }); };
   let now = 100000;
   const watchers = [], timers = new Map(), handshakes = [];
   const schedule = (callback, delay) => {
@@ -62,13 +65,34 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true }
       }
     }
   }
-  function connect(options) {
-    assert.deepEqual(plain(options), { name: 'approved_read_decision' });
-    const listeners = () => {
+  const listeners = () => {
       const tasks = new Set();
       return { addListener: fn => tasks.add(fn), removeListener: fn => tasks.delete(fn),
-        fire(value) { for (const fn of tasks) fn(value); } };
+        fire(...values) { for (const fn of tasks) fn(...values); } };
     };
+  const serviceWorker = { ...listeners(), script: null, addEventListener(_type, fn) { this.addListener(fn); },
+    removeEventListener(_type, fn) { this.removeListener(fn); } };
+  const events = { onActivated: listeners(), onRemoved: listeners(), onReplaced: listeners(), onUpdated: listeners(), onFocusChanged: listeners() };
+  let openPort;
+  function connect(options) {
+    if (options.name === 'approved_read_open') {
+      const port = { onMessage: listeners(), onDisconnect: listeners(), closed: false,
+        postMessage(message) {
+          if (port.closed) throw Error('closed');
+          if (message.type === 'start_approved_read') {
+            assert.equal(message.expiresAt, 1000 + now + 5000);
+            messages.push({ type: message.type });
+            if (autoChallenge) queueMicrotask(() => serviceWorker.fire({ source: { scriptURL: entry.worker }, data: { type: 'check_approved_popup',
+              sample: '11111111-1111-4111-8111-111111111111', windowId: 7, tabId: 8 } }));
+          } else if (message.type === 'approved_popup_checked') {
+            Promise.resolve(handler ? handler({ type: 'start_approved_read' }) : offer).then(reply => port.onMessage.fire(reply));
+          }
+        },
+        disconnect() { if (!port.closed) { port.closed = true; port.onDisconnect.fire(); } },
+      };
+      openPort = port; return port;
+    }
+    assert.deepEqual(plain(options), { name: 'approved_read_decision' });
     const port = {
       onMessage: listeners(), onDisconnect: listeners(), closed: false,
       postMessage(message) {
@@ -85,7 +109,10 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true }
     watchers.push(port);
     return port;
   }
-  const chrome = { runtime: { connect, async sendMessage(message) {
+  const chrome = { extension: { getViews: () => [window] },
+    windows: { getCurrent: async () => ({ id: 7, type: 'normal', incognito: false }), onFocusChanged: events.onFocusChanged },
+    tabs: { ...events, query: async () => [{ id: 8, windowId: 7, active: true, incognito: false }] },
+    runtime: { connect, getURL: name => name, async sendMessage(message) {
     messages.push(plain(message));
     if (handler) return handler(plain(message));
     if (message.type === 'approved_read_recovery') return { state: recovery };
@@ -96,11 +123,12 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true }
     throw new Error('Unexpected message');
   } }, permissions: { async request(request) { prompts.push(plain(request)); return permission ? permission(plain(request)) : false; } } };
   const source = readFileSync(fileURLToPath(new URL(entry.file, import.meta.url)), 'utf8');
-  vm.runInNewContext(source, { document, window, chrome, URL, TextEncoder, Date: { now: () => now },
+  vm.runInNewContext(source, { document, window, chrome, navigator: { serviceWorker }, URL, TextEncoder, Date: { now: () => now },
+    performance: { timeOrigin: 1000, now: () => now },
     setTimeout: schedule, clearTimeout: id => timers.delete(id),
-    AbortController, HTMLElement: Element, HTMLButtonElement: Element, Node: Element, console });
-  return { document, elements, messages, prompts, watchers, handshakes, advance, timers, get closed() { return closed; },
-    at: id => elements.get('#' + id), pagehide: () => windowListeners.get('pagehide')?.({ type: 'pagehide' }),
+    queueMicrotask, AbortController, HTMLElement: Element, HTMLButtonElement: Element, Node: Element, console });
+  return { document, elements, messages, prompts, watchers, handshakes, advance, timers, events, serviceWorker, get openPort() { return openPort; }, get closed() { return closed; },
+    at: id => elements.get('#' + id), pagehide: () => fireWindow('pagehide'), blur: () => fireWindow('blur'),
     select: value => { selection = value; } };
 }
 
@@ -339,5 +367,52 @@ for (const entry of entries) {
     assert.deepEqual(ui.messages.map(message => message.type), ['approved_read_recovery', 'start_approved_read']);
     assert.equal(ui.timers.size, 0);
     assert.equal(ui.closed, 0);
+  });
+}
+
+for (const entry of entries) {
+  test(`${entry.name}: the trusted start binds one popup and retires on ownership loss`, async () => {
+    for (const loss of ['blur', 'pagehide', 'tab', 'timeout', 'end']) {
+      const ui = mount(entry, { autoChallenge: false });
+      await flush();
+      ui.at('approved-read').click();
+      assert.ok(ui.openPort); // The port exists before asynchronous sampling.
+      ui.at('approved-read').click();
+      await flush();
+      assert.equal(ui.messages.filter(message => message.type === 'start_approved_read').length, 1);
+      if (loss === 'blur') ui.blur();
+      if (loss === 'pagehide') ui.pagehide();
+      if (loss === 'tab') ui.events.onActivated.fire({ tabId: 9, windowId: 7 });
+      if (loss === 'timeout') ui.advance(5001);
+      if (loss === 'end') ui.at('stop').click();
+      await flush();
+      assert.equal(ui.openPort.closed, true);
+      assert.equal(ui.prompts.length, 0);
+      assert.equal(ui.at('allow-origin').hidden, true);
+    }
+  });
+  test(`${entry.name}: navigation or a delayed timer while resolving the first tab retires Open`, async () => {
+    for (const reason of ['navigation', 'deadline']) {
+      const ui = mount(entry);
+      await flush();
+      ui.at('approved-read').click();
+      if (reason === 'navigation') ui.events.onUpdated.fire(8, { status: 'loading' });
+      else ui.advance(5000, false);
+      await flush();
+      assert.equal(ui.openPort.closed, true);
+      assert.equal(ui.at('allow-origin').hidden, true);
+      assert.equal(ui.messages.some(message => message.type === 'start_approved_read'), false);
+      assert.equal(ui.prompts.length, 0);
+    }
+  });
+  test(`${entry.name}: a crossed worker challenge cannot produce a site offer`, async () => {
+    const ui = mount(entry, { autoChallenge: false });
+    await flush(); ui.at('approved-read').click(); await flush();
+    ui.serviceWorker.fire({ source: { scriptURL: 'other-worker.mjs' }, data: { type: 'check_approved_popup',
+      sample: '11111111-1111-4111-8111-111111111111', windowId: 7, tabId: 8 } });
+    await flush();
+    assert.equal(ui.openPort.closed, true);
+    assert.equal(ui.at('allow-origin').hidden, true);
+    assert.equal(ui.prompts.length, 0);
   });
 }
