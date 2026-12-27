@@ -10,9 +10,9 @@ import subprocess
 import zipfile
 
 ORIGINAL = '5e7b2de77d24e358421eb8a0311de217372f0f4c'
-CHANGED = '24c89f07dd4731f15e07f9e661d0715f0ba34d98'
+CHANGED = '8820c821cd01cfad3d84a678dcf8a5521927833d'
 TREES = {ORIGINAL: '2df5fea4eac9260be1bb98471ff76ec2db3b2900',
-         CHANGED: 'b77043e95d0521a97f28e601301081372fbf18cf'}
+         CHANGED: '0694508b321e18ff285bb6961e318574c87371b2'}
 REPO = 'Ejupi-Labs/kareero-browser-extension'
 REF = 'refs/heads/exercise-a-site-decision-in-the-real-toolbar'
 WORKFLOW = '.github/workflows/checks.yml'
