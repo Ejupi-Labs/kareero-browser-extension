@@ -579,7 +579,9 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
     }};
     if (mode === 'noncallable') tabs.query = 4;
     if (mode === 'lookup') Object.defineProperty(tabs, 'query', {get() { throw new Error('private'); }});
-    const chrome = {tabs: mode === 'missing' ? undefined : tabs,
+    const chrome = {runtime: {id:'ecmebohahpppjkdmbelpjhgjajogncjk',
+      onMessage: {hasListeners() { return true; }}, onConnect: {hasListeners() { return true; }}},
+      tabs: mode === 'missing' ? undefined : tabs,
       permissions: {contains: async () => false, getAll: async () => ({origins: []})}};
     if (mode === 'accessor') Object.defineProperty(chrome, 'tabs', {get() { throw new Error('private'); }});
     const result = await eval(expression);
@@ -594,6 +596,98 @@ const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
             ['tabs-missing', 0, True], ['tabs-accessor', 0, True], ['tabs-lookup', 0, True],
             ['tabs-not-callable', 0, True], ['tabs-invocation', 1, True], ['tabs-rejected', 1, True],
             [[False, [[1, 2]], []], 1, True]])
+
+    def test_listener_readiness_stays_within_one_evaluation(self):
+        import json
+        import subprocess
+        from unittest.mock import patch
+        toolbar = self.toolbar()
+        with (patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+              patch.object(browser, 'evaluate', return_value=[False, [[1, 2]], []]) as evaluate):
+            toolbar.guard_no_grant()
+        expression = evaluate.call_args.args[2]
+        script = r"""
+const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
+(async () => {
+  const results = [];
+  for (const mode of ['immediate','delayed','absent','missing-runtime','missing-listeners','bad-method','expired',
+                      'bad-id','bad-result','throw','changed','clock']) {
+    let ms = 0, samples = 0, queries = 0, receiver = true, order = [];
+    const performance = {now: () => mode === 'clock' ? NaN : ms};
+    const setTimeout = fn => { ms += mode === 'expired' ? 1001 : 25; fn(); };
+    const message = {hasListeners() { receiver &&= this === message; order.push('message');
+      samples++; if (mode === 'throw') throw Error('private');
+      return mode === 'bad-result' ? 1 : mode !== 'absent' && mode !== 'expired' && (mode !== 'delayed' || samples >= 3); }};
+    const connection = {hasListeners() { receiver &&= this === connection; order.push('connection');
+      return mode !== 'absent' && (mode !== 'delayed' || samples >= 3); }};
+    const runtime = {id: mode === 'bad-id' ? 'wrong' : 'ecmebohahpppjkdmbelpjhgjajogncjk',
+      onMessage: mode === 'missing-listeners' ? undefined : mode === 'bad-method' ? {} : message,
+      onConnect: connection};
+    const tabs = {query(arg) { queries++; receiver &&= this === tabs && arguments.length === 1 && JSON.stringify(arg) === '{}';
+      order.push('query'); return Promise.resolve([{id:1, windowId:2}]); }};
+    const chrome = {runtime: mode === 'missing-runtime' ? undefined : runtime, tabs, permissions: {contains: async () => {order.push('contains'); return false;},
+      getAll: async () => {order.push('all'); return {origins:[]};}}};
+    if (mode === 'changed') Object.defineProperty(chrome, 'runtime', {get() {
+      return samples > 0 ? {...runtime} : runtime; }});
+    const result = await eval(expression);
+    results.push([mode, result, samples, queries, receiver, order.slice(-3)]);
+  }
+  process.stdout.write(JSON.stringify(results));
+})().catch(() => {process.exitCode = 1;});
+"""
+        result = subprocess.run(['node', '-e', script], input=expression, text=True,
+                                capture_output=True, timeout=5, check=True)
+        rows = {row[0]: row[1:] for row in json.loads(result.stdout)}
+        for mode, samples in (('immediate', 1), ('delayed', 3)):
+            self.assertEqual(rows[mode], [[False, [[1, 2]], []], samples, 1, True, ['query','contains','all']])
+        for mode, reason in (('absent','ready-timeout'), ('missing-runtime','ready-timeout'),
+                             ('missing-listeners','ready-timeout'), ('expired','ready-timeout'),
+                             ('bad-method','ready-shape'), ('bad-id','ready-identity'),
+                             ('bad-result','ready-shape'), ('throw','ready-accessor'),
+                             ('changed','ready-changed'), ('clock','ready-clock')):
+            self.assertEqual(rows[mode][0], reason)
+            self.assertEqual(rows[mode][2], 0)
+        self.assertEqual(rows['absent'][1], 40)
+
+    def test_focus_predicates_have_closed_stage_specific_refusals(self):
+        from unittest.mock import Mock, patch
+        def make():
+            def box(name, visible=True):
+                return {'rectangle': [0, 0, 20, 20], 'visible': visible, 'enabled': True,
+                        'text': browser.LABELS[name], 'focusVisible': True}
+            controls = {name: box(name, name != 'allow-origin') for name in ('approved-read','allow-origin','stop')}
+            return {'url': browser.EXTENSION + browser.PACKAGES['reader'][1], 'action': True,
+                    'headings': ['Kareero Companion'], 'width': 300, 'height': 300, 'epoch': 1,
+                    'status': '', 'site': None, 'controls': controls, 'focused': True, 'active': 'approved-read',
+                    'lines': ['Kareero Companion', browser.LABELS['approved-read'], browser.LABELS['stop']]}
+        for stage in browser.FOCUS_STAGES:
+            for reason in browser.FOCUS_FAILURES:
+                raw = make()
+                if reason == 'content': raw['headings'] = []
+                if reason == 'document': raw['focused'] = False
+                if reason == 'control': raw['active'] = 'foreign'
+                if reason == 'enabled': raw['controls']['approved-read']['enabled'] = False
+                if reason == 'ring': raw['controls']['approved-read']['focusVisible'] = False
+                if reason == 'view': raw['controls']['approved-read']['rectangle'] = [500, 500, 20, 20]
+                if reason in ('key', 'exhausted'): raw['active'] = ''
+                toolbar = browser.Toolbar(Mock(), browser.Targets('reader'), 'reader', 'original', {}, 42)
+                toolbar.snapshot = Mock(side_effect=browser.BrowserFailure('browser-guard') if reason == 'snapshot' else None,
+                                        return_value=raw)
+                toolbar.key = Mock(side_effect=ValueError('private') if reason == 'key' else None)
+                label = f'focus-{stage}-{reason}'
+                with self.subTest(stage=stage, reason=reason), self.assertRaisesRegex(browser.BrowserFailure, '^' + label + '$'):
+                    toolbar.focus('approved-read', '', site=False, allow='hidden', stage=stage)
+                self.assertIn(label, browser.FAILURE_STAGES)
+                self.assertEqual(toolbar.key.call_count, 8 if reason == 'exhausted' else 1 if reason == 'key' else 0)
+        # The existing successful focused-control path spends no additional key.
+        toolbar = browser.Toolbar(Mock(), browser.Targets('reader'), 'reader', 'original', {}, 42)
+        toolbar.snapshot, toolbar.key = Mock(return_value=make()), Mock()
+        toolbar.focus('approved-read', '', site=False, allow='hidden', stage='initial')
+        toolbar.key.assert_not_called()
+        self.assertNotIn('focus-initial-private', browser.FAILURE_STAGES)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^focus$'):
+            with browser.boundary('focus'):
+                raise browser.BrowserFailure('focus-initial-private')
 
     def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
         from unittest.mock import Mock, patch

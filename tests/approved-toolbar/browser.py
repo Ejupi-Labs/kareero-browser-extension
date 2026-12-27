@@ -93,7 +93,8 @@ EVAL_CLASSES = ('command', 'context', 'transport', 'timeout', 'detached', 'targe
 FAILURE_STAGES += tuple(f'{phase}-{kind}' for phase in ('worker-eval', 'action-eval') for kind in EVAL_CLASSES)
 WORKER_OPERATIONS = ('tabs-query', 'permissions-contains', 'permissions-get-all')
 FIRST_WORKER_OPERATIONS = ('tabs-missing', 'tabs-not-callable', 'tabs-sync', 'tabs-rejected',
-                           'tabs-accessor', 'tabs-lookup', 'tabs-invocation')
+                           'tabs-accessor', 'tabs-lookup', 'tabs-invocation', 'ready-timeout', 'ready-identity',
+                           'ready-shape', 'ready-accessor', 'ready-changed', 'ready-clock')
 FAILURE_STAGES += tuple('worker-eval-' + operation for operation in WORKER_OPERATIONS + FIRST_WORKER_OPERATIONS)
 ACTION_EVENT_REASONS = tuple(f'action-event-{event}-{reason}'
     for event in ('created', 'changed')
@@ -102,6 +103,9 @@ ACTION_EVENT_REASONS += tuple(f'action-event-changed-{reason}' for reason in
     ('unsupported-type', 'kind-direction', 'kind-before-address', 'kind-after-address'))
 ACTION_EVENT_REASONS += ('action-event-destroyed-lifetime',)
 FAILURE_STAGES += ACTION_EVENT_REASONS
+FOCUS_STAGES = ('initial', 'offer', 'return', 'end')
+FOCUS_FAILURES = ('snapshot', 'content', 'document', 'control', 'enabled', 'ring', 'view', 'key', 'exhausted')
+FAILURE_STAGES += tuple(f'focus-{stage}-{failure}' for stage in FOCUS_STAGES for failure in FOCUS_FAILURES)
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -1202,8 +1206,74 @@ class Toolbar:
               try { tabs = await pending; } catch { return 'tabs-rejected'; }"""
                          if self.first_diagnostic else
                          "try { tabs = await chrome.tabs.query({}); } catch { return 'tabs-query'; }")
+                readiness = """let bound = null, message = null, connection = null;
+              let messageMethod = null, connectionMethod = null, seenId = false;
+              let messageReady = false, connectionReady = false;
+              let initial, last;
+              try { initial = last = performance.now(); } catch { return 'ready-clock'; }
+              if (typeof initial !== 'number' || !Number.isFinite(initial)) return 'ready-clock';
+              let ready = false;
+              for (let count = 0; count < 40; count++) {
+                let runtime, id, onMessage, onConnect, mh, ch, mr, cr, now;
+                try {
+                  now = performance.now();
+                  if (typeof now !== 'number' || !Number.isFinite(now) || now < last) return 'ready-clock';
+                  last = now;
+                  if (now - initial > 1000) return 'ready-timeout';
+                  runtime = typeof chrome === 'undefined' ? undefined : chrome.runtime;
+                  if (runtime == null && bound !== null) return 'ready-changed';
+                  if (runtime != null) {
+                    if (typeof runtime !== 'object') return 'ready-shape';
+                    if (bound !== null && runtime !== bound) return 'ready-changed';
+                    bound = runtime;
+                    id = runtime.id;
+                    if (id == null && seenId) return 'ready-changed';
+                    if (id != null && typeof id !== 'string') return 'ready-shape';
+                    if (id != null && id !== 'ecmebohahpppjkdmbelpjhgjajogncjk') return 'ready-identity';
+                    if (id != null) seenId = true;
+                    onMessage = runtime.onMessage; onConnect = runtime.onConnect;
+                    if (message !== null && onMessage !== message || connection !== null && onConnect !== connection)
+                      return 'ready-changed';
+                    if (onMessage != null) {
+                      if (typeof onMessage !== 'object') return 'ready-shape';
+                      message = onMessage; mh = onMessage.hasListeners;
+                      if (typeof mh !== 'function') return 'ready-shape';
+                      if (messageMethod !== null && mh !== messageMethod) return 'ready-changed';
+                      messageMethod = mh;
+                      mr = Reflect.apply(mh, onMessage, []);
+                      if (typeof mr !== 'boolean') return 'ready-shape';
+                      if (messageReady && !mr) return 'ready-changed';
+                      messageReady = mr;
+                    }
+                    if (onConnect != null) {
+                      if (typeof onConnect !== 'object') return 'ready-shape';
+                      connection = onConnect; ch = onConnect.hasListeners;
+                      if (typeof ch !== 'function') return 'ready-shape';
+                      if (connectionMethod !== null && ch !== connectionMethod) return 'ready-changed';
+                      connectionMethod = ch;
+                      cr = Reflect.apply(ch, onConnect, []);
+                      if (typeof cr !== 'boolean') return 'ready-shape';
+                      if (connectionReady && !cr) return 'ready-changed';
+                      connectionReady = cr;
+                    }
+                    if (id != null && mr === true && cr === true) {
+                      if (chrome.runtime !== bound || bound.id !== id || bound.onMessage !== message ||
+                          bound.onConnect !== connection || message.hasListeners !== messageMethod ||
+                          connection.hasListeners !== connectionMethod) return 'ready-changed';
+                      now = performance.now();
+                      if (typeof now !== 'number' || !Number.isFinite(now) || now < last) return 'ready-clock';
+                      if (now - initial > 1000) return 'ready-timeout';
+                      ready = true; break;
+                    }
+                  }
+                } catch { return 'ready-accessor'; }
+                if (count === 39) break;
+                await new Promise(resolve => setTimeout(resolve, 25));
+              }
+              if (!ready) return 'ready-timeout';""" if self.first_diagnostic else ''
                 evidence = evaluate(self.client, session, f"""(async () => {{
               let tabs, grant, permissions;
+              {readiness}
               {query}
               try {{ grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}}); }}
               catch {{ return 'permissions-contains'; }}
@@ -1289,17 +1359,48 @@ class Toolbar:
                 if not (popup_may_close and kind == 'keyUp' and 'popup' not in self.live_targets()):
                     raise
 
-    def focus(self, target, status, *, site, allow):
+    def focus(self, target, status, *, site, allow, stage):
+        require(stage in FOCUS_STAGES)
+        def stop(reason):
+            raise BrowserFailure(f'focus-{stage}-{reason}')
         with boundary('focus'):
             for count in range(9):
-                view = popup_view(self.snapshot(), self.package, self.revision, status, site=site, allow=allow)
-                require(view['focused'] and view['active'] in ('', *view['controls']))
-                require(view['controls'][target]['enabled'])
+                try:
+                    raw = self.snapshot()
+                except BrowserFailure as error:
+                    if str(error) in FAILURE_STAGES and str(error) != 'browser-guard':
+                        raise
+                    stop('snapshot')
+                except Exception:
+                    stop('snapshot')
+                try:
+                    view = popup_view(raw, self.package, self.revision, status, site=site, allow=allow)
+                except Exception:
+                    stop('content')
+                if not view['focused']:
+                    stop('document')
+                if view['active'] not in ('', *view['controls']) or target not in view['controls']:
+                    stop('control')
+                if not view['controls'][target]['enabled']:
+                    stop('enabled')
                 if view['active'] == target:
-                    return popup_view(view, self.package, self.revision, status, site=site, allow=allow, active=target)
-                require(count < 8)
-                self.key('Tab')
-            require(False)
+                    if not view['controls'][target]['focusVisible']:
+                        stop('ring')
+                    x, y, width, height = view['controls'][target]['rectangle']
+                    if not (x < view['width'] and x + width > 0 and y < view['height'] and y + height > 0):
+                        stop('view')
+                    return view
+                if count >= 8:
+                    stop('exhausted')
+                try:
+                    self.key('Tab')
+                except BrowserFailure as error:
+                    if str(error) in FAILURE_STAGES and str(error) != 'browser-guard':
+                        raise
+                    stop('key')
+                except Exception:
+                    stop('key')
+            stop('exhausted')
 
     def observe(self, capture, label, status, *, site, allow, active=None):
         with boundary('screenshot'):
@@ -1831,7 +1932,7 @@ def journey(toolbar, capture, stage):
                 require(wait_for(lambda: toolbar.snapshot()['controls']['approved-read']['enabled'],
                                  client.deadline, 5))
     toolbar.first_diagnostic = False
-    toolbar.focus('approved-read', '', site=False, allow='hidden')
+    toolbar.focus('approved-read', '', site=False, allow='hidden', stage='initial')
     toolbar.observe(capture, 'initial', '', site=False, allow='hidden', active='approved-read')
     stage('initial')
 
@@ -1851,7 +1952,7 @@ def journey(toolbar, capture, stage):
 
     separate_site = toolbar.revision == 'changed'
     toolbar.guard_no_grant()
-    toolbar.focus('allow-origin', offered_status, site=separate_site, allow='enabled')
+    toolbar.focus('allow-origin', offered_status, site=separate_site, allow='enabled', stage='offer')
     toolbar.observe(capture, 'offered', offered_status, site=separate_site, allow='enabled', active='allow-origin')
     stage('offered')
     if toolbar.revision == 'original':
@@ -1859,7 +1960,7 @@ def journey(toolbar, capture, stage):
 
     if prompt_state(toolbar) != 'absent':
         return partial('prompt-unverified')
-    toolbar.focus('allow-origin', offered_status, site=True, allow='enabled')
+    toolbar.focus('allow-origin', offered_status, site=True, allow='enabled', stage='offer')
     require(markers() == {'offered'})
     toolbar.key('Enter', popup_may_close=True)
     if not wait_for(lambda: prompt_state(toolbar) == 'present', client.deadline, 8):
@@ -1907,16 +2008,16 @@ def journey(toolbar, capture, stage):
     status, _ = recovered
     recovery = recovery_status(status, markers())
     toolbar.guard_no_grant()
-    toolbar.focus('stop', status, site=False, allow='hidden')
+    toolbar.focus('stop', status, site=False, allow='hidden', stage='return')
     toolbar.observe(capture, 'reopened', status, site=False, allow='hidden', active='stop')
     stage('reopened')
     if recovery != 'access-unconfirmed' or prompt_state(toolbar) != 'absent':
         return partial('refusal-unverified')
-    toolbar.focus('stop', status, site=False, allow='hidden')
+    toolbar.focus('stop', status, site=False, allow='hidden', stage='return')
     toolbar.key('Enter')
     require(toolbar.wait_status({ENDED}, 4) is not None)
     require(wait_for(lambda: markers(pending=True) == {'offered', 'denied', 'closed'}, client.deadline, 4))
-    toolbar.focus('approved-read', ENDED, site=False, allow='hidden')
+    toolbar.focus('approved-read', ENDED, site=False, allow='hidden', stage='end')
     toolbar.observe(capture, 'ended', ENDED, site=False, allow='hidden', active='approved-read')
     stage('ended')
     toolbar.guard_no_grant()
