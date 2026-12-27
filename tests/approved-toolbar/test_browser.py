@@ -280,20 +280,139 @@ class NativePromptControls(unittest.TestCase):
                     escape.assert_not_called()
                 self.assertEqual(stage.call_args_list, [call(x) for x in (*expected, refusal)])
 
-    def test_sampler_protocol_never_credits_unknown_output_or_late_positive(self):
+    def test_sampler_launch_uses_only_exact_system_command_and_original_budget(self):
         from unittest.mock import Mock, patch
 
-        toolbar = Mock(pid=42)
+        toolbar = Mock(pid=42, environment={'PATH': '/usr/bin:/bin'})
         toolbar.client.deadline = 100
-        for raw, expected in ((b'present\n', 'present'), (b'absent\n', 'absent'),
-                              (b'present\nextra\n', 'unavailable'), (b'foreign\n', 'unavailable')):
-            with (self.subTest(raw=raw), patch.object(browser.time, 'monotonic', return_value=1),
-                  patch.object(browser, 'desktop_command', return_value=raw) as command):
-                self.assertEqual(browser.prompt_state(toolbar), expected)
-                self.assertEqual(command.call_args.args[0][:2], ('/usr/bin/python3', '-ISB'))
-        with (patch.object(browser.time, 'monotonic', side_effect=[1, 5]),
-              patch.object(browser, 'desktop_command', return_value=b'present\n')):
-            self.assertEqual(browser.prompt_state(toolbar, 5), 'deadline')
+        with (patch.object(browser.time, 'monotonic', return_value=1),
+              patch.object(browser, 'run_prompt_observer', return_value='present') as observe):
+            self.assertEqual(browser.prompt_state(toolbar), 'present')
+            self.assertEqual(browser.prompt_state(toolbar, 2), 'present')
+            for call, end in zip(observe.call_args_list, (4, 2)):
+                command, environment, deadline = call.args
+                self.assertEqual(command, ('/usr/bin/python3', '-ISB', str(Path(browser.__file__).resolve()),
+                                           '--observe-native-prompt', '42'))
+                self.assertEqual(environment, toolbar.environment)
+                self.assertEqual(deadline, end)
+        with patch.object(browser, 'run_prompt_observer', side_effect=FileNotFoundError):
+            self.assertEqual(browser.prompt_state(toolbar), 'unavailable')
+
+    def test_private_result_pipe_rejects_console_spoofs_padding_and_failed_exit(self):
+        import sys
+        import time
+
+        for reply, stdout, stderr, exit_code, expected in (
+            (b'present\n', b'', b'', 0, 'present'),
+            (b'absent\n', b'', b'', 0, 'absent'),
+            (b'owner-unmatched\n', b'', b'', 0, 'owner-unmatched'),
+            (b'', b'', b'', 0, 'missing'),
+            (b'', b'absent\n', b'', 0, 'stdout'),
+            (b'absent\n', b'absent\n', b'', 0, 'stdout'),
+            (b'absent\n', b'', b'present\n', 0, 'stderr'),
+            (b'absent\n', b'', b'warning', 0, 'stderr'),
+            (b'present\n', b'', b'', 1, 'exit'),
+            (b'present\n', b'', b'', -15, 'interrupted'),
+            (b'absent', b'', b'', 0, 'malformed'),
+            (b'absent\nabsent\n', b'', b'', 0, 'malformed'),
+            (b'unknown\n', b'', b'', 0, 'malformed'),
+            (b'\xff\n', b'', b'', 0, 'malformed'),
+            (b'x' * 4096, b'', b'', 0, 'malformed'),
+        ):
+            with self.subTest(expected=expected, reply=reply[:24]):
+                stop = f'os.kill(os.getpid(), {-exit_code})' if exit_code < 0 else f'sys.exit({exit_code})'
+                source = (
+                    'import os, sys\n'
+                    f'os.write(int(sys.argv[1]), {reply!r})\n'
+                    f'os.write(1, {stdout!r})\n'
+                    f'os.write(2, {stderr!r})\n'
+                    + stop
+                )
+                self.assertEqual(browser.run_prompt_observer(
+                    (sys.executable, '-ISB', '-c', source), {}, time.monotonic() + 2), expected)
+
+    def test_transport_refuses_live_child_and_reaps_only_that_child(self):
+        import sys
+        import time
+        from unittest.mock import patch
+
+        start = time.monotonic()
+        popen = browser.subprocess.Popen
+        children = []
+
+        def observe(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with patch.object(browser.subprocess, 'Popen', side_effect=observe):
+            command = (sys.executable, '-ISB', '-c')
+            ready = 'import os, sys, time; os.write(int(sys.argv[1]), b"absent\\n"); '
+            self.assertEqual(browser.run_prompt_observer(
+                (*command, ready + 'time.sleep(10)'), {}, start + .4), 'deadline')
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertEqual(browser.run_prompt_observer(
+                (*command, ready + 'os.write(2, b"x" * 200000)'), {}, time.monotonic() + 2), 'stderr')
+            self.assertEqual(browser.run_prompt_observer(
+                (*command, ready), {}, time.monotonic()), 'deadline')
+        self.assertEqual(len(children), 2)
+        for child in children:
+            self.assertIsNotNone(child.returncode)
+            self.assertTrue(child.stdout.closed and child.stderr.closed)
+
+    def test_unclosed_reply_or_console_pipe_cannot_authorize(self):
+        import os
+        import time
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+
+        for lingering in ('result', 'stdout', 'stderr'):
+            with self.subTest(lingering=lingering), ExitStack() as cleanup:
+                channels = {}
+                for channel in ('result', 'stdout', 'stderr'):
+                    read, write = os.pipe()
+                    cleanup.callback(os.close, read)
+                    channels[channel] = (read, write)
+                    if channel == 'result':
+                        os.write(write, b'absent\n')
+                    if channel == lingering:
+                        cleanup.callback(os.close, write)
+                    else:
+                        os.close(write)
+                child = Mock()
+                child.poll.return_value = 0
+                child.stdout.fileno.return_value = channels['stdout'][0]
+                child.stderr.fileno.return_value = channels['stderr'][0]
+                self.assertEqual(browser.collect_prompt_reply(
+                    child, channels['result'][0], time.monotonic() + .03), 'unclosed')
+                child.wait.assert_not_called()
+
+    def test_child_clears_inheritance_and_writes_neither_console(self):
+        import io
+        import os
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+
+        read, write = os.pipe()
+        try:
+            os.set_inheritable(write, True)
+            stdout, stderr = io.StringIO(), io.StringIO()
+
+            def verified(pid):
+                self.assertEqual(pid, 42)
+                self.assertFalse(os.get_inheritable(write))
+                return 'absent'
+
+            with (patch.object(browser, 'native_prompt', side_effect=verified),
+                  redirect_stdout(stdout), redirect_stderr(stderr)):
+                browser.write_prompt_reply(['--observe-native-prompt', '42', str(write)])
+            self.assertEqual(stdout.getvalue(), '')
+            self.assertEqual(stderr.getvalue(), '')
+            self.assertEqual(os.read(read, 100), b'absent\n')
+            self.assertEqual(os.read(read, 100), b'')
+        finally:
+            os.close(read)
+
 
 
 class StartupBoundaryTests(unittest.TestCase):

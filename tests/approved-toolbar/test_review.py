@@ -154,6 +154,9 @@ class ReceiptTests(unittest.TestCase):
                  "prompt-before-tree", "prompt-before-present", "prompt-before-deadline", "prompt-before-unavailable",
                  "prompt-before-owner-empty", "prompt-before-owner-excessive", "prompt-before-owner-changing",
                  "prompt-before-owner-unmatched", "prompt-before-owner-duplicate",
+                 "prompt-before-stdout", "prompt-before-stderr", "prompt-before-missing",
+                 "prompt-before-malformed", "prompt-before-unclosed", "prompt-before-exit",
+                 "prompt-before-interrupted",
                  "prompt-after-missing", "prompt-after-unverified"}
         self.assertEqual(stops, review.PROMPT_STOP)
         with tempfile.TemporaryDirectory() as work:

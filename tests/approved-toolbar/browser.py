@@ -45,9 +45,13 @@ INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
-PROMPT_FAILURES = ('binding', 'support', 'owner', 'owner-empty', 'owner-excessive', 'owner-changing',
-                   'owner-unmatched', 'owner-duplicate', 'tree', 'deadline', 'unavailable')
-PROMPT_RESULTS = ('present', 'absent', *PROMPT_FAILURES)
+PROMPT_RESULTS = ('present', 'absent', 'binding', 'support', 'owner', 'owner-empty', 'owner-excessive',
+                  'owner-changing', 'owner-unmatched', 'owner-duplicate', 'tree', 'unavailable')
+PROMPT_TRANSPORT_FAILURES = ('stdout', 'stderr', 'missing', 'malformed', 'unclosed', 'exit', 'interrupted', 'deadline')
+PROMPT_FAILURES = (*PROMPT_RESULTS[2:], *PROMPT_TRANSPORT_FAILURES)
+PROMPT_REPLIES = {(value + '\n').encode('ascii'): value for value in PROMPT_RESULTS}
+PROMPT_REPLY_LIMIT = max(map(len, PROMPT_REPLIES))
+PROMPT_RETIREMENT = .15
 PROMPT_REFUSALS = (*(f'prompt-before-{result}' for result in ('present', *PROMPT_FAILURES)),
                    'prompt-after-missing', 'prompt-after-unverified')
 STAGES = ('browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dismissed',
@@ -1829,23 +1833,88 @@ def focused_window(toolbar):
 
 
 
+def collect_prompt_reply(child, response, deadline):
+    channels = {response: 'result', child.stdout.fileno(): 'stdout', child.stderr.fileno(): 'stderr'}
+    waiting = select.poll()
+    for fd in channels:
+        waiting.register(fd, select.POLLIN)
+    reply = bytearray()
+    while channels:
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            return 'unclosed' if child.poll() is not None else 'deadline'
+        for fd, state in waiting.poll(math.ceil(delay * 1000)):
+            if time.monotonic() >= deadline:
+                return 'unclosed' if child.poll() is not None else 'deadline'
+            if state & (select.POLLERR | select.POLLNVAL):
+                return 'unavailable'
+            channel = channels[fd]
+            if channel != 'result':
+                if os.read(fd, 1):
+                    return channel
+                waiting.unregister(fd)
+                del channels[fd]
+                continue
+            data = os.read(fd, PROMPT_REPLY_LIMIT + 1 - len(reply))
+            if data:
+                reply.extend(data)
+                if len(reply) > PROMPT_REPLY_LIMIT:
+                    return 'malformed'
+            else:
+                waiting.unregister(fd)
+                del channels[fd]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 'deadline'
+    exit_status = child.wait(timeout=remaining)
+    if time.monotonic() >= deadline:
+        return 'deadline'
+    if exit_status:
+        return 'interrupted' if exit_status < 0 else 'exit'
+    if not reply:
+        return 'missing'
+    return PROMPT_REPLIES.get(bytes(reply), 'malformed')
+
+
+def run_prompt_observer(command, environment, deadline):
+    # Reserve time to kill and reap only this child if the wire deadline expires.
+    wire_deadline = deadline - PROMPT_RETIREMENT
+    if time.monotonic() >= wire_deadline:
+        return 'deadline'
+    response, writer = os.pipe2(os.O_CLOEXEC)
+    child = None
+    try:
+        try:
+            child = subprocess.Popen((*command, str(writer)), env=environment, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        try:
+            return collect_prompt_reply(child, response, wire_deadline)
+        except subprocess.TimeoutExpired:
+            return 'deadline'
+    finally:
+        os.close(response)
+        if child is not None:
+            child.stdout.close()
+            child.stderr.close()
+            if child.poll() is None:
+                child.kill()
+                try:
+                    child.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise BrowserFailure('browser-retirement') from None
+
+
 def prompt_state(toolbar, deadline=None):
     if deadline is None:
         deadline = toolbar.client.deadline
-    remaining = min(deadline, toolbar.client.deadline) - time.monotonic()
-    if remaining <= 0:
-        return 'deadline'
+    end = min(deadline, toolbar.client.deadline, time.monotonic() + 3)
     try:
-        raw = desktop_command(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
-                               '--observe-native-prompt', str(toolbar.pid)),
-                              toolbar.environment, toolbar.client, limit=min(3, remaining))
-    except subprocess.TimeoutExpired:
-        return 'deadline'
-    except (BrowserFailure, OSError, subprocess.SubprocessError):
+        return run_prompt_observer(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
+                                    '--observe-native-prompt', str(toolbar.pid)), toolbar.environment, end)
+    except OSError:
         return 'unavailable'
-    if time.monotonic() >= min(deadline, toolbar.client.deadline):
-        return 'deadline'
-    return next((result for result in PROMPT_RESULTS if raw == (result + '\n').encode()), 'unavailable')
 
 
 def confirm_permission_prompt(toolbar):
@@ -2221,10 +2290,25 @@ def journey(toolbar, capture, stage):
     return True
 
 
+def write_prompt_reply(arguments):
+    require(len(arguments) == 3 and arguments[0] == '--observe-native-prompt'
+            and re.fullmatch(r'[1-9][0-9]{0,9}', arguments[1])
+            and re.fullmatch(r'[1-9][0-9]{0,4}', arguments[2]))
+    pid, fd = map(int, arguments[1:])
+    require(fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode)
+            and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY)
+    os.set_inheritable(fd, False)
+    try:
+        verdict = native_prompt(pid)
+        require(verdict in PROMPT_RESULTS)
+        reply = (verdict + '\n').encode('ascii')
+        require(os.write(fd, reply) == len(reply))
+    finally:
+        os.close(fd)
+
+
 if __name__ == '__main__':
     try:
-        require(len(sys.argv) == 3 and sys.argv[1] == '--observe-native-prompt'
-                and re.fullmatch(r'[1-9][0-9]{0,9}', sys.argv[2]))
-        print(native_prompt(int(sys.argv[2])))
+        write_prompt_reply(sys.argv[1:])
     except Exception:
-        print('unavailable')
+        sys.exit(1)
