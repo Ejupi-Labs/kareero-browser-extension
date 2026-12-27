@@ -48,10 +48,22 @@ class BrowserTests(unittest.TestCase):
     def test_positive_native_markers_cannot_be_substituted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            entered = root / 'entered'
+            entered.write_bytes(b'entered\n')
+            entered.chmod(0o600)
             offered = root / 'offered'
             offered.write_bytes(b'offered\n')
             offered.chmod(0o600)
             self.assertEqual(browser.markers(root), {'offered'})
+            entered.chmod(0o644)
+            with self.assertRaises(browser.BrowserFailure):
+                browser.markers(root)
+            entered.chmod(0o600)
+            entered.unlink()
+            with self.assertRaises(browser.BrowserFailure):
+                browser.markers(root)
+            entered.write_bytes(b'entered\n')
+            entered.chmod(0o600)
             offered.write_bytes(b'closed\n')
             with self.assertRaises(browser.BrowserFailure):
                 browser.markers(root)
@@ -754,17 +766,22 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
     def test_offer_timeout_final_category_and_bounded_receipt(self):
         from unittest.mock import Mock, patch
         for status, category in ((None, 'unread'), ('', 'empty'), ('Checking the approved page…', 'checking'),
-                                 ('No active Kareero browser session.', 'unavailable'),
+                                 ('No active Kareero browser session.', 'inactive'),
+                                 ('Kareero browser session unavailable.', 'message-error'),
                                  (browser.UNCONFIRMED, 'unconfirmed'), ('private text', 'other')):
             self.assertEqual(browser.offer_status_category(status), category)
-        for receipt, category in ((set(), 'none'), ({'refused'}, 'refused'), ({'closed'}, 'closed'),
-                                  ({'offered'}, 'offered'), ({'offered', 'closed'}, 'offered-closed'),
-                                  ({'denied'}, 'conflict'), ({'refused', 'offered'}, 'conflict')):
+        for receipt, category in ((set(), ('none', 'absent')), ({'entered'}, ('none', 'entered')),
+                                  ({'entered', 'refused'}, ('refused', 'entered')),
+                                  ({'entered', 'closed'}, ('closed', 'entered')),
+                                  ({'entered', 'offered'}, ('offered', 'entered')),
+                                  ({'entered', 'offered', 'closed'}, ('offered-closed', 'entered')),
+                                  ({'offered'}, ('conflict', 'absent')),
+                                  ({'entered', 'denied'}, ('conflict', 'entered'))):
             with patch.object(browser, 'markers', return_value=receipt) as read:
                 self.assertEqual(browser.offer_receipt_category(), category)
-                read.assert_called_once_with()
+                read.assert_called_once_with(include_entry=True)
         with patch.object(browser, 'markers', side_effect=OSError('private')):
-            self.assertEqual(browser.offer_receipt_category(), 'conflict')
+            self.assertEqual(browser.offer_receipt_category(), ('conflict', 'unknown'))
         toolbar = self.toolbar()
         toolbar.first_diagnostic = False
         toolbar.snapshot = Mock(side_effect=[{'status': ''}, {'status': 'Checking the approved page…'}, {'status': 'private'}])
@@ -774,13 +791,14 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
         self.assertEqual(toolbar.snapshot.call_count, 3)
         import review
         self.assertNotIn('offer-timeout-private-none', review.CHECKPOINTS)
-        self.assertIn('offer-timeout-other-conflict', review.CHECKPOINTS)
+        self.assertIn('offer-timeout-other-conflict-focused-unknown', review.CHECKPOINTS)
 
     def test_offer_expiry_uses_one_fixture_read_after_last_existing_snapshot(self):
         from unittest.mock import Mock, call, patch
         toolbar = Mock()
         toolbar.client = Mock(deadline=100)
         toolbar.revision = 'original'
+        toolbar.initial_window.return_value = 'focused'
         def wait(choices):
             if choices == {''}:
                 return ('', {})
@@ -788,10 +806,11 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
             return None
         toolbar.wait_status.side_effect = wait
         with (patch.object(browser, 'first_browser_reply', return_value={'product': 'Chrome/159.0.8154.112'}),
-              patch.object(browser, 'confirm_startup'), patch.object(browser, 'markers', return_value={'offered'}) as receipt,
+              patch.object(browser, 'confirm_startup'), patch.object(browser, 'markers', return_value={'entered', 'offered'}) as receipt,
               self.assertRaisesRegex(browser.BrowserFailure, '^offer-timeout-checking-offered$')):
             browser.journey(toolbar, Mock(), Mock())
-        receipt.assert_called_once_with()
+        receipt.assert_called_once_with(include_entry=True)
+        toolbar.initial_window.assert_called_once_with()
         self.assertEqual(toolbar.key.call_args_list, [call('Enter')])
         self.assertEqual(toolbar.wait_status.call_args_list, [call({''}), call({browser.ORIGINAL_OFFERED})])
         self.assertEqual(toolbar.guard_no_grant.call_count, 1)
@@ -813,6 +832,60 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
             toolbar.wait_status.assert_called_once_with({''})
             self.assertEqual(toolbar.snapshot.call_count, int(case == 'enabled'))
 
+    def test_initial_window_is_one_popup_evaluation_with_closed_results(self):
+        import json
+        import subprocess
+        from unittest.mock import Mock, patch
+        gate = browser.Targets('reader')
+        gate.popup = ('popup', 'page', 'context')
+        toolbar = browser.Toolbar(Mock(), gate, 'reader', 'changed', {}, 42)
+        toolbar.popup_id, toolbar.popup_session, toolbar.tab = 'popup', 'session', (7, 42)
+        with patch.object(browser, 'evaluate', return_value='focused') as evaluate:
+            self.assertEqual(toolbar.initial_window(), 'focused')
+        evaluate.assert_called_once()
+        self.assertEqual(evaluate.call_args.args[1], 'session')
+        expression = evaluate.call_args.args[2]
+        self.assertEqual(expression.count('getLastFocused()'), 1)
+        script = r"""
+const fs = require('fs'); const expression = fs.readFileSync(0, 'utf8');
+(async () => {
+ let result = [];
+ for (const mode of ['focused','unfocused','different','incognito','type','malformed','error']) {
+   let calls = 0;
+   const chrome = {windows: {getLastFocused() {
+     calls++;
+     if (mode === 'error') throw Error('private');
+     return Promise.resolve({id:mode === 'different' ? 43 : 42,
+       focused:mode === 'malformed' ? 'yes' : mode !== 'unfocused',
+       incognito:mode === 'incognito', type:mode === 'type' ? 'popup' : 'normal'});
+   }}};
+   result.push([await eval(expression), calls]);
+ }
+ process.stdout.write(JSON.stringify(result));
+})().catch(() => {process.exitCode = 1;});
+"""
+        result = subprocess.run(['node', '-e', script], input=expression, text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(result.stdout), [['focused',1], ['unfocused',1], ['other',1],
+            ['other',1], ['other',1], ['unavailable',1], ['unavailable',1]])
+        toolbar.popup_id = 'other'
+        with patch.object(browser, 'evaluate') as evaluate, self.assertRaises(browser.BrowserFailure):
+            toolbar.initial_window()
+        evaluate.assert_not_called()
+
+    def test_window_timeout_vocabulary_and_forged_boundaries(self):
+        import review
+        for status in browser.OFFER_STATUS:
+            for receipt in ('none', 'closed', 'refused', 'conflict'):
+                for window in browser.WINDOW_STATES:
+                    for entry in browser.ENTRY_STATES:
+                        label = f'offer-timeout-{status}-{receipt}-{window}-{entry}'
+                        self.assertLessEqual(len(label) + 1, 64)
+                        self.assertIn(label, review.CHECKPOINTS)
+        for forged in ('offer-timeout-inactive-none-focused-private',
+                       'offer-timeout-message-error-none-focused-entered-extra',
+                       'offer-timeout-other-offered-focused-entered'):
+            self.assertNotIn(forged, review.CHECKPOINTS)
+
     def test_first_offer_refusals_preserve_the_first_failed_boundary(self):
         from unittest.mock import Mock, call, patch
         boundaries = ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant')
@@ -821,6 +894,7 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
                 toolbar = Mock()
                 toolbar.client = Mock(deadline=100)
                 toolbar.revision = 'original'
+                toolbar.initial_window.return_value = 'focused'
                 toolbar.wait_status.return_value = ('ready', {})
                 receipt = Mock(return_value={'offered'})
                 calls = (toolbar.key, toolbar.wait_status, receipt, toolbar.guard_no_grant)

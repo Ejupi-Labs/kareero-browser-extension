@@ -18,6 +18,36 @@ class SiteOfferTests(unittest.TestCase):
                        self.origin if expected is None else expected)
         return markers, offered
 
+    def test_second_launch_leaves_an_irreversible_conflict_even_after_offer(self):
+        import os
+        import tempfile
+        import browser
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.assertTrue(host.enter(fd))
+                host.marker(fd, 'offered')
+                self.assertFalse(host.enter(fd))
+                self.assertFalse(host.enter(fd))
+                self.assertEqual((root / 'entered').read_bytes(), b'entered\n')
+                self.assertEqual((root / 'duplicate').read_bytes(), b'duplicate\n')
+                self.assertEqual((root / 'offered').read_bytes(), b'offered\n')
+                with self.assertRaises(browser.BrowserFailure):
+                    browser.markers(root)
+            finally:
+                os.close(fd)
+
+    def test_wrong_directory_owner_refuses_before_execution_entry(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(host, 'STATE', directory), patch.object(host.os, 'getuid', return_value=-1):
+                with self.assertRaises(ValueError):
+                    host.main()
+            self.assertFalse((Path(directory) / 'entered').exists())
+
     def test_denial_is_separate_from_eof(self):
         markers, offers = self.run_frames([host.HELLO, host.NEGATIVE, None])
         self.assertEqual(markers, ['offered', 'denied', 'closed'])

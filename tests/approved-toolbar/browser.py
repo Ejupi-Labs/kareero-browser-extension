@@ -38,7 +38,7 @@ ENDED = 'Browser session ended.'
 FRAME_LIMIT = 3 * 1024 * 1024
 PNG_LIMIT = 2 * 1024 * 1024
 EVENT_LIMIT = 2048
-MARKERS = {'offered', 'denied', 'closed', 'refused'}
+MARKERS = {'entered', 'duplicate', 'offered', 'denied', 'closed', 'refused'}
 INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
@@ -107,9 +107,13 @@ FOCUS_STAGES = ('initial', 'offer', 'return', 'end')
 FOCUS_FAILURES = ('snapshot', 'content', 'document', 'control', 'enabled', 'ring', 'view', 'key', 'exhausted', 'lines')
 FAILURE_STAGES += tuple(f'focus-{stage}-{failure}' for stage in FOCUS_STAGES for failure in FOCUS_FAILURES)
 FAILURE_STAGES += ('first-open-key', 'first-offer-arrival', 'first-offer-receipt', 'first-offer-no-grant', 'popup-lines')
-OFFER_STATUS = ('empty', 'checking', 'unavailable', 'unconfirmed', 'other', 'unread')
+OFFER_STATUS = ('empty', 'checking', 'unavailable', 'inactive', 'message-error', 'unconfirmed', 'other', 'unread')
 OFFER_RECEIPT = ('none', 'refused', 'closed', 'offered', 'offered-closed', 'conflict')
-FAILURE_STAGES += tuple(f'offer-timeout-{status}-{receipt}' for status in OFFER_STATUS for receipt in OFFER_RECEIPT)
+FAILURE_STAGES += tuple(f'offer-timeout-{status}-{receipt}' for status in OFFER_STATUS for receipt in ('offered', 'offered-closed'))
+WINDOW_STATES = ('focused', 'unfocused', 'other', 'unavailable')
+ENTRY_STATES = ('entered', 'absent', 'unknown')
+FAILURE_STAGES += tuple(f'offer-timeout-{status}-{receipt}-{window}-{entry}' for status in OFFER_STATUS
+    for receipt in ('none', 'closed', 'refused', 'conflict') for window in WINDOW_STATES for entry in ENTRY_STATES)
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -951,12 +955,12 @@ def retire(pid, client):
     raise BrowserFailure('browser-retirement')
 
 
-def markers(root=STATE, *, pending=False):
+def markers(root=STATE, *, pending=False, include_entry=False):
     info = root.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
             and info.st_mode & 0o077 == 0 and root.resolve() == root)
     found = {name.name for name in root.iterdir()}
-    require(found <= MARKERS)
+    require(found <= MARKERS and 'duplicate' not in found)
     incomplete = set()
     for name in found:
         path = root / name
@@ -977,7 +981,9 @@ def markers(root=STATE, *, pending=False):
             require((member.st_dev, member.st_ino) == (current.st_dev, current.st_ino))
         finally:
             os.close(fd)
-    return found - incomplete
+    complete = found - incomplete
+    require(not (complete & {'offered', 'denied', 'closed', 'refused'}) or 'entered' in complete)
+    return complete if include_entry else complete - {'entered'}
 
 
 def recovery_status(status, evidence):
@@ -1325,6 +1331,21 @@ class Toolbar:
         with boundary('first-worker-inventory') if self.first_diagnostic else nullcontext():
             self.live_targets()
 
+    def initial_window(self):
+        require(type(self.tab) is tuple and len(self.tab) == 2 and type(self.tab[1]) is int and self.tab[1] >= 0
+                and Targets.valid_identity(self.popup_session) and self.targets.confirmed_popup(self.popup_id))
+        expression = """(async () => {
+          try {
+            const w = await chrome.windows.getLastFocused();
+            if (!w || !Number.isInteger(w.id) || typeof w.focused !== 'boolean' ||
+                typeof w.incognito !== 'boolean' || typeof w.type !== 'string') return 'unavailable';
+            if (w.id !== WINDOW_ID || w.incognito || w.type !== 'normal') return 'other';
+            return w.focused ? 'focused' : 'unfocused';
+          } catch { return 'unavailable'; }
+        })()""".replace('WINDOW_ID', str(self.tab[1]), 1)
+        result = evaluate(self.client, self.popup_session, expression)
+        return result if type(result) is str and result in WINDOW_STATES else 'unavailable'
+
     def open(self):
         with boundary('action-target'):
             with boundary('first-action-inventory' if self.first_diagnostic else 'action-target'):
@@ -1488,8 +1509,11 @@ def offer_status_category(value):
         return 'empty'
     if value == 'Checking the approved page…':
         return 'checking'
-    if value in ('Kareero could not confirm the browser session. Choose End session before trying again.',
-                 'No active Kareero browser session.', 'Kareero browser session unavailable.'):
+    if value == 'No active Kareero browser session.':
+        return 'inactive'
+    if value == 'Kareero browser session unavailable.':
+        return 'message-error'
+    if value == 'Kareero could not confirm the browser session. Choose End session before trying again.':
         return 'unavailable'
     if value in (UNCONFIRMED, PENDING):
         return 'unconfirmed'
@@ -1498,12 +1522,17 @@ def offer_status_category(value):
 
 def offer_receipt_category():
     try:
-        found = markers()
+        found = markers(include_entry=True)
     except (BrowserFailure, OSError, ValueError):
-        return 'conflict'
-    return {frozenset(): 'none', frozenset({'refused'}): 'refused', frozenset({'closed'}): 'closed',
-            frozenset({'offered'}): 'offered', frozenset({'offered', 'closed'}): 'offered-closed'}.get(
-                frozenset(found), 'conflict')
+        return 'conflict', 'unknown'
+    entry = 'entered' if 'entered' in found else 'absent'
+    found = found - {'entered'}
+    if found and entry != 'entered':
+        return 'conflict', entry
+    receipt = {frozenset(): 'none', frozenset({'refused'}): 'refused', frozenset({'closed'}): 'closed',
+               frozenset({'offered'}): 'offered', frozenset({'offered', 'closed'}): 'offered-closed'}.get(
+                   frozenset(found), 'conflict')
+    return receipt, entry
 
 
 def startup_time(deadline):
@@ -1903,7 +1932,7 @@ def visit(package, revision, capture, stage):
         require(type(package) is str and package in PACKAGES and type(revision) is str and revision in REVISION
                 and callable(capture) and callable(stage))
         environment = isolated_env()
-        require(markers() == set())
+        require(markers(include_entry=True) == set())
         require(PROFILE.resolve(strict=True) == PROFILE and PROFILE.is_dir()
                 and PROFILE.stat().st_uid == os.geteuid()
                 and {entry.name for entry in PROFILE.iterdir()} == {'NativeMessagingHosts'})
@@ -1921,10 +1950,11 @@ def visit(package, revision, capture, stage):
             if not complete:
                 toolbar.guard_no_grant()
                 require('refused' not in markers())
-            return complete
     finally:
         with boundary('browser-retirement'):
             retire(pid, client)
+    require('refused' not in markers())
+    return complete
 
 
 def failed_first_reply(client, failure):
@@ -2003,6 +2033,8 @@ def journey(toolbar, capture, stage):
     toolbar.observe(capture, 'initial', '', site=False, allow='hidden', active='approved-read')
     stage('initial')
 
+    window = toolbar.initial_window()
+    require(window in WINDOW_STATES)
     with boundary('first-open-key'):
         toolbar.key('Enter')
     offered_status = ORIGINAL_OFFERED if toolbar.revision == 'original' else OFFERED
@@ -2010,7 +2042,9 @@ def journey(toolbar, capture, stage):
     with boundary('first-offer-arrival'):
         if toolbar.wait_status({offered_status}) is None:
             status = toolbar.offer_status if toolbar.offer_status in OFFER_STATUS else 'unread'
-            raise BrowserFailure(f'offer-timeout-{status}-{offer_receipt_category()}')
+            receipt, entry = offer_receipt_category()
+            suffix = '' if receipt in ('offered', 'offered-closed') else f'-{window}-{entry}'
+            raise BrowserFailure(f'offer-timeout-{status}-{receipt}{suffix}')
     with boundary('first-offer-receipt'):
         require(wait_for(lambda: markers(pending=True) == {'offered'}, client.deadline, 3))
     offered_at, offered_clock = time.monotonic(), time.time()

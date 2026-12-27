@@ -53,7 +53,7 @@ def exact(frame, reference):
 
 
 def marker(directory, name):
-    if name not in ('offered', 'denied', 'closed', 'refused'):
+    if name not in ('entered', 'duplicate', 'offered', 'denied', 'closed', 'refused'):
         raise ValueError('marker')
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                  0o600, dir_fd=directory)
@@ -67,6 +67,18 @@ def marker(directory, name):
             raise ValueError('marker')
     finally:
         os.close(fd)
+
+
+def enter(directory):
+    try:
+        marker(directory, 'entered')
+        return True
+    except FileExistsError:
+        try:
+            marker(directory, 'duplicate')
+        except FileExistsError:
+            pass  # The existing conflicting marker remains a permanent refusal.
+        return False
 
 
 def read_exact(fd, length, deadline, *, eof=False):
@@ -141,6 +153,8 @@ def main():
         info = os.fstat(directory)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('state')
+        if not enter(directory):
+            return
         valid_args = len(sys.argv) == 2 or (len(sys.argv) == 3 and
                      re.fullmatch(r'--parent-window=[0-9]{1,20}', sys.argv[2]))
         actual = sys.argv[1] if valid_args else ''
