@@ -1083,8 +1083,9 @@ function mountObservation(doc, preview) {
   };
 }
 
-function showFeedback(element, text, described, announcement = element) {
-  if (element.textContent === text) return;
+function showFeedback(element, text, described, announcement = element, updateMode = false) {
+  const updating = element.textContent !== text;
+  if (!updating && !updateMode) return;
   // Firefox ignores a live paragraph in the toolbar even as a description.
   // Leave the visible text plain when focus itself will convey the update.
   if (described) {
@@ -1094,7 +1095,7 @@ function showFeedback(element, text, described, announcement = element) {
     announcement.setAttribute?.('aria-live', 'polite');
     announcement.setAttribute?.('aria-atomic', 'true');
   }
-  element.textContent = text;
+  if (updating) element.textContent = text;
 }
 
 function setDescription(control, ids) {
@@ -1186,6 +1187,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   presentation = deliveryClient && hasDeliveryControls
     ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent, destination, changedWarning) : null;
   let displayedObservation, readPosition, lastReadState, changedHandoff = false, replacementIdentity = false;
+  let chromiumChangedHandoff = false;
   let lastPermissionAllowed = consent?.allowed();
   const plainReadFeedback = consent && doc.createElement('span');
   if (plainReadFeedback) {
@@ -1276,7 +1278,17 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     const changedSend = changedWarning && consent && firefoxFeedback && layoutChange === 'document-change' &&
       state === 'changed' && consent.allowed() && !delivery.visible && !delivery.earlierReceipt &&
       deliveryFocus?.element === deliveryButtons.send;
-    const updateReadFeedback = next => {
+    const chromiumWarningCurrent = state === 'changed' && !delivery.visible &&
+      !delivery.earlierReceipt && !delivery.received && !delivery.previous && !delivery.busy;
+    const chromiumChangedSend = enabled && !consent && !firefoxFeedback && !!deliveryFocus &&
+      layoutChange === 'document-change' && chromiumWarningCurrent &&
+      deliveryFocus.element === deliveryButtons.send && !deliveryButtons.send.hidden &&
+      deliveryButtons.send.getAttribute('aria-disabled') !== 'true';
+    const canDescribeChromiumChange = chromiumChangedSend && !doc.hidden &&
+      doc.getSelection?.()?.isCollapsed !== false;
+    const updateReadFeedback = (next, describeChromiumChange = chromiumChangedHandoff) => {
+      const wasChromiumChange = chromiumChangedHandoff;
+      chromiumChangedHandoff = chromiumWarningCurrent && describeChromiumChange;
       // Only the disappearing, owned Send without earlier delivery chooses
       // this presentation. The warning then stays before Read until a new Read.
       if (changedWarning && consent && firefoxFeedback) {
@@ -1287,7 +1299,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       }
       const readFeedback = changedHandoff || (state === 'stale' && !sectionHidden && !delivery.received) ? '' : message;
       const describeRead = changedHandoff || firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
-      if (changedHandoff) readContext = changedWarning.id;
+      if (chromiumChangedHandoff || wasChromiumChange) {
+        readContext = chromiumChangedHandoff ? 'status' : scope && !scope.hidden ? 'read-scope' : '';
+        setDescription(button, readContext);
+      } else if (changedHandoff) readContext = changedWarning.id;
       else if (scope && status.textContent !== readFeedback) {
         readContext = describeRead ? 'status' : scope.hidden ? '' : 'read-scope';
         if (!consent) setDescription(button, readContext);
@@ -1313,9 +1328,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
         describeReadAction();
         if (plainReadFeedback.textContent !== plain) plainReadFeedback.textContent = plain;
       }
-      showFeedback(status, readFeedback, describeRead);
+      showFeedback(status, readFeedback, describeRead || chromiumChangedHandoff, status,
+        chromiumChangedHandoff !== wasChromiumChange);
     };
-    if (!changedSend) updateReadFeedback();
+    if (!changedSend && !chromiumChangedSend) updateReadFeedback();
     if (observation !== displayedObservation) {
       if (ownsReadLayout) { readPosition?.afterLayout(); readPosition?.beforeLayout(); }
       displayedObservation = observation;
@@ -1353,13 +1369,14 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
     let next = presentation?.replacement(deliveryFocus, sectionHidden);
+    const ownsReadDestination = () =>
+      !doc.hidden && doc.hasFocus?.() !== false && doc.getSelection?.()?.isCollapsed !== false &&
+      (doc.activeElement === send || doc.body && doc.activeElement === doc.body) &&
+      button.isConnected && button.parentNode && !button.hidden && !button.disabled &&
+      !(button.tabIndex < 0) && button.getAttribute('aria-disabled') !== 'true' && !button.closest('[hidden]');
     const ownsChangedRead = () => {
       const grant = consent?.description();
-      return consent?.allowed() && grant?.state === 'allowed' && grant.id === permission?.id &&
-        !doc.hidden && doc.hasFocus?.() !== false && doc.getSelection?.()?.isCollapsed !== false &&
-        (doc.activeElement === send || doc.body && doc.activeElement === doc.body) &&
-        button.isConnected && button.parentNode && !button.hidden && !button.disabled &&
-        !(button.tabIndex < 0) && button.getAttribute('aria-disabled') !== 'true' && !button.closest('[hidden]');
+      return consent?.allowed() && grant?.state === 'allowed' && grant.id === permission?.id && ownsReadDestination();
     };
     if (changedSend) {
       if (next === button && !ownsChangedRead()) next = null;
@@ -1434,8 +1451,16 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       button.hidden = state === 'stale' && showReadAgain;
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
+    if (chromiumChangedSend) {
+      if (next === button && (!canDescribeChromiumChange || !ownsReadDestination())) next = null;
+      updateReadFeedback(next, next === button);
+    }
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
     if (changedSend && next === button && !ownsChangedRead()) next = null;
+    if (chromiumChangedSend && next === button && !ownsReadDestination()) {
+      next = null;
+      updateReadFeedback(next, false);
+    }
     if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange, changedHandoff ? changedWarning : null);
     // Both delivery popups can return from an unsent, replaced listing. The
     // paired warning's placement and accessible description stay independent

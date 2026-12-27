@@ -4467,9 +4467,14 @@ test('a page change leaves earlier Firefox delivery evidence and other input own
     if (mode === 'selection') doc.getSelection = () => ({isCollapsed: false});
     events.updated.emit(5, {status: 'loading'});
     popup.reveal();
-    assert.equal(warning.hidden, true, 'the special handoff does not own this change');
+    assert.equal(warning.hidden, true, 'the separate Firefox warning does not own this change');
     assert.equal(status.textContent, warningText);
-    assert.equal(status.getAttribute('aria-live'), 'polite');
+    if (mode === 'Chromium') {
+      assert.equal(read.getAttribute('aria-describedby'), 'status');
+      assert.equal(status.getAttribute('role'), null);
+      assert.equal(status.getAttribute('aria-live'), null);
+      assert.equal(status.getAttribute('aria-atomic'), null);
+    } else assert.equal(status.getAttribute('aria-live'), 'polite');
     assert.equal(elements.get('preview').hidden, true);
     if (mode === 'earlier receipt') {
       assert.equal(check.closest('[hidden]'), null);
@@ -5790,4 +5795,102 @@ test('Firefox permission denial before a recovery Check sends no status or listi
   assert.equal(requests.length, requestCount);
   assert.equal(actions.length, actionCount);
   assert.deepEqual(f.snapshot(), before);
+});
+
+test('Chromium describes the owned changed listing once through Help and clears it on a fresh Read', async t => {
+  const popup = await mountDeliveryPopup(t, {}, {flow: false});
+  const {doc, elements, events, root} = popup;
+  const [read, send, status, delivery, preview] = ['read', 'send', 'status', 'delivery', 'preview']
+    .map(id => elements.get(id));
+  const reason = 'The page changed. Open the listing you want and read it again.';
+  const details = elements.get('transfer-info');
+  const summary = doc.createElement('summary');
+  summary.textContent = 'What goes to Kareero';
+  details.append(summary); root.children.push(details); details.parentElement = root;
+  assert.equal(details.hidden, false);
+  assert.equal(send.closest('[hidden]'), null);
+  const reads = popup.reads.length;
+  const calls = [...popup.calls];
+  const originalFocus = read.focus;
+  const arrivals = [];
+  read.focus = function (...args) {
+    arrivals.push({description: this.getAttribute('aria-describedby'), text: status.textContent,
+      role: status.getAttribute('role'), live: status.getAttribute('aria-live'),
+      atomic: status.getAttribute('aria-atomic'), visible: status.closest('[hidden]') === null});
+    return originalFocus.apply(this, args);
+  };
+  send.focus();
+  popup.setDocument('document-b'); events.updated.emit(5, {status: 'loading'}); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.deepEqual(arrivals, [{description: 'status', text: reason, role: null, live: null, atomic: null, visible: true}],
+    'the existing visible warning is the one plain description before focus arrives');
+  assert.equal(read.getAttribute('aria-describedby'), 'status');
+  assert.equal(firefoxActionDescription(root, read), reason);
+  assert.equal(status.textContent, reason);
+  assert.notEqual(send.closest('[hidden]'), null);
+  assert.equal(preview.hidden, true);
+
+  const writes = status.writes;
+  events.updated.emit(5, {status: 'loading'}); popup.reveal();
+  assert.equal(status.writes, writes, 'a repeated invalidation cannot repeat the warning');
+  popup.controller.refreshPermission(false); popup.reveal();
+  assert.equal(arrivals.length, 1, 'rendering the same state does not refocus Read');
+  assert.equal(read.getAttribute('aria-describedby'), 'status');
+  assert.equal(status.textContent, reason);
+  assert.equal(status.writes, writes, 'an unchanged render cannot repeat the warning');
+  assert.equal(status.getAttribute('role'), null);
+  assert.equal(status.getAttribute('aria-live'), null);
+  startTab(popup); popup.travelTo(summary); releaseTab(popup, summary); popup.reveal();
+  assert.equal(doc.activeElement, summary);
+  keyboardHelp(popup, summary, 'Enter'); keyboardHelp(popup, summary, ' '); popup.reveal();
+  startTab(popup, true); popup.travelTo(read); releaseTab(popup, read, true); popup.reveal();
+  assert.equal(doc.activeElement, read);
+  assert.equal(read.getAttribute('aria-describedby'), 'status');
+  assert.equal(firefoxActionDescription(root, read), reason);
+  assert.equal(status.writes, writes);
+  assert.equal(status.getAttribute('role'), null);
+  assert.equal(status.getAttribute('aria-live'), null);
+  assert.deepEqual(popup.calls, calls);
+  assert.equal(popup.reads.length, reads);
+
+  popup.setListing({...observation, title: 'Revised synthetic listing'});
+  await popup.press('read'); popup.reveal();
+  assert.equal(popup.reads.length, reads + 1);
+  assert.equal(preview.hidden, false);
+  assert.equal(elements.get('title').textContent, 'Revised synthetic listing');
+  assert.notEqual(read.getAttribute('aria-describedby'), 'status');
+  assert.equal(status.textContent, 'Listing ready to review.');
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+  assert.equal(status.getAttribute('aria-atomic'), 'true');
+  assert.deepEqual(popup.calls, calls);
+});
+
+test('Chromium leaves ordinary and abandoned changed-listing feedback live', async t => {
+  for (const route of ['other focus', 'lost focus', 'hidden popup', 'earlier receipt']) await t.test(route, async subtest => {
+    const prior = route === 'earlier receipt';
+    const popup = await mountDeliveryPopup(subtest, prior ? {
+      load: () => deliveryState('RECORDED_FOR_THIS_SEND', {received: true, operationToken: previousOperation, canCheck: true}),
+    } : {});
+    const {doc, view, elements, events} = popup;
+    const [read, send, status, message] = ['read', 'send', 'status', 'delivery-message'].map(id => elements.get(id));
+    if (prior) assert.equal(message.textContent,
+      'This send reached Kareero. Check the previous send before sending this listing.');
+    if (route === 'other focus' || prior) read.focus();
+    else send.focus();
+    if (route === 'lost focus') { doc.focused = false; view.dispatchEvent(new Event('blur')); }
+    if (route === 'hidden popup') doc.hidden = true;
+    popup.setDocument('document-b'); events.updated.emit(5, {status: 'loading'}); popup.reveal();
+    assert.notEqual(read.getAttribute('aria-describedby'), 'status', 'no unowned warning is attached to Read');
+    assert.equal(status.textContent, 'The page changed. Open the listing you want and read it again.');
+    assert.equal(status.getAttribute('role'), 'status');
+    assert.equal(status.getAttribute('aria-live'), 'polite');
+    assert.equal(status.getAttribute('aria-atomic'), 'true');
+    assert.equal(doc.activeElement === read, route === 'other focus' || prior, 'respect the current focus owner');
+    if (prior) assert.equal(message.textContent,
+      'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.',
+      'the original delivery confirmation survives removal of the replacement preview');
+    assert.equal(popup.reads.length, 1);
+    assert.deepEqual(popup.calls, ['load']);
+  });
 });
