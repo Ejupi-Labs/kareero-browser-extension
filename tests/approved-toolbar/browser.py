@@ -46,8 +46,9 @@ LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access t
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
 PROMPT_RESULTS = ('present', 'absent', 'binding', 'support', 'owner', 'owner-empty', 'owner-excessive',
-                  'owner-changing', 'owner-unmatched', 'owner-duplicate', 'tree', 'unavailable')
-PROMPT_TRANSPORT_FAILURES = ('stdout', 'stderr', 'missing', 'malformed', 'unclosed', 'exit', 'interrupted', 'deadline')
+                  'owner-changing', 'owner-unmatched', 'owner-duplicate', 'tree', 'bus', 'registry', 'unavailable',
+                  'deadline')
+PROMPT_TRANSPORT_FAILURES = ('stdout', 'stderr', 'missing', 'malformed', 'unclosed', 'exit', 'interrupted')
 PROMPT_FAILURES = (*PROMPT_RESULTS[2:], *PROMPT_TRANSPORT_FAILURES)
 PROMPT_REPLIES = {(value + '\n').encode('ascii'): value for value in PROMPT_RESULTS}
 PROMPT_REPLY_LIMIT = max(map(len, PROMPT_REPLIES))
@@ -1911,8 +1912,18 @@ def prompt_state(toolbar, deadline=None):
         deadline = toolbar.client.deadline
     end = min(deadline, toolbar.client.deadline, time.monotonic() + 3)
     try:
+        session_id, address, access_id = toolbar.accessibility
+        validated = ACCESS_ADDRESS.fullmatch(address)
+        if (validated is None or not socket_witness(session_id) or not socket_witness(access_id)
+                or session_id == access_id):
+            return 'bus'
+    except (AttributeError, TypeError, ValueError):
+        return 'bus'
+    environment = {**toolbar.environment, 'KAREERO_PRIVATE_ACCESSIBILITY_GUID': validated[1] or ''}
+    arguments = (*session_id, *access_id, int((end - PROMPT_RETIREMENT) * 1_000_000_000))
+    try:
         return run_prompt_observer(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
-                                    '--observe-native-prompt', str(toolbar.pid)), toolbar.environment, end)
+                                    '--observe-native-prompt', str(toolbar.pid), *map(str, arguments)), environment, end)
     except OSError:
         return 'unavailable'
 
@@ -1960,11 +1971,27 @@ def dialog_has_offer(dialog):
 
 
 GI_DIRECTORY = Path('/usr/lib/python3/dist-packages')
+VIEWER = 61002
+SESSION_SOCKET = Path('/visit/run/session-bus')
+ACCESS_SOCKET = Path('/visit/run/at-spi/bus_87')
+SESSION_ADDRESS = re.compile(r'unix:path=/visit/run/session-bus(?:,guid=[a-f0-9]{32})?')
+ACCESS_ADDRESS = re.compile(r'unix:path=/visit/run/at-spi/bus_87(?:,guid=([a-f0-9]{32}))?')
+BUS = 'org.freedesktop.DBus'
+BUS_OBJECT = '/org/freedesktop/DBus'
+PROPERTIES = BUS + '.Properties'
+ACCESS_SERVICE = 'org.a11y.Bus'
+ACCESS_OBJECT = '/org/a11y/bus'
+REGISTRY = 'org.a11y.atspi.Registry'
+ACCESSIBLE = 'org.a11y.atspi.Accessible'
+TEXT = 'org.a11y.atspi.Text'
+ROOT_OBJECT = '/org/a11y/atspi/accessible/root'
+UNIQUE_NAME = re.compile(r':[0-9]{1,10}\.[0-9]{1,10}')
+OBJECT_PATH = re.compile(r'/org/a11y/atspi/accessible(?:/[A-Za-z0-9_]{1,80}){1,8}')
 
 
 def native_atspi():
-    # The observer enters under -ISB, with /usr mounted read-only. Add only
-    # the stock package directory, without running site or processing .pth.
+    # Keep isolated imports from the same immutable system package; neither
+    # importing enums nor reading Gio initializes libatspi's cached desktop.
     expected = GI_DIRECTORY / 'gi' / '__init__.py'
     try:
         spec = PathFinder.find_spec('gi', [str(GI_DIRECTORY)])
@@ -1984,109 +2011,232 @@ def native_atspi():
         return None, 'binding'
     try:
         gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
-        if Atspi.init() == 0:
-            return Atspi, None
+        gi.require_version('Gio', '2.0')
+        from gi.repository import Atspi, Gio, GLib
+        return (Atspi, Gio, GLib), None
     except Exception:
-        pass
-    return None, 'support'
+        return None, 'support'
 
 
-def native_prompt(pid):
-    """Separate bounded AT-SPI client. Report only fixed browser-owned state."""
-    Atspi, failure = native_atspi()
-    if failure:
-        return failure
-    try:
-        desktop = Atspi.get_desktop(0)
-        count = desktop.get_child_count()
-        if count <= 0:
-            return 'owner-empty'
-        if count > 32:
-            return 'owner-excessive'
-        apps = []
-        for index in range(count):
-            app = desktop.get_child_at_index(index)
-            if app is None:
-                return 'tree'
-            if app.get_process_id() == pid:
-                apps.append(app)
-        if desktop.get_child_count() != count:
-            return 'owner-changing'
-        if not apps:
-            return 'owner-unmatched'
-        if len(apps) != 1:
-            return 'owner-duplicate'
-        return scan_native_prompt(Atspi, apps[0], pid)
-    except Exception:
-        return 'tree'
+class PromptSampleFailure(Exception):
+    pass
 
 
-def scan_native_prompt(atspi, app, pid):
-    states = atspi.StateType
-    roles = atspi.Role
-    dialogs = []
-    visited = 0
+def sample_require(condition, reason):
+    if not condition:
+        raise PromptSampleFailure(reason)
+
+
+def socket_witness(value):
+    return (type(value) is tuple and len(value) == 2 and type(value[0]) is int and type(value[1]) is int
+            and 0 <= value[0] < 2**64 and 0 < value[1] < 2**64)
+
+
+def private_socket(path):
+    parent = path.parent.lstat()
+    node = path.lstat()
+    sample_require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == VIEWER and stat.S_IMODE(parent.st_mode) == 0o700
+                   and stat.S_ISSOCK(node.st_mode) and node.st_uid == VIEWER and path.resolve(strict=True) == path, 'bus')
+    return node.st_dev, node.st_ino
+
+
+class PromptBus:
+    def __init__(self, gio, glib, address, deadline):
+        self.gio, self.glib, self.deadline = gio, glib, deadline
+        flags = gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        self.connection = gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+        self.connection.set_exit_on_close(False)
+
+    def call(self, destination, path, interface, method, parameters, answer, reason, *, inner=None):
+        remaining = self.deadline - time.monotonic()
+        sample_require(remaining > 0, 'deadline')
+        try:
+            arguments = self.glib.Variant(*parameters) if parameters is not None else None
+            value = self.connection.call_sync(destination, path, interface, method, arguments,
+                                              self.glib.VariantType.new(answer), self.gio.DBusCallFlags.NO_AUTO_START,
+                                              max(1, int(remaining * 1000)), None)
+            sample_require(time.monotonic() < self.deadline, 'deadline')
+            sample_require(value.get_type_string() == answer and value.n_children() == 1
+                           and value.get_size() <= 16_384, reason)
+            child = value.get_child_value(0)
+            if inner is not None:
+                sample_require(child.get_type_string() == 'v', reason)
+                child = child.get_variant()
+                sample_require(child.get_type_string() == inner, reason)
+            return child.unpack()
+        except PromptSampleFailure:
+            raise
+        except Exception:
+            sample_require(time.monotonic() < self.deadline, 'deadline')
+            raise PromptSampleFailure(reason) from None
+
+    def owner(self, name, reason):
+        result = self.call(BUS, BUS_OBJECT, BUS, 'GetNameOwner', ('(s)', (name,)), '(s)', reason)
+        sample_require(type(result) is str and UNIQUE_NAME.fullmatch(result) is not None, reason)
+        return result
+
+    def identity(self, owner, method, reason):
+        sample_require(type(owner) is str and UNIQUE_NAME.fullmatch(owner) is not None, reason)
+        value = self.call(BUS, BUS_OBJECT, BUS, method, ('(s)', (owner,)), '(u)', reason)
+        sample_require(type(value) is int and 0 <= value <= 2**32 - 1, reason)
+        return value
+
+    def accessible(self, reference, method, answer, parameters=None, interface=ACCESSIBLE, *, inner=None, reason='tree'):
+        destination, path = reference
+        sample_require(UNIQUE_NAME.fullmatch(destination) is not None and OBJECT_PATH.fullmatch(path) is not None
+                       and len(path) <= 180, reason)
+        return self.call(destination, path, interface, method, parameters, answer, reason, inner=inner)
+
+    def children(self, reference, maximum, *, reason='tree'):
+        value = self.accessible(reference, 'GetChildren', '(a(so))', reason=reason)
+        sample_require(type(value) is list, reason)
+        sample_require(len(value) <= maximum, 'owner-excessive' if reason == 'owner' else reason)
+        result = []
+        for item in value:
+            sample_require(type(item) is tuple and len(item) == 2 and all(type(field) is str for field in item)
+                           and UNIQUE_NAME.fullmatch(item[0]) is not None and OBJECT_PATH.fullmatch(item[1]) is not None
+                           and len(item[1]) <= 180, reason)
+            result.append(item)
+        sample_require(len(set(result)) == len(result), 'owner-duplicate' if reason == 'owner' else reason)
+        return tuple(result)
+
+
+def private_accessibility_address(session, address):
+    owner = session.owner(ACCESS_SERVICE, 'bus')
+    sample_require(session.identity(owner, 'GetConnectionUnixUser', 'bus') == VIEWER, 'bus')
+    observed = session.call(owner, ACCESS_OBJECT, ACCESS_SERVICE, 'GetAddress', None, '(s)', 'bus')
+    sample_require(type(observed) is str and observed == address, 'bus')
+    return owner
+
+
+def scan_native_prompt(bus, atspi, app):
+    states, roles = atspi.StateType, atspi.Role
+    dialogs, child_lists, visited = [], [], set()
     shown_window = False
 
-    def scan(node, depth, ancestors_shown=True, dialog=None):
-        nonlocal visited, shown_window
-        visited += 1
-        require(visited <= 480 and depth <= 24 and node is not None and node.get_process_id() == pid)
-        role = node.get_role()
-        flags = node.get_state_set()
-        require(flags is not None and not flags.contains(states.DEFUNCT)
-                and role not in (roles.INVALID, roles.UNKNOWN))
-        # Never inspect content inside a web document.
+    def native_state(reference):
+        flags = bus.accessible(reference, 'GetState', '(au)')
+        sample_require(type(flags) is list and len(flags) == 2 and
+                       all(type(flag) is int and 0 <= flag < 2**32 for flag in flags), 'tree')
+        return lambda flag: bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
+
+    def native_role(reference):
+        role = bus.accessible(reference, 'GetRole', '(u)')
+        sample_require(type(role) is int and role not in (roles.INVALID, roles.UNKNOWN), 'tree')
+        return roles(role)
+
+    def visit(reference, depth, ancestors_shown=True, dialog=None):
+        nonlocal shown_window
+        sample_require(len(visited) < 480 and depth <= 24 and reference not in visited
+                       and reference[0] == app[0], 'tree')
+        visited.add(reference)
+        role, has = native_role(reference), native_state(reference)
+        sample_require(not has(states.DEFUNCT), 'tree')
         if role in (roles.DOCUMENT_WEB, roles.EMBEDDED):
             return
-        shown = ancestors_shown and flags.contains(states.VISIBLE) and flags.contains(states.SHOWING)
+        shown = ancestors_shown and has(states.VISIBLE) and has(states.SHOWING)
         if shown and role in (roles.FRAME, roles.WINDOW):
             shown_window = True
         if shown and role in (roles.DIALOG, roles.ALERT):
-            require(dialog is None)
+            sample_require(dialog is None, 'tree')
             dialog = {'buttons': [], 'text': []}
             dialogs.append(dialog)
         if shown and dialog is not None:
-            name = node.get_name() or ''
-            require(len(name) <= 1024)
+            name = bus.accessible(reference, 'Get', '(v)', ('(ss)', (ACCESSIBLE, 'Name')), PROPERTIES, inner='s')
+            sample_require(type(name) is str and len(name) <= 1024, 'tree')
             if role == roles.PUSH_BUTTON:
-                require(flags.contains(states.ENABLED) and flags.contains(states.SENSITIVE))
+                sample_require(has(states.ENABLED) and has(states.SENSITIVE), 'tree')
                 dialog['buttons'].append(name)
             else:
                 dialog['text'].append(name)
-                text = node.get_text_iface()
-                if text is not None:
-                    length = text.get_character_count()
-                    require(0 <= length <= 1024)
+                interfaces = bus.accessible(reference, 'GetInterfaces', '(as)')
+                sample_require(type(interfaces) is list and len(interfaces) <= 32 and
+                               all(type(item) is str and 0 < len(item) <= 160 for item in interfaces)
+                               and len(set(interfaces)) == len(interfaces), 'tree')
+                if TEXT in interfaces:
+                    length = bus.accessible(reference, 'Get', '(v)', ('(ss)', (TEXT, 'CharacterCount')),
+                                            PROPERTIES, inner='i')
+                    sample_require(type(length) is int and 0 <= length <= 1024, 'tree')
                     if length:
-                        value = text.get_text(0, length)
-                        require(type(value) is str and len(value) == length)
-                        dialog['text'].append(value)
-        size = node.get_child_count()
-        require(0 <= size <= 100)
-        for index in range(size):
-            scan(node.get_child_at_index(index), depth + 1, shown, dialog)
-        require(node.get_child_count() == size)
+                        text = bus.accessible(reference, 'GetText', '(s)', ('(ii)', (0, length)), TEXT)
+                        sample_require(type(text) is str and len(text) == length, 'tree')
+                        dialog['text'].append(text)
+        children = bus.children(reference, 100)
+        child_lists.append((reference, children, 100))
+        for child in children:
+            visit(child, depth + 1, shown, dialog)
 
+    sample_require(native_role(app) == roles.APPLICATION and not native_state(app)(states.DEFUNCT), 'tree')
+    children = bus.children(app, 16)
+    sample_require(bool(children), 'tree')
+    child_lists.append((app, children, 16))
+    for child in children:
+        visit(child, 0)
+    for reference, expected, maximum in child_lists:
+        sample_require(bus.children(reference, maximum) == expected, 'tree')
+    sample_require(shown_window, 'tree')
+    if not dialogs:
+        return 'absent'
+    sample_require(len(dialogs) == 1 and dialog_has_offer(dialogs[0]), 'tree')
+    return 'present'
+
+
+def native_prompt(pid, session_id, access_id, deadline):
+    """One read of the stock accessibility service on the admitted private sockets."""
+    if not 0 < deadline - time.monotonic() <= 3:
+        return 'deadline'
+    observed_session = os.environ.get('DBUS_SESSION_BUS_ADDRESS', '')
+    guid = os.environ.get('KAREERO_PRIVATE_ACCESSIBILITY_GUID')
+    if (os.getuid() != VIEWER or os.geteuid() != VIEWER or os.environ.get('DISPLAY') != ':87'
+            or not SESSION_ADDRESS.fullmatch(observed_session) or guid is None
+            or not re.fullmatch(r'(?:[a-f0-9]{32})?', guid)):
+        return 'bus'
+    address = 'unix:path=' + str(ACCESS_SOCKET) + (',guid=' + guid if guid else '')
+    reason = 'bus'
     try:
-        flags = app.get_state_set()
-        require(app.get_role() == roles.APPLICATION and flags is not None and not flags.contains(states.DEFUNCT))
-        size = app.get_child_count()
-        require(0 < size <= 16)
-        for index in range(size):
-            scan(app.get_child_at_index(index), 0)
-        require(app.get_child_count() == size and app.get_process_id() == pid)
-        if not dialogs:
-            return 'absent' if shown_window else 'tree'
-        if len(dialogs) == 1 and dialog_has_offer(dialogs[0]):
-            return 'present'
-        return 'tree'
+        def sockets():
+            sample_require(private_socket(SESSION_SOCKET) == session_id and private_socket(ACCESS_SOCKET) == access_id,
+                           'bus')
+
+        sockets()
+        modules, failure = native_atspi()
+        if failure is not None:
+            return failure
+        atspi, gio, glib = modules
+        sample_require(time.monotonic() < deadline, 'deadline')
+        session = PromptBus(gio, glib, observed_session, deadline)
+        service = private_accessibility_address(session, address)
+        access = PromptBus(gio, glib, address, deadline)
+        reason = 'registry'
+        registry = access.owner(REGISTRY, reason)
+        sample_require(access.identity(registry, 'GetConnectionUnixUser', reason) == VIEWER, reason)
+        root = (registry, ROOT_OBJECT)
+        reason = 'tree'
+        original = access.children(root, 32, reason='owner')
+        sample_require(bool(original), 'owner-empty')
+        matches = [item for item in original
+                   if access.identity(item[0], 'GetConnectionUnixProcessID', 'owner') == pid]
+        sample_require(bool(matches), 'owner-unmatched')
+        sample_require(len(matches) == 1, 'owner-duplicate')
+        app, = matches
+        sample_require(access.identity(app[0], 'GetConnectionUnixUser', 'owner') == VIEWER, 'owner')
+        verdict = scan_native_prompt(access, atspi, app)
+        sample_require(access.children(root, 32, reason='owner') == original, 'owner-changing')
+        sample_require(access.identity(app[0], 'GetConnectionUnixProcessID', 'owner') == pid and
+                       access.identity(app[0], 'GetConnectionUnixUser', 'owner') == VIEWER, 'owner')
+        sample_require(access.owner(REGISTRY, 'registry') == registry and
+                       access.identity(registry, 'GetConnectionUnixUser', 'registry') == VIEWER, 'registry')
+        sample_require(private_accessibility_address(session, address) == service, 'bus')
+        sockets()
+        sample_require(time.monotonic() < deadline, 'deadline')
+        return verdict
+    except PromptSampleFailure as error:
+        return str(error)
     except Exception:
-        return 'tree'
+        return reason
 
 
-def visit(package, revision, capture, stage):
+def visit(package, revision, capture, stage, *, accessibility=None):
     """Drive one exact subject. Return True for a complete in-scope visit, False for a partial."""
     with boundary('admission'):
         require(type(package) is str and package in PACKAGES and type(revision) is str and revision in REVISION
@@ -2106,6 +2256,7 @@ def visit(package, revision, capture, stage):
     try:
         with boundary('protocol'):
             toolbar = Toolbar(client, targets, package, revision, environment, pid)
+            toolbar.accessibility = accessibility
             complete = journey(toolbar, capture, stage)
             if not complete:
                 toolbar.guard_no_grant()
@@ -2291,15 +2442,18 @@ def journey(toolbar, capture, stage):
 
 
 def write_prompt_reply(arguments):
-    require(len(arguments) == 3 and arguments[0] == '--observe-native-prompt'
+    require(len(arguments) == 8 and arguments[0] == '--observe-native-prompt'
             and re.fullmatch(r'[1-9][0-9]{0,9}', arguments[1])
-            and re.fullmatch(r'[1-9][0-9]{0,4}', arguments[2]))
-    pid, fd = map(int, arguments[1:])
+            and all(re.fullmatch(r'(?:0|[1-9][0-9]{0,19})', item) for item in arguments[2:7])
+            and re.fullmatch(r'[1-9][0-9]{0,4}', arguments[7]))
+    pid, session_dev, session_ino, access_dev, access_ino, deadline_ns, fd = map(int, arguments[1:])
+    session_id, access_id = (session_dev, session_ino), (access_dev, access_ino)
+    require(socket_witness(session_id) and socket_witness(access_id) and session_id != access_id)
     require(fd >= 3 and stat.S_ISFIFO(os.fstat(fd).st_mode)
             and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY)
     os.set_inheritable(fd, False)
     try:
-        verdict = native_prompt(pid)
+        verdict = native_prompt(pid, session_id, access_id, deadline_ns / 1_000_000_000)
         require(verdict in PROMPT_RESULTS)
         reply = (verdict + '\n').encode('ascii')
         require(os.write(fd, reply) == len(reply))

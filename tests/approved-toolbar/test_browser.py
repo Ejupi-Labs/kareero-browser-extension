@@ -140,79 +140,74 @@ class NativePromptControls(unittest.TestCase):
                 self.assertEqual(browser.native_atspi(), (None, 'binding'))
                 locate.assert_called_once_with('gi', [str(directory)])
                 load.assert_not_called()
-        gi = SimpleNamespace(require_version=lambda *_: None)
-        for init, expected_failure in ((0, None), (1, 'support')):
-            atspi = SimpleNamespace(init=lambda: init)
-            with (self.subTest(init=init),
+        from unittest.mock import Mock
+
+        gi = SimpleNamespace(require_version=Mock())
+        modules = SimpleNamespace(Atspi=Mock(), Gio=Mock(), GLib=Mock())
+        for import_result, failure in ((modules, None), (ImportError('missing'), 'support')):
+            with (self.subTest(failure=failure),
                   patch.object(browser.PathFinder, 'find_spec', return_value=packaged),
                   patch.object(browser.Path, 'resolve', return_value=expected),
                   patch.object(browser.Path, 'is_file', return_value=True),
                   patch.object(browser.Path, 'stat', return_value=SimpleNamespace(st_uid=0, st_mode=0o644)),
                   patch.object(browser, 'find_spec', return_value=packaged),
                   patch.object(browser.sys, 'path', ['/usr/lib/python3.12']),
-                  patch('builtins.__import__', side_effect=[gi, SimpleNamespace(Atspi=atspi)]) as load):
-                self.assertEqual(browser.native_atspi(), (atspi if init == 0 else None, expected_failure))
+                  patch('builtins.__import__', side_effect=[gi, import_result]) as load):
+                imported = (modules.Atspi, modules.Gio, modules.GLib) if failure is None else None
+                self.assertEqual(browser.native_atspi(), (imported, failure))
                 self.assertEqual(browser.sys.path, ['/usr/lib/python3.12', str(directory)])
                 self.assertEqual([call.args[0] for call in load.call_args_list], ['gi', 'gi.repository'])
+        modules.Atspi.init.assert_not_called()
 
-    def test_only_a_complete_live_owned_tree_can_establish_absence_or_presence(self):
-        from types import SimpleNamespace
-        from unittest.mock import Mock, patch
-
-        visible = {'VISIBLE', 'SHOWING', 'ENABLED', 'SENSITIVE'}
-        roles = 'APPLICATION FRAME WINDOW INVALID UNKNOWN DIALOG ALERT PUSH_BUTTON DOCUMENT_WEB EMBEDDED'.split()
-        atspi = SimpleNamespace(
-            Role=SimpleNamespace(**{role: role for role in roles}),
-            StateType=SimpleNamespace(**{state: state for state in visible | {'DEFUNCT'}}),
-        )
-
-        def node(role, *children, flags=visible, pid=42, name=''):
-            return Mock(get_process_id=Mock(return_value=pid), get_role=Mock(return_value=role),
-                        get_state_set=Mock(return_value=SimpleNamespace(contains=flags.__contains__)),
-                        get_child_count=Mock(return_value=len(children)),
-                        get_child_at_index=Mock(side_effect=children.__getitem__),
-                        get_name=Mock(return_value=name), get_text_iface=Mock(return_value=None))
-
-        dialog = node('DIALOG', node('PUSH_BUTTON', name='Allow'), node('PUSH_BUTTON', name='Cancel'),
-                      name='Read data on careers.example.invalid')
-        for descendants, expected in (
-            ((node('FRAME'),), 'absent'),
-            ((node('FRAME', dialog),), 'present'),
-            ((node('FRAME', dialog, dialog),), 'tree'),
-            ((node('FRAME', node('DIALOG', name='Foreign question')),), 'tree'),
-            ((node('FRAME', node('DIALOG', pid=77)),), 'tree'),
-            ((node('FRAME', node('DIALOG', flags={'DEFUNCT'})),), 'tree'),
-            ((node('FRAME', None),), 'tree'),
-            ((node('FRAME', flags=set()),), 'tree'),
-        ):
-            with self.subTest(expected=expected, descendants=descendants):
-                app = node('APPLICATION', *descendants)
-                atspi.get_desktop = lambda _: node('DESKTOP', app)
-                with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
-                    self.assertEqual(browser.native_prompt(42), expected)
-        app = node('APPLICATION', node('FRAME'))
-        atspi.get_desktop = lambda _: node('DESKTOP', app, app)
-        with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
-            self.assertEqual(browser.native_prompt(42), 'owner-duplicate')
+    def test_direct_typed_native_clear_and_exact_prompt_never_fetch_unrelated_or_web_text(self):
+        for show in (False, True):
+            with self.subTest(show=show):
+                fixture = DirectPromptFixture(prompt=show)
+                self.assertEqual(fixture.run(), 'present' if show else 'absent')
+                self.assertEqual(fixture.calls.count((fixture.app, 'GetChildren')), 2)
+                self.assertEqual(fixture.calls.count((fixture.window, 'GetChildren')), 2)
+                self.assertEqual(fixture.calls.count((fixture.root, 'GetChildren')), 2)
+                for ref, method in fixture.calls:
+                    if ref in (fixture.web, fixture.embedded):
+                        self.assertIn(method, ('GetRole', 'GetState'))
+                    if ref in (fixture.app, fixture.window, fixture.root):
+                        self.assertNotIn(method, ('Get', 'GetText', 'GetInterfaces'))
+                self.assertEqual(fixture.clients_at_start, 2)
 
     def test_native_owner_classification_uses_the_original_single_sample(self):
-        from types import SimpleNamespace
+        for mutation, expected in (
+                ('empty', 'owner-empty'), ('excess', 'owner-excessive'),
+                ('duplicate', 'owner-duplicate'), ('changed-app', 'owner-changing'),
+                ('wrong-pid', 'owner-unmatched'), ('wrong-uid', 'owner'),
+                ('changed-pid', 'owner'), ('changed-registry', 'registry'),
+                ('changed-socket', 'bus'), ('stale-display', 'bus'),
+                ('substituted-address', 'bus')):
+            with self.subTest(mutation=mutation):
+                fixture = DirectPromptFixture(mutation=mutation)
+                self.assertEqual(fixture.run(), expected)
+                if mutation == 'stale-display':
+                    self.assertFalse(fixture.calls)
+
+    def test_uncertain_direct_tree_or_malformed_nested_value_cannot_admit_a_prompt(self):
+        for mutation in ('wrong-type', 'wrong-variant', 'wrong-length-type', 'wrong-reference', 'dupe-child',
+                         'different-child-owner', 'changed-children', 'unverified-window', 'unexpected-role',
+                         'wrong-name', 'wrong-site', 'second-dialog', 'defunct', 'service-error'):
+            with self.subTest(mutation=mutation):
+                fixture = DirectPromptFixture(prompt=True, mutation=mutation)
+                self.assertEqual(fixture.run(), 'tree')
+                if mutation == 'service-error':
+                    self.assertEqual(fixture.calls.count((fixture.window, 'GetState')), 1)
+
+    def test_stale_bus_proof_prevents_child_launch(self):
         from unittest.mock import Mock, patch
 
-        match = Mock(get_process_id=Mock(return_value=42))
-        other = Mock(get_process_id=Mock(return_value=43))
-        for counts, children, expected in (
-                ([0], [], 'owner-empty'), ([33], [], 'owner-excessive'),
-                ([1, 2], [match], 'owner-changing'), ([1, 1], [other], 'owner-unmatched'),
-                ([2, 2], [match, match], 'owner-duplicate')):
-            with self.subTest(expected=expected):
-                desktop = Mock(get_child_count=Mock(side_effect=counts),
-                               get_child_at_index=Mock(side_effect=children.__getitem__))
-                atspi = SimpleNamespace(get_desktop=Mock(return_value=desktop))
-                with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
-                    self.assertEqual(browser.native_prompt(42), expected)
-                self.assertEqual(desktop.get_child_count.call_count, len(counts))
-                self.assertEqual(desktop.get_child_at_index.call_count, len(children))
+        toolbar = Mock(pid=42, accessibility=None)
+        toolbar.client.deadline = 100
+        with patch.object(browser, 'run_prompt_observer') as sample:
+            self.assertEqual(browser.prompt_state(toolbar), 'bus')
+            toolbar.accessibility = ((4, 5), 'unix:path=/tmp/foreign', (4, 6))
+            self.assertEqual(browser.prompt_state(toolbar), 'bus')
+            sample.assert_not_called()
 
     def test_isolated_environment_enables_accessibility_without_host_address(self):
         from types import SimpleNamespace
@@ -283,7 +278,8 @@ class NativePromptControls(unittest.TestCase):
     def test_sampler_launch_uses_only_exact_system_command_and_original_budget(self):
         from unittest.mock import Mock, patch
 
-        toolbar = Mock(pid=42, environment={'PATH': '/usr/bin:/bin'})
+        address = 'unix:path=/visit/run/at-spi/bus_87,guid=' + 'a' * 32
+        toolbar = Mock(pid=42, environment={'PATH': '/usr/bin:/bin'}, accessibility=((4, 5), address, (4, 6)))
         toolbar.client.deadline = 100
         with (patch.object(browser.time, 'monotonic', return_value=1),
               patch.object(browser, 'run_prompt_observer', return_value='present') as observe):
@@ -291,9 +287,10 @@ class NativePromptControls(unittest.TestCase):
             self.assertEqual(browser.prompt_state(toolbar, 2), 'present')
             for call, end in zip(observe.call_args_list, (4, 2)):
                 command, environment, deadline = call.args
+                wire_ns = str(int((end - browser.PROMPT_RETIREMENT) * 1_000_000_000))
                 self.assertEqual(command, ('/usr/bin/python3', '-ISB', str(Path(browser.__file__).resolve()),
-                                           '--observe-native-prompt', '42'))
-                self.assertEqual(environment, toolbar.environment)
+                                           '--observe-native-prompt', '42', '4', '5', '4', '6', wire_ns))
+                self.assertEqual(environment, {**toolbar.environment, 'KAREERO_PRIVATE_ACCESSIBILITY_GUID': 'a' * 32})
                 self.assertEqual(deadline, end)
         with patch.object(browser, 'run_prompt_observer', side_effect=FileNotFoundError):
             self.assertEqual(browser.prompt_state(toolbar), 'unavailable')
@@ -387,6 +384,22 @@ class NativePromptControls(unittest.TestCase):
                     child, channels['result'][0], time.monotonic() + .03), 'unclosed')
                 child.wait.assert_not_called()
 
+    def test_expired_native_read_returns_only_the_deadline_refusal(self):
+        import os
+        from unittest.mock import patch
+
+        read, write = os.pipe()
+        try:
+            with (patch.object(browser.time, 'monotonic', return_value=16),
+                  patch.object(browser, 'native_atspi') as loader):
+                browser.write_prompt_reply(['--observe-native-prompt', '42', '4', '5', '4', '6', '15000000000', str(write)])
+            loader.assert_not_called()
+            self.assertEqual(os.read(read, 100), b'deadline\n')
+            self.assertEqual(os.read(read, 100), b'')
+            self.assertEqual(browser.PROMPT_REFUSALS.count('prompt-before-deadline'), 1)
+        finally:
+            os.close(read)
+
     def test_child_clears_inheritance_and_writes_neither_console(self):
         import io
         import os
@@ -398,14 +411,14 @@ class NativePromptControls(unittest.TestCase):
             os.set_inheritable(write, True)
             stdout, stderr = io.StringIO(), io.StringIO()
 
-            def verified(pid):
-                self.assertEqual(pid, 42)
+            def verified(pid, session, access, deadline):
+                self.assertEqual((pid, session, access, deadline), (42, (4, 5), (4, 6), 15))
                 self.assertFalse(os.get_inheritable(write))
                 return 'absent'
 
             with (patch.object(browser, 'native_prompt', side_effect=verified),
                   redirect_stdout(stdout), redirect_stderr(stderr)):
-                browser.write_prompt_reply(['--observe-native-prompt', '42', str(write)])
+                browser.write_prompt_reply(['--observe-native-prompt', '42', '4', '5', '4', '6', '15000000000', str(write)])
             self.assertEqual(stdout.getvalue(), '')
             self.assertEqual(stderr.getvalue(), '')
             self.assertEqual(os.read(read, 100), b'absent\n')
@@ -413,6 +426,190 @@ class NativePromptControls(unittest.TestCase):
         finally:
             os.close(read)
 
+
+
+class Variant:
+    """Only the typed reads which the observer uses, with no GI or bus."""
+
+    def __init__(self, signature, value):
+        self.signature, self.value = signature, value
+
+    def get_type_string(self):
+        return self.signature
+
+    def n_children(self):
+        return len(self.value)
+
+    def get_size(self):
+        return 12
+
+    def get_child_value(self, index):
+        return Variant(self.signature[1:-1], self.value[index])
+
+    def get_variant(self):
+        return self.value
+
+    def unpack(self):
+        return self.value
+
+
+class DirectPromptFixture:
+    from enum import IntEnum
+    Roles = IntEnum('Roles', 'INVALID UNKNOWN APPLICATION FRAME WINDOW DIALOG ALERT PUSH_BUTTON DOCUMENT_WEB EMBEDDED PANEL')
+    States = IntEnum('States', 'VISIBLE SHOWING ENABLED SENSITIVE DEFUNCT', start=33)
+    address = 'unix:path=/visit/run/at-spi/bus_87'
+    session_address = 'unix:path=/visit/run/session-bus'
+    root = (':1.2', browser.ROOT_OBJECT)
+    app = (':1.7', browser.ROOT_OBJECT)
+    window = (':1.7', '/org/a11y/atspi/accessible/1')
+    web = (':1.7', '/org/a11y/atspi/accessible/2')
+    embedded = (':1.7', '/org/a11y/atspi/accessible/3')
+    dialog = (':1.7', '/org/a11y/atspi/accessible/4')
+    allow = (':1.7', '/org/a11y/atspi/accessible/5')
+    deny = (':1.7', '/org/a11y/atspi/accessible/6')
+
+    def __init__(self, *, prompt=False, mutation=None):
+        self.prompt, self.mutation = prompt, mutation
+        self.calls = []
+        self.clients_at_start = 0
+
+    def run(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        flags = SimpleNamespace(AUTHENTICATION_CLIENT=1, MESSAGE_BUS_CONNECTION=2)
+        gio = SimpleNamespace(DBusConnectionFlags=flags, DBusCallFlags=SimpleNamespace(NO_AUTO_START=4),
+                              DBusConnection=SimpleNamespace(new_for_address_sync=self.connect))
+        glib = SimpleNamespace(Variant=Variant, VariantType=SimpleNamespace(new=lambda signature: signature))
+        atspi = SimpleNamespace(Role=self.Roles, StateType=self.States, init=Mock())
+        original = {browser.SESSION_SOCKET: (1, 2), browser.ACCESS_SOCKET: (1, 3)}
+        reads = []
+
+        def socket(path):
+            reads.append(path)
+            if self.mutation == 'changed-socket' and reads.count(path) == 2:
+                return (1, 7)
+            return original[path]
+
+        environment = {'DISPLAY': ':88' if self.mutation == 'stale-display' else ':87',
+                       'DBUS_SESSION_BUS_ADDRESS': self.session_address, 'KAREERO_PRIVATE_ACCESSIBILITY_GUID': ''}
+        with (patch.dict(browser.os.environ, environment, clear=True),
+              patch.object(browser.os, 'getuid', return_value=browser.VIEWER),
+              patch.object(browser.os, 'geteuid', return_value=browser.VIEWER),
+              patch.object(browser.time, 'monotonic', return_value=1),
+              patch.object(browser, 'private_socket', side_effect=socket),
+              patch.object(browser, 'native_atspi', return_value=((atspi, gio, glib), None))):
+            outcome = browser.native_prompt(42, (1, 2), (1, 3), 4)
+        atspi.init.assert_not_called()
+        return outcome
+
+    def connect(self, address, flags, observer, cancellable):
+        from types import SimpleNamespace
+
+        assert address in (self.session_address, self.address)
+        assert flags == 3 and observer is None and cancellable is None
+        self.clients_at_start += 1
+        return SimpleNamespace(set_exit_on_close=lambda *_: None,
+                               call_sync=lambda *args: self.query(address, *args))
+
+    def children(self, ref):
+        if ref == self.root:
+            if self.mutation == 'empty':
+                return []
+            if self.mutation == 'excess':
+                return [self.app] * 33
+            if self.mutation == 'duplicate':
+                return [self.app, self.app]
+            if self.mutation == 'changed-app' and self.calls.count((ref, 'GetChildren')) > 1:
+                return [(':1.8', self.app[1])]
+            return [self.app]
+        if ref == self.app:
+            return [self.window]
+        if ref == self.window:
+            if self.mutation == 'wrong-reference':
+                return [(':1.7', '/unexpected')]
+            if self.mutation == 'different-child-owner':
+                return [(':1.8', self.web[1])]
+            if self.mutation == 'dupe-child':
+                return [self.web, self.web]
+            if self.mutation == 'changed-children' and self.calls.count((ref, 'GetChildren')) > 1:
+                return [self.embedded, self.web, self.dialog]
+            return [self.web, self.embedded, *([self.dialog] if self.prompt else [])]
+        if ref == self.dialog:
+            if self.mutation == 'second-dialog':
+                return [self.allow, self.deny, self.dialog]
+            return [self.allow, self.deny]
+        assert ref in (self.allow, self.deny)
+        return []
+
+    def query(self, address, owner, path, interface, method, parameters, answer, flags, timeout, cancellable):
+        assert flags == 4 and 0 < timeout <= 3000 and cancellable is None
+        ref = (owner, path)
+        self.calls.append((ref, method))
+        if owner == browser.BUS:
+            assert path == browser.BUS_OBJECT and interface == browser.BUS
+            assert parameters.signature == '(s)' and len(parameters.value) == 1
+            name, = parameters.value
+            if method == 'GetNameOwner':
+                if address == self.session_address:
+                    assert name == browser.ACCESS_SERVICE
+                    result = ':1.1'
+                else:
+                    assert name == browser.REGISTRY
+                    result = ':1.2'
+                    if self.mutation == 'changed-registry' and self.calls.count((ref, method)) == 3:
+                        result = ':1.9'
+                assert answer == '(s)'
+                return Variant(answer, (result,))
+            assert answer == '(u)' and method in ('GetConnectionUnixUser', 'GetConnectionUnixProcessID')
+            if method == 'GetConnectionUnixUser':
+                return Variant(answer, (12 if self.mutation == 'wrong-uid' and name == ':1.7' else browser.VIEWER,))
+            assert name == ':1.7'
+            return Variant(answer, (43 if self.mutation == 'wrong-pid' or
+                                    self.mutation == 'changed-pid' and self.calls.count((ref, method)) > 1 else 42,))
+        if address == self.session_address:
+            assert (ref, interface, method, parameters, answer) == (
+                (':1.1', browser.ACCESS_OBJECT), browser.ACCESS_SERVICE, 'GetAddress', None, '(s)')
+            address = 'unix:path=/tmp/foreign' if self.mutation == 'substituted-address' else self.address
+            return Variant(answer, (address,))
+        if method == 'GetChildren':
+            assert interface == browser.ACCESSIBLE and answer == '(a(so))' and parameters is None
+            value = self.children(ref)
+            return Variant('(as)' if self.mutation == 'wrong-type' and ref == self.window else answer, (value,))
+        roles = {self.app: 'APPLICATION', self.window: 'FRAME', self.web: 'DOCUMENT_WEB',
+                 self.embedded: 'EMBEDDED', self.dialog: 'DIALOG', self.allow: 'PUSH_BUTTON', self.deny: 'PUSH_BUTTON'}
+        if method == 'GetRole':
+            assert interface == browser.ACCESSIBLE and answer == '(u)' and parameters is None
+            return Variant(answer, (99 if self.mutation == 'unexpected-role' and ref == self.window
+                                    else int(getattr(self.Roles, roles[ref])),))
+        if method == 'GetState':
+            assert interface == browser.ACCESSIBLE and answer == '(au)' and parameters is None
+            if self.mutation == 'service-error' and ref == self.window:
+                raise RuntimeError('private diagnostic')
+            states = [self.States.VISIBLE, self.States.SHOWING, self.States.ENABLED, self.States.SENSITIVE]
+            if self.mutation == 'unverified-window' and ref == self.window:
+                states.remove(self.States.SHOWING)
+            if self.mutation == 'defunct' and ref == self.dialog:
+                states.append(self.States.DEFUNCT)
+            return Variant(answer, ([0, sum(1 << (value - 32) for value in states)],))
+        assert ref in (self.dialog, self.allow, self.deny)
+        text = 'Read data on ' + ('example.invalid' if self.mutation == 'wrong-site' else 'careers.example.invalid')
+        if method == 'GetInterfaces':
+            assert ref == self.dialog and interface == browser.ACCESSIBLE and answer == '(as)' and parameters is None
+            return Variant(answer, ([browser.ACCESSIBLE, browser.TEXT],))
+        if method == 'Get':
+            assert interface == browser.PROPERTIES and answer == '(v)' and parameters.signature == '(ss)'
+            if parameters.value == (browser.TEXT, 'CharacterCount'):
+                assert ref == self.dialog
+                return Variant(answer, (Variant('u' if self.mutation == 'wrong-length-type' else 'i', len(text)),))
+            assert parameters.value == (browser.ACCESSIBLE, 'Name')
+            name = {self.dialog: '', self.allow: 'Allow', self.deny: 'Cancel'}[ref]
+            if self.mutation == 'wrong-name' and ref == self.deny:
+                name = 'Allow'
+            return Variant(answer, (Variant('u' if self.mutation == 'wrong-variant' else 's', name),))
+        assert (ref, method, interface, parameters.signature, parameters.value, answer) == (
+            self.dialog, 'GetText', browser.TEXT, '(ii)', (0, len(text)), '(s)')
+        return Variant(answer, (text,))
 
 
 class StartupBoundaryTests(unittest.TestCase):

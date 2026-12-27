@@ -75,6 +75,7 @@ def accessibility_desktop(command, mark):
     require(registry("GetConnectionUnixUser", "string:" + REGISTRY) == "uint32 " + str(VIEWER))
     require(bus_identity(SESSION_BUS) == session and bus_identity(ACCESS_BUS) == original)
     mark("accessibility-ready")
+    return session, address, original
 
 
 def prepare_accessibility():
@@ -83,9 +84,11 @@ def prepare_accessibility():
                          environment["DBUS_SESSION_BUS_ADDRESS"]))
     require(environment["DISPLAY"] == ":87" and environment["ACCESSIBILITY_ENABLED"] == "1")
     limit = SimpleNamespace(deadline=time.monotonic() + 8)
-    accessibility_desktop(lambda command: browser.desktop_command(command, environment, limit),
-                          lambda name: (RESULT / "status").write_text(name + "\n", encoding="ascii"))
+    verified = accessibility_desktop(
+        lambda command: browser.desktop_command(command, environment, limit),
+        lambda name: (RESULT / "status").write_text(name + "\n", encoding="ascii"))
     require(time.monotonic() < limit.deadline)
+    return verified
 
 
 def register():
@@ -102,7 +105,7 @@ def run(package, revision):
     require(os.environ.get("KAREERO_FIXTURE_EXTENSION_ORIGIN") == EXTENSION)
     require([line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"])
     require({item.name for item in RESULT.iterdir()} == {"status"})
-    prepare_accessibility()
+    verified = prepare_accessibility()
     register()
     capture = Capture(package, revision, RESULT)
     stages = []
@@ -113,7 +116,7 @@ def run(package, revision):
         (RESULT / "status").write_text(name + "\n", encoding="ascii")
 
     try:
-        done = browser.visit(package, revision, capture, step)
+        done = browser.visit(package, revision, capture, step, accessibility=verified)
     except browser.BrowserFailure as failure:
         hint = str(failure)
         name = hint if hint in browser.FAILURE_STAGES else "protocol"

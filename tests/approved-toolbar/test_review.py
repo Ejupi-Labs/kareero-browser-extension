@@ -129,11 +129,44 @@ class ReceiptTests(unittest.TestCase):
                         session.accessibility_desktop(commands, marks.append)
                     self.assertNotIn("accessibility-ready", marks)
                 else:
-                    session.accessibility_desktop(commands, marks.append)
+                    verified = session.accessibility_desktop(commands, marks.append)
+                    self.assertEqual(verified, ((8, 1), address, (8, 2)))
                     self.assertEqual(marks, list(stops))
             self.assertEqual(commands.call_count, 6)
             destinations = [call.args[0][1] for call in commands.call_args_list]
             self.assertEqual(destinations, ["--session"] * 3 + ["-root"] + ["--bus=" + address] * 2)
+
+    def test_private_socket_identity_reaches_the_sampler_but_never_the_report(self):
+        proof = ((8, 71), "unix:path=/visit/run/at-spi/bus_87,guid=" + "a" * 32, (8, 72))
+        for package in ("reader", "full"):
+            with self.subTest(package=package), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                (root / "status").write_text("started\n")
+                capture = Mock(frames={})
+
+                def inspect(selected, revision, original, step, *, accessibility):
+                    self.assertEqual((selected, revision), (package, "changed"))
+                    self.assertIs(original, capture)
+                    self.assertIs(accessibility, proof)
+                    step("browser-ready")
+                    return False
+
+                with (patch.object(session, "RESULT", root),
+                      patch.object(session.Path, "cwd", return_value=session.ROOT),
+                      patch.object(session.os, "getuid", return_value=session.VIEWER),
+                      patch.object(session.os, "getgid", return_value=session.VIEWER),
+                      patch.dict(session.os.environ, {"KAREERO_FIXTURE_EXTENSION_ORIGIN": session.EXTENSION}, clear=True),
+                      patch.object(session.Path, "read_text", return_value="head\nhead\nlo: 0\n"),
+                      patch.object(session, "prepare_accessibility", return_value=proof),
+                      patch.object(session, "register"), patch.object(session, "Capture", return_value=capture),
+                      patch.object(session.browser, "visit", side_effect=inspect) as visit):
+                    session.run(package, "changed")
+                    visit.assert_called_once()
+                self.assertEqual(json.loads((root / "visit.json").read_text()), {
+                    "revision": "changed", "package": package, "stages": ["browser-ready"],
+                    "frames": {}, "complete": False,
+                })
+                self.assertEqual((root / "status").read_text(), "browser-ready\n")
 
     def test_an_unavailable_registry_cannot_start_a_browser(self):
         with patch.object(session.Path, "cwd", return_value=session.ROOT), \
@@ -154,6 +187,7 @@ class ReceiptTests(unittest.TestCase):
                  "prompt-before-tree", "prompt-before-present", "prompt-before-deadline", "prompt-before-unavailable",
                  "prompt-before-owner-empty", "prompt-before-owner-excessive", "prompt-before-owner-changing",
                  "prompt-before-owner-unmatched", "prompt-before-owner-duplicate",
+                 "prompt-before-bus", "prompt-before-registry",
                  "prompt-before-stdout", "prompt-before-stderr", "prompt-before-missing",
                  "prompt-before-malformed", "prompt-before-unclosed", "prompt-before-exit",
                  "prompt-before-interrupted",
