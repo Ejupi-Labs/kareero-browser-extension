@@ -91,6 +91,8 @@ EVAL_CLASSES = ('command', 'context', 'transport', 'timeout', 'detached', 'targe
                 'target-kind', 'target-lost', 'exception', 'missing-api', 'invalid-context', 'no-window',
                 'result', 'value', 'oversized', 'nontrue')
 FAILURE_STAGES += tuple(f'{phase}-{kind}' for phase in ('worker-eval', 'action-eval') for kind in EVAL_CLASSES)
+WORKER_OPERATIONS = ('tabs-query', 'permissions-contains', 'permissions-get-all')
+FAILURE_STAGES += tuple('worker-eval-' + operation for operation in WORKER_OPERATIONS)
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -180,7 +182,14 @@ class Targets:
         worker, popup = PACKAGES[package]
         self.worker_url, self.popup_url = EXTENSION + worker, EXTENSION + popup
         self.blank = None
-        self.accepted_popup = False
+        self.blank_context = None
+        self.observed_blank_context = None
+        self.worker_context = None
+        self.worker_seen = None
+        self.opening = None
+        self.popup = None
+        self.pending = False
+        self.used_targets = set()
         self.invalid = False
         self.startup_failure = None
         self.startup_active = False
@@ -188,9 +197,73 @@ class Targets:
         self.startup_identities = {}
         self.startup_destroyed = set()
 
+    def arm_open(self, worker, context):
+        require(not self.invalid and self.opening is None and self.popup is None
+                and self.valid_identity(worker) and worker == self.worker_seen
+                and self.valid_identity(context) and context == self.blank_context)
+        self.opening = (worker, context)
+
+    def retire_open(self, confirmed=None):
+        self.opening = None
+        if self.popup is not None and not self.confirmed_popup(confirmed):
+            self.invalid = True
+            self.popup, self.pending = None, False
+
+    def confirmed_popup(self, identifier):
+        return not self.invalid and not self.pending and self.popup is not None and self.popup[0] == identifier
+
+    @staticmethod
+    def valid_identity(value):
+        return type(value) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', value) is not None
+
+    def remember(self, identifier):
+        require(identifier in self.used_targets or len(self.used_targets) < 128)
+        self.used_targets.add(identifier)
+
+    def remember_context(self, kind, target):
+        if kind not in ('blank', 'worker') or 'browserContextId' not in target:
+            return
+        context = target['browserContextId']
+        if not self.valid_identity(context):
+            if kind == 'worker' or self.worker_context is not None:
+                raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
+            return
+        if kind == 'worker':
+            if ((self.worker_context is not None and context != self.worker_context)
+                    or (self.observed_blank_context is not None and context != self.observed_blank_context)):
+                raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
+            self.worker_context = context
+        else:
+            if self.worker_context is not None and context != self.worker_context:
+                raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
+            self.observed_blank_context = context
+
+    def popup_shape(self, target):
+        identifier, kind, context = (target.get(key) for key in ('targetId', 'type', 'browserContextId'))
+        require(self.valid_identity(identifier) and kind in ('page', 'other') and self.valid_identity(context)
+                and not {'openerId', 'openerFrameId', 'parentFrameId', 'parentId', 'subtype'}.intersection(target)
+                and target.get('canAccessOpener', False) is False)
+        return identifier, kind, context
+
+    def popup_event(self, method, target):
+        shape = self.popup_shape(target)
+        url = target.get('url')
+        require(type(url) is str and url in ('', self.popup_url))
+        if self.popup is None:
+            require(self.opening is not None and method == 'Target.targetCreated'
+                    and shape[2] == self.opening[1] and shape[0] != self.blank
+                    and shape[0] != self.opening[0] and shape[0] not in self.startup_identities
+                    and shape[0] not in self.used_targets)
+            self.remember(shape[0])
+            self.popup, self.pending = shape, url == ''
+        else:
+            require(method == 'Target.targetInfoChanged' and shape == self.popup and url == self.popup_url
+                    and (not self.pending or self.opening is not None))
+            self.pending = False
+
     def kind(self, target):
         identifier, url, kind = (target.get(key) for key in ('targetId', 'url', 'type'))
-        if not (type(identifier) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', identifier)):
+        if not self.valid_identity(identifier):
             raise BrowserFailure('startup-target-identity' if self.startup_active else 'browser-target')
         if self.startup_active and (type(url) is not str or not url):
             raise BrowserFailure('startup-target-url')
@@ -223,22 +296,48 @@ class Targets:
         raise BrowserFailure('browser-target')
 
     def event(self, method, params):
-        if self.startup_active and self.invalid:
+        if self.invalid:
             return
         if method in ('Target.targetCreated', 'Target.targetInfoChanged'):
             try:
                 require(type(params.get('targetInfo')) is dict)
                 target = params['targetInfo']
+                url = target.get('url')
+                if not self.startup_active and (url == self.popup_url or url == ''
+                        or (self.popup is not None and target.get('targetId') == self.popup[0])):
+                    self.popup_event(method, target)
+                    return
                 kind = self.kind(target)
-                require(kind != 'popup' or self.accepted_popup)
+                identifier = target['targetId']
+                self.remember_context(kind, target)
                 if self.startup_active:
-                    self.remember_startup_target(kind, target['targetId'])
+                    self.remember_startup_target(kind, identifier)
+                else:
+                    if kind == 'blank' and target.get('browserContextId') != self.blank_context:
+                        require(self.popup is None)
+                        self.blank_context = None
+                    if kind == 'worker' and self.worker_seen is not None:
+                        require(identifier == self.worker_seen)
+                    if self.opening is not None:
+                        if kind == 'blank':
+                            require(target.get('browserContextId') == self.opening[1])
+                        else:
+                            require(identifier == self.opening[0])
+                    self.remember(identifier)
             except BrowserFailure as failure:
                 self.invalid = True
                 if self.startup_active and self.startup_failure is None:
                     self.startup_failure = str(failure) if str(failure) in FAILURE_STAGES else 'startup-target-identity'
         if method == 'Target.targetDestroyed':
             identifier = params.get('targetId')
+            if self.popup is not None and identifier == self.popup[0]:
+                if self.opening is not None:
+                    self.invalid = True
+                self.popup, self.pending = None, False
+            if identifier == self.worker_seen:
+                self.worker_seen = None
+            if self.opening is not None and identifier == self.opening[0]:
+                self.invalid = True
             if identifier == self.blank:
                 self.invalid = True
                 if self.startup_active and self.startup_failure is None:
@@ -275,6 +374,7 @@ class Targets:
                 raise BrowserFailure('startup-target-reply')
             kind = self.kind(target)
             identifier = target['targetId']
+            self.remember_context(kind, target)
             if kind in seen or identifier in seen.values():
                 raise BrowserFailure('startup-target-identity')
             self.remember_startup_target(kind, identifier)
@@ -288,12 +388,34 @@ class Targets:
     def verify(self, targets, *, popup_allowed):
         require(not self.invalid and type(targets) is list and 1 <= len(targets) <= 3)
         seen = {}
+        context = None
         for target in targets:
             require(type(target) is dict)
+            identifier = target.get('targetId')
+            if target.get('url') == '' and self.opening is not None and self.pending:
+                require(popup_allowed and self.popup_shape(target) == self.popup and 'pending' not in seen)
+                seen['pending'] = identifier
+                continue
             kind = self.kind(target)
-            require(kind not in seen and (kind != 'popup' or popup_allowed))
-            seen[kind] = target['targetId']
+            self.remember_context(kind, target)
+            require(kind not in seen and identifier not in seen.values())
+            if kind == 'popup':
+                require(popup_allowed and not self.pending and self.popup_shape(target) == self.popup)
+            else:
+                self.remember(identifier)
+                if kind == 'blank':
+                    context = target.get('browserContextId')
+            seen[kind] = identifier
         require('blank' in seen)
+        if self.opening is not None:
+            require(context == self.opening[1] and seen.get('worker') == self.opening[0])
+            if self.popup is not None and not self.pending:
+                require(seen.get('popup') == self.popup[0])
+        if 'popup' in seen:
+            require(context == self.popup[2])
+        self.blank_context = context if self.valid_identity(context) else None
+        self.worker_seen = seen.get('worker')
+        seen.pop('pending', None)
         return seen
 
 
@@ -395,6 +517,10 @@ class Pipe:
                     raise BrowserFailure(self.eval_phase + '-' + kind)
                 if method == 'Target.detachedFromTarget' and params.get('sessionId') == session:
                     raise BrowserFailure(self.eval_phase + '-detached')
+            if self.targets.opening is not None:
+                require(not self.targets.invalid)
+                require(session is None or frame['method'] != 'Target.detachedFromTarget'
+                        or frame.get('params', {}).get('sessionId') != session)
             if self.targets.startup_active and self.targets.invalid:
                 raise BrowserFailure(self.targets.startup_failure or 'startup-target-rejected')
 
@@ -961,21 +1087,15 @@ class Toolbar:
         return self.targets.verify(reply.get('targetInfos'), popup_allowed=popup_allowed)
 
     @contextmanager
-    def worker(self, *, action=False):
+    def worker(self, *, action=False, expected=None):
         prefix = 'first-action-worker' if action else 'first-worker'
         diagnostic = self.first_diagnostic
         with boundary('exact-worker'):
             with boundary(prefix + '-discovery' if diagnostic else 'exact-worker'):
                 target = wait_for(lambda: self.live_targets().get('worker'), self.client.deadline, 8)
-                require(target is not None)
+                require(target is not None and (expected is None or target == expected))
             with boundary(prefix + '-attach' if diagnostic else 'exact-worker'):
                 session = self.attach(target)
-        if not diagnostic:
-            try:
-                yield session
-            finally:
-                self.client.request('Target.detachFromTarget', {'sessionId': session})
-            return
         try:
             yield session
         except BaseException:
@@ -998,11 +1118,15 @@ class Toolbar:
         with self.worker() as session:
             with boundary('first-worker-read') if self.first_diagnostic else nullcontext():
                 evidence = evaluate(self.client, session, f"""(async () => {{
-              const tabs = await chrome.tabs.query({{}});
-              const grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}});
-              const permissions = await chrome.permissions.getAll();
+              let tabs, grant, permissions;
+              try {{ tabs = await chrome.tabs.query({{}}); }} catch {{ return 'tabs-query'; }}
+              try {{ grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}}); }}
+              catch {{ return 'permissions-contains'; }}
+              try {{ permissions = await chrome.permissions.getAll(); }} catch {{ return 'permissions-get-all'; }}
               return [grant, tabs.map(t => [t.id, t.windowId]), permissions.origins || []];
             }})()""", phase='worker-eval' if self.first_diagnostic else None)
+                if type(evidence) is str and evidence in WORKER_OPERATIONS:
+                    raise BrowserFailure('worker-eval-' + evidence)
         with boundary('first-worker-validation') if self.first_diagnostic else nullcontext():
             require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
                     and type(evidence[1]) is list and len(evidence[1]) == 1
@@ -1016,24 +1140,32 @@ class Toolbar:
 
     def open(self):
         with boundary('action-target'):
-            previous = self.popup_id
             with boundary('first-action-inventory' if self.first_diagnostic else 'action-target'):
-                require('popup' not in self.live_targets())
-            self.targets.accepted_popup = True
-            with self.worker(action=True) as session:
-                with boundary('first-action-call' if self.first_diagnostic else 'action-target'):
-                    result = evaluate(self.client, session,
-                                      '(async () => { await chrome.action.openPopup(); return true; })()',
-                                      phase='action-eval' if self.first_diagnostic else None)
-                    if self.first_diagnostic and result is not True:
-                        raise BrowserFailure('action-eval-nontrue')
-                    require(result is True)
-            with boundary('first-action-target' if self.first_diagnostic else 'action-target'):
-                target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
-                require(target is not None and target != previous)
-            self.popup_id = target
+                original = self.live_targets(popup_allowed=False)
+                require('popup' not in original)
+                context = self.targets.blank_context
+                require(self.targets.valid_identity(context))
+            confirmed = None
+            try:
+                with self.worker(action=True, expected=original.get('worker')) as session:
+                    with boundary('first-action-call' if self.first_diagnostic else 'action-target'):
+                        self.targets.arm_open(self.targets.worker_seen, context)
+                        result = evaluate(self.client, session,
+                                          '(async () => { await chrome.action.openPopup(); return true; })()',
+                                          phase='action-eval' if self.first_diagnostic else None)
+                        if self.first_diagnostic and result is not True:
+                            raise BrowserFailure('action-eval-nontrue')
+                        require(result is True)
+                with boundary('first-action-target' if self.first_diagnostic else 'action-target'):
+                    target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
+                    require(target is not None and target != self.popup_id and self.targets.confirmed_popup(target))
+                    confirmed = target
+            finally:
+                self.targets.retire_open(confirmed)
+            self.popup_id = confirmed
             with boundary('first-action-attach' if self.first_diagnostic else 'action-target'):
-                self.popup_session = self.attach(target)
+                self.popup_session = self.attach(confirmed)
+                require(self.targets.confirmed_popup(confirmed))
             with boundary('first-action-frame' if self.first_diagnostic else 'action-target'):
                 self.frame_id = self.frame()
             self.epoch = None

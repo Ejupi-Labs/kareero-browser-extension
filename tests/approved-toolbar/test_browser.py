@@ -25,9 +25,14 @@ class BrowserTests(unittest.TestCase):
         gate = browser.Targets('full')
         worker = {'targetId': 'worker', 'url': browser.EXTENSION + 'browser-session.mjs',
                   'type': 'service_worker'}
-        blank = {'targetId': 'blank', 'url': 'about:blank', 'type': 'page'}
-        popup = {'targetId': 'popup', 'url': browser.EXTENSION + 'browser-session.html', 'type': 'other'}
+        blank = {'targetId': 'blank', 'url': 'about:blank', 'type': 'page', 'browserContextId': 'context'}
+        popup = {'targetId': 'popup', 'url': browser.EXTENSION + 'browser-session.html',
+                 'type': 'other', 'browserContextId': 'context'}
+        gate.verify([worker, blank], popup_allowed=False)
+        gate.arm_open('worker', 'context')
+        gate.event('Target.targetCreated', {'targetInfo': popup})
         gate.verify([worker, blank, popup], popup_allowed=True)
+        gate.retire_open('popup')
         for altered in ([worker, {**blank, 'targetId': 'other'}, popup],
                         [worker, {**blank, 'url': browser.SITE}, popup],
                         [worker, blank, {**popup, 'url': browser.EXTENSION + 'approved-reader.html'}],
@@ -444,7 +449,7 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
         from unittest.mock import Mock
         client = Mock(deadline=100)
         client.request.return_value = {}
-        targets = Mock()
+        targets = Mock(blank_context='context', worker_seen='w')
         toolbar = browser.Toolbar(client, targets, 'full', 'changed', {}, 42)
         toolbar.live_targets = Mock(return_value={'worker': 'w'})
         toolbar.attach = Mock(return_value='session')
@@ -514,6 +519,20 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
                 toolbar.wait_status({''})
         self.assertEqual(toolbar.snapshot.call_count, 2)
 
+    def test_worker_operation_failures_are_closed_and_preserve_first_failure(self):
+        from unittest.mock import patch
+        for operation in ('tabs-query', 'permissions-contains', 'permissions-get-all'):
+            toolbar = self.toolbar()
+            toolbar.client.request.side_effect = ValueError('failed release')
+            with (self.subTest(operation=operation),
+                  patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+                  patch.object(browser, 'evaluate', return_value=operation) as evaluate,
+                  self.assertRaisesRegex(browser.BrowserFailure, '^worker-eval-' + operation + '$')):
+                toolbar.guard_no_grant()
+            evaluate.assert_called_once()
+            self.assertIn('worker-eval-' + operation, browser.FAILURE_STAGES)
+            self.assertIsNone(toolbar.tab)
+
     def test_initial_empty_status_and_changed_enabled_boundaries_stop_before_focus(self):
         from unittest.mock import Mock, patch
         for case in ('status', 'enabled'):
@@ -537,7 +556,6 @@ class EvaluationDiagnosticsTests(unittest.TestCase):
         from unittest.mock import patch
         gate = browser.Targets('full')
         gate.blank = 'blank'
-        gate.accepted_popup = True
         with patch.object(browser.os, 'set_blocking'):
             client = browser.Pipe(5, 6, 90, gate)
         writes = []
@@ -580,6 +598,204 @@ class EvaluationDiagnosticsTests(unittest.TestCase):
             for frames, label in cases:
                 with self.subTest(phase=phase, label=label): self.run_frames(phase, frames, label)
             self.run_frames(phase, [{'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'old'}}, good])
+
+
+class PopupIdentityTests(unittest.TestCase):
+    blank = {'targetId': 'blank', 'url': 'about:blank', 'type': 'page', 'browserContextId': 'context'}
+
+    def event(self, kind, target):
+        return {'method': 'Target.target' + kind, 'params': {'targetInfo': target}}
+
+    def test_worker_context_is_checked_in_the_actual_request_loop(self):
+        from unittest.mock import patch
+        worker = {'targetId': 'worker', 'url': browser.EXTENSION + 'browser-session.mjs', 'type': 'service_worker'}
+        for scenario in ('matching', 'omitted', 'foreign-event', 'malformed-event', 'foreign-inventory',
+                         'worker-first-crossed', 'worker-first-matching'):
+            gate = browser.Targets('full')
+            gate.startup_active = scenario.startswith('worker-first')
+            actual = {**worker, 'browserContextId': 'context'}
+            events = []
+            if scenario == 'omitted':
+                actual = worker
+            elif scenario == 'foreign-event':
+                events = [self.event('Created', {**worker, 'browserContextId': 'foreign'})]
+            elif scenario == 'malformed-event':
+                events = [self.event('Created', {**worker, 'browserContextId': None})]
+            elif scenario == 'foreign-inventory':
+                actual = {**worker, 'browserContextId': 'foreign'}
+            elif scenario.startswith('worker-first'):
+                actual = {**worker, 'browserContextId': 'foreign' if scenario.endswith('crossed') else 'context'}
+                events = [self.event('Created', actual), self.event('Created', self.blank)]
+            response = {'id': 1, 'result': {'targetInfos': [self.blank, actual]}}
+            with patch.object(browser.os, 'set_blocking'):
+                client = browser.Pipe(5, 6, 90, gate)
+            with (self.subTest(scenario=scenario), patch.object(browser.time, 'monotonic', return_value=0),
+                  patch.object(client, 'transfer'), patch.object(browser.os, 'write', side_effect=lambda _, data: len(data)),
+                  patch.object(client, 'message', side_effect=[*events, response])):
+                if scenario in ('matching', 'omitted', 'worker-first-matching'):
+                    if gate.startup_active:
+                        self.assertEqual(browser.initial_targets(client, gate, 5), {'blank': 'blank', 'worker': 'worker'})
+                    else:
+                        toolbar = browser.Toolbar(client, gate, 'full', 'changed', {}, 42)
+                        self.assertEqual(toolbar.live_targets(), {'blank': 'blank', 'worker': 'worker'})
+                else:
+                    with self.assertRaises(browser.BrowserFailure):
+                        if gate.startup_active:
+                            browser.initial_targets(client, gate, 5)
+                        else:
+                            toolbar = browser.Toolbar(client, gate, 'full', 'changed', {}, 42)
+                            toolbar.live_targets()
+            self.assertEqual(client.number, 1)
+
+    def test_crossed_worker_change_refuses_before_following_valid_reply(self):
+        from unittest.mock import patch
+        gate = browser.Targets('full')
+        worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker', 'browserContextId': 'context'}
+        gate.verify([self.blank, worker], popup_allowed=False)
+        event = self.event('InfoChanged', {**worker, 'browserContextId': 'foreign'})
+        valid = {'id': 1, 'sessionId': 'current', 'result': {'result': {'value': True}}}
+        with patch.object(browser.os, 'set_blocking'):
+            client = browser.Pipe(5, 6, 90, gate)
+        with (patch.object(browser.time, 'monotonic', return_value=0), patch.object(client, 'transfer'),
+              patch.object(browser.os, 'write', side_effect=lambda _, data: len(data)),
+              patch.object(client, 'message', side_effect=[event, valid]) as messages):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^action-eval-target-kind$'):
+                browser.evaluate(client, 'current', 'fixed', phase='action-eval')
+        self.assertTrue(gate.invalid)
+        self.assertEqual(messages.call_count, 1)
+
+    def test_worker_may_omit_optional_context_without_erasing_a_proven_one(self):
+        gate = browser.Targets('full')
+        worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker',
+                  'browserContextId': 'context'}
+        gate.verify([self.blank, worker], popup_allowed=False)
+        without = {key: value for key, value in worker.items() if key != 'browserContextId'}
+        gate.event('Target.targetInfoChanged', {'targetInfo': without})
+        self.assertFalse(gate.invalid)
+        gate.event('Target.targetInfoChanged', {'targetInfo': {**worker, 'browserContextId': 'foreign'}})
+        self.assertTrue(gate.invalid)
+
+    def exercise(self, scenario, later=False):
+        from unittest.mock import patch
+        gate = browser.Targets('full')
+        worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker'}
+        popup = {'targetId': 'popup', 'url': gate.popup_url, 'type': 'other', 'browserContextId': 'context'}
+        pending = {**popup, 'url': ''}
+        previous = {**popup, 'targetId': 'previous'}
+        start = [self.blank, worker]
+        cases = {
+            'direct': ([self.event('Created', popup)], popup),
+            'pending': ([self.event('Created', pending), self.event('InfoChanged', popup)], popup),
+            'inventory-only': ([], popup),
+            'no-created': ([self.event('InfoChanged', pending)], popup),
+            'empty-known': ([self.event('InfoChanged', {**self.blank, 'url': ''})], popup),
+            'known-empty-change': ([self.event('Created', popup), self.event('InfoChanged', pending)], popup),
+            'missing-context': ([self.event('Created', {k: v for k, v in pending.items()
+                                                       if k != 'browserContextId'})], popup),
+            'different-context': ([self.event('Created', {**pending, 'browserContextId': 'foreign'})], popup),
+            'missing-url': ([self.event('Created', {k: v for k, v in pending.items() if k != 'url'})], popup),
+            'wrong-role': ([self.event('Created', {**pending, 'type': 'iframe'})], popup),
+            'wrong-address': ([self.event('Created', pending),
+                               self.event('InfoChanged', {**popup, 'url': 'chrome://settings/'})], popup),
+            'opener': ([self.event('Created', {**pending, 'openerId': 'blank'})], popup),
+            'parent': ([self.event('Created', {**pending, 'parentFrameId': 'frame'})], popup),
+            'subtype': ([self.event('Created', {**pending, 'subtype': 'prerender'})], popup),
+            'malformed': ([self.event('Created', {**pending, 'targetId': 'bad/id'})], popup),
+            'second-created': ([self.event('Created', pending),
+                                self.event('Created', {**popup, 'targetId': 'second'})], popup),
+            'duplicate': ([self.event('Created', pending), self.event('Created', popup)], popup),
+            'changed-kind': ([self.event('Created', pending),
+                              self.event('InfoChanged', {**popup, 'type': 'page'})], popup),
+            'lost': ([self.event('Created', pending),
+                      {'method': 'Target.targetDestroyed', 'params': {'targetId': 'popup'}}], popup),
+            'reuse': ([self.event('Created', previous)], previous),
+            'unresolved': ([self.event('Created', pending)], pending),
+            'late-resolution': ([self.event('Created', pending)], popup),
+            'crossed-inventory': ([self.event('Created', popup)], {**popup, 'targetId': 'second'}),
+        }
+        events, offered = cases[scenario]
+        methods = []
+
+        def replies():
+            yield {'id': 1, 'result': {'targetInfos': start}}
+            yield {'id': 2, 'result': {'targetInfos': start}}
+            yield {'id': 3, 'result': {'sessionId': 'worker-session'}}
+            yield from events
+            yield {'id': 4, 'sessionId': 'worker-session', 'result': {'result': {'value': True}}}
+            yield {'id': 5, 'result': {}}
+            yield {'id': 6, 'result': {'targetInfos': [*start, offered]}}
+            yield {'id': 7, 'result': {'sessionId': 'popup-session'}}
+
+        with patch.object(browser.os, 'set_blocking'):
+            client = browser.Pipe(5, 6, 90, gate)
+        toolbar = browser.Toolbar(client, gate, 'full', 'changed', {}, 42)
+        toolbar.first_diagnostic = not later
+        toolbar.popup_id = 'previous' if later else None
+        if later:
+            gate.used_targets.add('previous')
+
+        def write(_, packet):
+            methods.append(browser.json.loads(packet[:-1])['method'])
+            return len(packet)
+
+        positive = scenario in ('direct', 'pending')
+        with (patch.object(browser.time, 'monotonic', return_value=0),
+              patch.object(client, 'transfer'), patch.object(browser.os, 'write', side_effect=write),
+              patch.object(client, 'message', side_effect=replies()),
+              patch.object(browser, 'wait_for', side_effect=lambda predicate, *_: predicate()),
+              patch.object(toolbar, 'frame', return_value='frame') as frame):
+            if positive:
+                toolbar.open()
+                self.assertEqual(toolbar.popup_id, 'popup')
+                frame.assert_called_once_with()
+            else:
+                with self.assertRaises(browser.BrowserFailure):
+                    toolbar.open()
+                frame.assert_not_called()
+        self.assertIsNone(gate.opening)
+        self.assertEqual(methods.count('Runtime.evaluate'), 1)
+        self.assertEqual(methods.count('Target.attachToTarget'), 2 if positive else 1)
+        if positive:
+            self.assertEqual(methods, ['Target.getTargets', 'Target.getTargets', 'Target.attachToTarget',
+                                       'Runtime.evaluate', 'Target.detachFromTarget', 'Target.getTargets',
+                                       'Target.attachToTarget'])
+
+    def test_both_opens_require_creation_and_confirmed_live_membership(self):
+        for later in (False, True):
+            for scenario in ('direct', 'pending', 'inventory-only', 'no-created', 'empty-known',
+                             'missing-context', 'different-context', 'missing-url', 'wrong-role', 'wrong-address',
+                             'opener', 'parent', 'subtype', 'malformed', 'second-created', 'duplicate',
+                             'changed-kind', 'lost', 'unresolved', 'late-resolution', 'crossed-inventory',
+                             'known-empty-change'):
+                with self.subTest(later=later, scenario=scenario):
+                    self.exercise(scenario, later)
+        self.exercise('reuse', later=True)
+
+    def test_missing_original_context_stops_before_worker_acquisition(self):
+        from unittest.mock import Mock
+        gate = browser.Targets('full')
+        client = Mock()
+        unknown = {k: v for k, v in self.blank.items() if k != 'browserContextId'}
+        client.request.return_value = {'targetInfos': [unknown]}
+        toolbar = browser.Toolbar(client, gate, 'full', 'changed', {}, 42)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^first-action-inventory$'):
+            toolbar.open()
+        client.request.assert_called_once_with('Target.getTargets')
+        self.assertIsNone(gate.opening)
+
+    def test_pending_inventory_is_not_confirmation_and_late_resolution_is_rejected(self):
+        gate = browser.Targets('full')
+        worker = {'targetId': 'worker', 'url': gate.worker_url, 'type': 'service_worker'}
+        pending = {'targetId': 'popup', 'url': '', 'type': 'other', 'browserContextId': 'context'}
+        gate.verify([self.blank, worker], popup_allowed=False)
+        gate.arm_open('worker', 'context')
+        gate.event('Target.targetCreated', {'targetInfo': pending})
+        self.assertNotIn('popup', gate.verify([self.blank, worker, pending], popup_allowed=True))
+        gate.retire_open()
+        gate.event('Target.targetInfoChanged', {'targetInfo': {**pending, 'url': gate.popup_url}})
+        self.assertTrue(gate.invalid)
+        self.assertFalse(gate.confirmed_popup('popup'))
+
 
 
 class StartupSandboxTests(unittest.TestCase):
