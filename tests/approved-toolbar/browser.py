@@ -1380,12 +1380,20 @@ class Toolbar:
 
     def key(self, key, *, popup_may_close=False):
         code, number = INPUT[key]
-        for kind in ('rawKeyDown', 'keyUp'):
+        session, target = self.popup_session, self.popup_id
+        if key == 'Enter':
+            require(Targets.valid_identity(session) and Targets.valid_identity(target)
+                    and self.targets.confirmed_popup(target))
+        for kind in ('keyDown' if key == 'Enter' else 'rawKeyDown', 'keyUp'):
+            require(self.popup_session == session and self.popup_id == target)
+            event = {
+                'type': kind, 'key': key, 'code': code, 'windowsVirtualKeyCode': number,
+                'nativeVirtualKeyCode': number, 'modifiers': 0, 'autoRepeat': False,
+            }
+            if kind == 'keyDown':
+                event.update(text='\r', unmodifiedText='\r')
             try:
-                self.client.request('Input.dispatchKeyEvent', {
-                    'type': kind, 'key': key, 'code': code, 'windowsVirtualKeyCode': number,
-                    'nativeVirtualKeyCode': number, 'modifiers': 0, 'autoRepeat': False,
-                }, session=self.popup_session)
+                self.client.request('Input.dispatchKeyEvent', event, session=session)
             except CommandFailure:
                 if not (popup_may_close and kind == 'keyUp' and 'popup' not in self.live_targets()):
                     raise

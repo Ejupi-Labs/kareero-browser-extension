@@ -863,6 +863,79 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
                 self.assertEqual(review.failure_boundary(root, failure), expected)
 
 
+class PopupKeyTests(unittest.TestCase):
+    def toolbar(self):
+        from unittest.mock import Mock
+
+        targets = browser.Targets('reader')
+        targets.popup = ('popup', 'context', 'page')
+        toolbar = browser.Toolbar(Mock(), targets, 'reader', 'changed', {}, 42)
+        toolbar.popup_id, toolbar.popup_session = 'popup', 'session'
+        return toolbar
+
+    def test_enter_and_tab_send_exactly_two_events_on_the_confirmed_popup(self):
+        from unittest.mock import call
+
+        for key, number, down_kind, text in (
+                ('Enter', 13, 'keyDown', {'text': '\r', 'unmodifiedText': '\r'}),
+                ('Tab', 9, 'rawKeyDown', {})):
+            toolbar = self.toolbar()
+            toolbar.key(key)
+            shared = {'key': key, 'code': key, 'windowsVirtualKeyCode': number,
+                      'nativeVirtualKeyCode': number, 'modifiers': 0, 'autoRepeat': False}
+            self.assertEqual(toolbar.client.request.call_args_list, [
+                call('Input.dispatchKeyEvent', {'type': down_kind, **shared, **text}, session='session'),
+                call('Input.dispatchKeyEvent', {'type': 'keyUp', **shared}, session='session')])
+
+    def test_enter_refuses_an_unconfirmed_or_rebound_popup(self):
+        for field in ('popup_id', 'popup_session'):
+            with self.subTest(field=field):
+                toolbar = self.toolbar()
+                setattr(toolbar, field, None)
+                with self.assertRaises(browser.BrowserFailure):
+                    toolbar.key('Enter')
+                toolbar.client.request.assert_not_called()
+                toolbar = self.toolbar()
+                toolbar.client.request.side_effect = lambda *_, **__: setattr(toolbar, field, 'replacement')
+                with self.assertRaises(browser.BrowserFailure):
+                    toolbar.key('Enter')
+                toolbar.client.request.assert_called_once()
+                self.assertEqual(toolbar.client.request.call_args.kwargs, {'session': 'session'})
+        toolbar = self.toolbar()
+        toolbar.targets.popup = ('another-popup', 'context', 'page')
+        with self.assertRaises(browser.BrowserFailure):
+            toolbar.key('Enter')
+        toolbar.client.request.assert_not_called()
+
+    def test_only_command_failure_on_release_of_a_closed_popup_can_be_tolerated(self):
+        from unittest.mock import Mock
+
+        for closed in (False, True):
+            for popup_may_close in (False, True):
+                toolbar = self.toolbar()
+                toolbar.live_targets = Mock(return_value={} if closed else {'popup': 'popup'})
+                failure = browser.CommandFailure('private')
+                toolbar.client.request.side_effect = [{}, failure]
+                if closed and popup_may_close:
+                    toolbar.key('Enter', popup_may_close=popup_may_close)
+                else:
+                    with self.assertRaises(browser.CommandFailure) as observed:
+                        toolbar.key('Enter', popup_may_close=popup_may_close)
+                    self.assertIs(observed.exception, failure)
+                self.assertEqual(toolbar.client.request.call_count, 2)
+                self.assertEqual(toolbar.live_targets.call_count, int(popup_may_close))
+
+        for responses in ([browser.CommandFailure('private')], [{}, browser.ReplyFailure('timeout')]):
+            toolbar = self.toolbar()
+            toolbar.live_targets = Mock(return_value={})
+            toolbar.client.request.side_effect = responses
+            with self.assertRaises(browser.BrowserFailure) as observed:
+                toolbar.key('Enter', popup_may_close=True)
+            self.assertIs(observed.exception, responses[-1])
+            self.assertEqual(toolbar.client.request.call_count, len(responses))
+            toolbar.live_targets.assert_not_called()
+
+
 class EvaluationDiagnosticsTests(unittest.TestCase):
     def run_frames(self, phase, frames, expected=None):
         from unittest.mock import patch
