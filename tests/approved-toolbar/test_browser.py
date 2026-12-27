@@ -115,6 +115,146 @@ class BrowserTests(unittest.TestCase):
                 raise OSError('untrusted process result')
 
 
+class NativePromptControls(unittest.TestCase):
+    def test_only_the_stock_gi_spec_can_be_imported_without_site(self):
+        from importlib.machinery import SourceFileLoader
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        directory = browser.GI_DIRECTORY
+        expected = directory / 'gi' / '__init__.py'
+        loader = SourceFileLoader('gi', str(expected))
+        packaged = SimpleNamespace(origin=str(expected), loader=loader,
+                                   submodule_search_locations=[str(expected.parent)])
+        foreign = SimpleNamespace(origin='/visit/home/gi/__init__.py', loader=loader,
+                                  submodule_search_locations=[str(expected.parent)])
+        for candidate, resolved in ((None, packaged), (foreign, packaged), (packaged, foreign)):
+            with (self.subTest(candidate=candidate, resolved=resolved),
+                  patch.object(browser.PathFinder, 'find_spec', return_value=candidate) as locate,
+                  patch.object(browser.Path, 'resolve', return_value=expected),
+                  patch.object(browser.Path, 'is_file', return_value=True),
+                  patch.object(browser.Path, 'stat', return_value=SimpleNamespace(st_uid=0, st_mode=0o644)),
+                  patch.object(browser, 'find_spec', return_value=resolved),
+                  patch.object(browser.sys, 'path', []),
+                  patch('builtins.__import__') as load):
+                self.assertEqual(browser.native_atspi(), (None, 'binding'))
+                locate.assert_called_once_with('gi', [str(directory)])
+                load.assert_not_called()
+        gi = SimpleNamespace(require_version=lambda *_: None)
+        for init, expected_failure in ((0, None), (1, 'support')):
+            atspi = SimpleNamespace(init=lambda: init)
+            with (self.subTest(init=init),
+                  patch.object(browser.PathFinder, 'find_spec', return_value=packaged),
+                  patch.object(browser.Path, 'resolve', return_value=expected),
+                  patch.object(browser.Path, 'is_file', return_value=True),
+                  patch.object(browser.Path, 'stat', return_value=SimpleNamespace(st_uid=0, st_mode=0o644)),
+                  patch.object(browser, 'find_spec', return_value=packaged),
+                  patch.object(browser.sys, 'path', ['/usr/lib/python3.12']),
+                  patch('builtins.__import__', side_effect=[gi, SimpleNamespace(Atspi=atspi)]) as load):
+                self.assertEqual(browser.native_atspi(), (atspi if init == 0 else None, expected_failure))
+                self.assertEqual(browser.sys.path, ['/usr/lib/python3.12', str(directory)])
+                self.assertEqual([call.args[0] for call in load.call_args_list], ['gi', 'gi.repository'])
+
+    def test_only_a_complete_live_owned_tree_can_establish_absence_or_presence(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        visible = {'VISIBLE', 'SHOWING', 'ENABLED', 'SENSITIVE'}
+        roles = 'APPLICATION FRAME WINDOW INVALID UNKNOWN DIALOG ALERT PUSH_BUTTON DOCUMENT_WEB EMBEDDED'.split()
+        atspi = SimpleNamespace(
+            Role=SimpleNamespace(**{role: role for role in roles}),
+            StateType=SimpleNamespace(**{state: state for state in visible | {'DEFUNCT'}}),
+        )
+
+        def node(role, *children, flags=visible, pid=42, name=''):
+            return Mock(get_process_id=Mock(return_value=pid), get_role=Mock(return_value=role),
+                        get_state_set=Mock(return_value=SimpleNamespace(contains=flags.__contains__)),
+                        get_child_count=Mock(return_value=len(children)),
+                        get_child_at_index=Mock(side_effect=children.__getitem__),
+                        get_name=Mock(return_value=name), get_text_iface=Mock(return_value=None))
+
+        dialog = node('DIALOG', node('PUSH_BUTTON', name='Allow'), node('PUSH_BUTTON', name='Cancel'),
+                      name='Read data on careers.example.invalid')
+        for descendants, expected in (
+            ((node('FRAME'),), 'absent'),
+            ((node('FRAME', dialog),), 'present'),
+            ((node('FRAME', dialog, dialog),), 'tree'),
+            ((node('FRAME', node('DIALOG', name='Foreign question')),), 'tree'),
+            ((node('FRAME', node('DIALOG', pid=77)),), 'tree'),
+            ((node('FRAME', node('DIALOG', flags={'DEFUNCT'})),), 'tree'),
+            ((node('FRAME', None),), 'tree'),
+            ((node('FRAME', flags=set()),), 'tree'),
+        ):
+            with self.subTest(expected=expected, descendants=descendants):
+                app = node('APPLICATION', *descendants)
+                atspi.get_desktop = lambda _: node('DESKTOP', app)
+                with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
+                    self.assertEqual(browser.native_prompt(42), expected)
+        app = node('APPLICATION', node('FRAME'))
+        atspi.get_desktop = lambda _: node('DESKTOP', app, app)
+        with patch.object(browser, 'native_atspi', return_value=(atspi, None)):
+            self.assertEqual(browser.native_prompt(42), 'owner')
+
+    def test_refused_prompt_stops_the_real_journey_without_escape_or_repeat(self):
+        from unittest.mock import Mock, call, patch
+
+        for observations, reads, refusal, dismissed in (
+            *(([state], 1, 'prompt-before-' + state, False) for state in ('present', *browser.PROMPT_FAILURES)),
+            (['absent', 'absent'], 2, 'prompt-after-missing', False),
+            (['absent', 'tree'], 2, 'prompt-after-unverified', False),
+            (['absent', 'absent', 'owner', 'present'], 3, 'prompt-after-unverified', False),
+            (['absent', 'present', 'present', 'tree', 'absent'], 4, 'refusal-unverified', True),
+        ):
+            with self.subTest(observations=observations):
+                toolbar = Mock(revision='changed')
+                toolbar.client.deadline = 100
+                toolbar.initial_window.return_value = 'focused'
+                toolbar.wait_status.return_value = ('ready', {})
+                toolbar.snapshot.return_value = {'controls': {'approved-read': {'enabled': True}}}
+                toolbar.live_targets.return_value = {}
+                stage = Mock()
+                now = [1]
+
+                def advance(delay):
+                    # Drive the existing polling loop without sleeping.
+                    now[0] += 8 if refusal == 'prompt-after-missing' else delay
+
+                with (patch.object(browser, 'first_browser_reply', return_value={'product': 'Chrome/159.0.8154.112'}),
+                      patch.object(browser, 'confirm_startup'),
+                      patch.object(browser, 'markers', return_value={'offered'}),
+                      patch.object(browser, 'prompt_state', side_effect=observations) as sample,
+                      patch.object(browser.time, 'monotonic', side_effect=lambda: now[0]),
+                      patch.object(browser.time, 'sleep', side_effect=advance),
+                      patch.object(browser, 'escape_owned') as escape):
+                    self.assertFalse(browser.journey(toolbar, Mock(), stage))
+                self.assertEqual(sample.call_count, reads)
+                self.assertEqual(toolbar.key.call_args_list, [call('Enter')] +
+                                 ([call('Enter', popup_may_close=True)] if reads > 1 else []))
+                expected = ['browser-ready', 'initial', 'offered']
+                if dismissed:
+                    expected.extend(('prompt-witnessed', 'popup-dismissed'))
+                    escape.assert_called_once_with(toolbar, 'present')
+                    toolbar.live_targets.assert_called_once_with()
+                else:
+                    escape.assert_not_called()
+                self.assertEqual(stage.call_args_list, [call(x) for x in (*expected, refusal)])
+
+    def test_sampler_protocol_never_credits_unknown_output_or_late_positive(self):
+        from unittest.mock import Mock, patch
+
+        toolbar = Mock(pid=42)
+        toolbar.client.deadline = 100
+        for raw, expected in ((b'present\n', 'present'), (b'absent\n', 'absent'),
+                              (b'present\nextra\n', 'unavailable'), (b'foreign\n', 'unavailable')):
+            with (self.subTest(raw=raw), patch.object(browser.time, 'monotonic', return_value=1),
+                  patch.object(browser, 'desktop_command', return_value=raw) as command):
+                self.assertEqual(browser.prompt_state(toolbar), expected)
+                self.assertEqual(command.call_args.args[0][:2], ('/usr/bin/python3', '-ISB'))
+        with (patch.object(browser.time, 'monotonic', side_effect=[1, 5]),
+              patch.object(browser, 'desktop_command', return_value=b'present\n')):
+            self.assertEqual(browser.prompt_state(toolbar, 5), 'deadline')
+
+
 class StartupBoundaryTests(unittest.TestCase):
     def test_namespace_outcomes_are_closed_and_bounded(self):
         from unittest.mock import patch
@@ -729,6 +869,13 @@ const fs = require('fs'); const expressions = JSON.parse(fs.readFileSync(0, 'utf
         toolbar = browser.Toolbar(Mock(), browser.Targets('reader'), 'reader', 'original', {}, 42)
         toolbar.snapshot, toolbar.key = Mock(return_value=make()), Mock()
         toolbar.focus('approved-read', '', site=False, allow='hidden', stage='initial')
+        toolbar.key.assert_not_called()
+        moved = make()
+        moved['active'] = 'stop'
+        toolbar.snapshot = Mock(return_value=moved)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^focus-offer-control$'):
+            toolbar.focus('approved-read', '', site=False, allow='hidden', stage='offer', already_focused=True)
+        toolbar.snapshot.assert_called_once_with()
         toolbar.key.assert_not_called()
         self.assertNotIn('focus-initial-private', browser.FAILURE_STAGES)
         with self.assertRaisesRegex(browser.BrowserFailure, '^focus$'):

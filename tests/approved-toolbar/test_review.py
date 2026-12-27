@@ -94,6 +94,41 @@ class ReceiptTests(unittest.TestCase):
         (root / "status").write_text("prompt-unverified\n")
         return root, report
 
+    def test_an_observer_stop_cannot_be_a_dismissal_or_recovered_decision(self):
+        stops = {"prompt-unverified", "prompt-before-binding", "prompt-before-support", "prompt-before-owner",
+                 "prompt-before-tree", "prompt-before-present", "prompt-before-deadline", "prompt-before-unavailable",
+                 "prompt-after-missing", "prompt-after-unverified"}
+        self.assertEqual(stops, review.PROMPT_STOP)
+        with tempfile.TemporaryDirectory() as work:
+            folder, report = self.sample(work)
+            offered = report["stages"][:3]
+            for stop in sorted(stops):
+                with self.subTest(stop=stop):
+                    report["stages"] = [*offered, stop]
+                    (folder / "visit.json").write_text(json.dumps(report))
+                    (folder / "status").write_text(stop + "\n")
+                    self.assertEqual(review.visit_output(folder, "reader", "changed")[0], report)
+                    with self.assertRaises(ValueError):
+                        review.validate_stages("reader", "changed", report | {"complete": True})
+                    for tail in (["prompt-witnessed", stop], [stop, "refusal-unverified"],
+                                 ["prompt-witnessed", "popup-dismissed", stop]):
+                        with self.assertRaises(ValueError):
+                            review.validate_stages("reader", "changed", report | {"stages": offered + tail})
+            for stop in ("prompt-before-unknown", "prompt-after-owner", "refusal-unverified", "recovery-unverified"):
+                with self.assertRaises(ValueError):
+                    review.validate_stages("reader", "changed", report | {"stages": [*offered, stop]})
+
+    def test_only_the_complete_dismissal_and_closure_path_can_pass(self):
+        for dismissal in ("dismissed", "popup-dismissed"):
+            phases = ["browser-ready", "initial", "offered", "prompt-witnessed", dismissal,
+                      "reopened", "ended", "no-grant"]
+            report = {"revision": "changed", "package": "full", "complete": True, "stages": phases,
+                      "frames": {name: {} for name in phases if name in review.LABELS}}
+            review.validate_stages("full", "changed", report)
+            for index in (3, 4, 5, 6, 7):
+                with self.subTest(dismissal=dismissal, index=index), self.assertRaises(ValueError):
+                    review.validate_stages("full", "changed", report | {"stages": phases[:index] + phases[index + 1:]})
+
     def test_partial_never_means_a_decision_or_a_second_package(self):
         with tempfile.TemporaryDirectory() as work:
             folder, report = self.sample(work)

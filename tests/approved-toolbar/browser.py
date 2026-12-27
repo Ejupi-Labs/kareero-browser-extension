@@ -6,6 +6,8 @@ from contextlib import contextmanager, nullcontext
 import ctypes
 import errno
 import fcntl
+from importlib.machinery import PathFinder, SourceFileLoader
+from importlib.util import find_spec
 import json
 import math
 import os
@@ -43,8 +45,12 @@ INPUT = {'Tab': ('Tab', 9), 'Enter': ('Enter', 13)}
 LABELS = {'approved-read': 'Open approved page', 'allow-origin': 'Allow access to this site',
           'stop': 'End session', 'attachment': 'Attach this tab',
           'attachment-with-receipt': 'Attach and verify a Lever receipt'}
+PROMPT_FAILURES = ('binding', 'support', 'owner', 'tree', 'deadline', 'unavailable')
+PROMPT_RESULTS = ('present', 'absent', *PROMPT_FAILURES)
+PROMPT_REFUSALS = (*(f'prompt-before-{result}' for result in ('present', *PROMPT_FAILURES)),
+                   'prompt-after-missing', 'prompt-after-unverified')
 STAGES = ('browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dismissed',
-          'dismissed', 'reopened', 'ended', 'no-grant', 'prompt-unverified',
+          'dismissed', 'reopened', 'ended', 'no-grant', 'prompt-unverified', *PROMPT_REFUSALS,
           'refusal-unverified', 'recovery-unverified', 'offer-expired')
 
 
@@ -1419,7 +1425,7 @@ class Toolbar:
                 if not (popup_may_close and kind == 'keyUp' and 'popup' not in self.live_targets()):
                     raise
 
-    def focus(self, target, status, *, site, allow, stage):
+    def focus(self, target, status, *, site, allow, stage, already_focused=False):
         require(stage in FOCUS_STAGES)
         def stop(reason):
             raise BrowserFailure(f'focus-{stage}-{reason}')
@@ -1452,6 +1458,8 @@ class Toolbar:
                     if not (x < view['width'] and x + width > 0 and y < view['height'] and y + height > 0):
                         stop('view')
                     return view
+                if already_focused:
+                    stop('control')
                 if count >= 8:
                     stop('exhausted')
                 try:
@@ -1820,16 +1828,50 @@ def focused_window(toolbar):
 
 
 
-def prompt_state(toolbar):
-    if time.monotonic() >= toolbar.client.deadline:
-        return None
+def prompt_state(toolbar, deadline=None):
+    if deadline is None:
+        deadline = toolbar.client.deadline
+    remaining = min(deadline, toolbar.client.deadline) - time.monotonic()
+    if remaining <= 0:
+        return 'deadline'
     try:
         raw = desktop_command(('/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
                                '--observe-native-prompt', str(toolbar.pid)),
-                              toolbar.environment, toolbar.client, limit=3)
+                              toolbar.environment, toolbar.client, limit=min(3, remaining))
+    except subprocess.TimeoutExpired:
+        return 'deadline'
     except (BrowserFailure, OSError, subprocess.SubprocessError):
+        return 'unavailable'
+    if time.monotonic() >= min(deadline, toolbar.client.deadline):
+        return 'deadline'
+    return next((result for result in PROMPT_RESULTS if raw == (result + '\n').encode()), 'unavailable')
+
+
+def confirm_permission_prompt(toolbar):
+    before = prompt_state(toolbar)
+    if before != 'absent':
+        return 'prompt-before-' + before
+    toolbar.focus('allow-origin', OFFERED, site=True, allow='enabled', stage='offer', already_focused=True)
+    require(markers() == {'offered'})
+    toolbar.key('Enter', popup_may_close=True)
+    outcome = wait_for_prompt(toolbar, 'present', 8)
+    if outcome == 'present':
         return None
-    return {b'present\n': 'present', b'absent\n': 'absent'}.get(raw)
+    return 'prompt-after-missing' if outcome == 'absent' else 'prompt-after-unverified'
+
+
+def wait_for_prompt(toolbar, expected, span):
+    deadline = min(toolbar.client.deadline, time.monotonic() + span)
+    opposite = 'absent' if expected == 'present' else 'present'
+    outcome = 'deadline'
+    while time.monotonic() < deadline:
+        outcome = prompt_state(toolbar, deadline)
+        if outcome != opposite:
+            return outcome
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(.025, remaining))
+    return outcome
 
 
 def escape_owned(toolbar, prompt):
@@ -1847,83 +1889,125 @@ def dialog_has_offer(dialog):
             and any(site.search(text) for text in dialog['text']))
 
 
+GI_DIRECTORY = Path('/usr/lib/python3/dist-packages')
+
+
+def native_atspi():
+    # The observer enters under -ISB, with /usr mounted read-only. Add only
+    # the stock package directory, without running site or processing .pth.
+    expected = GI_DIRECTORY / 'gi' / '__init__.py'
+    try:
+        spec = PathFinder.find_spec('gi', [str(GI_DIRECTORY)])
+        if ('gi' in sys.modules or str(GI_DIRECTORY) in sys.path or spec is None
+                or type(spec.loader) is not SourceFileLoader or spec.origin != str(expected)
+                or list(spec.submodule_search_locations or ()) != [str(expected.parent)]
+                or expected.resolve(strict=True) != expected or not expected.is_file()
+                or expected.stat().st_uid != 0 or expected.stat().st_mode & 0o022):
+            return None, 'binding'
+        sys.path.append(str(GI_DIRECTORY))
+        resolved = find_spec('gi')
+        if (resolved is None or type(resolved.loader) is not SourceFileLoader or resolved.origin != str(expected)
+                or list(resolved.submodule_search_locations or ()) != [str(expected.parent)]):
+            return None, 'binding'
+        import gi
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None, 'binding'
+    try:
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi
+        if Atspi.init() == 0:
+            return Atspi, None
+    except Exception:
+        pass
+    return None, 'support'
+
+
 def native_prompt(pid):
     """Separate bounded AT-SPI client. Report only fixed browser-owned state."""
-    import gi
-    gi.require_version('Atspi', '2.0')
-    from gi.repository import Atspi
+    Atspi, failure = native_atspi()
+    if failure:
+        return failure
+    try:
+        desktop = Atspi.get_desktop(0)
+        count = desktop.get_child_count()
+        if not 0 < count <= 32:
+            return 'owner'
+        apps = []
+        for index in range(count):
+            app = desktop.get_child_at_index(index)
+            if app is None:
+                return 'tree'
+            if app.get_process_id() == pid:
+                apps.append(app)
+        if desktop.get_child_count() != count or len(apps) != 1:
+            return 'owner'
+        return scan_native_prompt(Atspi, apps[0], pid)
+    except Exception:
+        return 'tree'
 
-    if Atspi.init() != 0:
-        return 'unavailable'
-    desktop = Atspi.get_desktop(0)
-    count = desktop.get_child_count()
-    if not 0 <= count <= 32:
-        return 'unavailable'
-    apps = []
-    for index in range(count):
-        app = desktop.get_child_at_index(index)
-        if app and app.get_process_id() == pid:
-            apps.append(app)
-    if len(apps) != 1:
-        return 'unavailable'
 
-    def shown(node):
-        states = node.get_state_set()
-        return (states.contains(Atspi.StateType.VISIBLE) and states.contains(Atspi.StateType.SHOWING)
-                and not states.contains(Atspi.StateType.DEFUNCT))
-
+def scan_native_prompt(atspi, app, pid):
+    states = atspi.StateType
+    roles = atspi.Role
+    dialogs = []
     visited = 0
+    shown_window = False
 
-    def scan(node, depth, dialog=None):
-        nonlocal visited
+    def scan(node, depth, ancestors_shown=True, dialog=None):
+        nonlocal visited, shown_window
         visited += 1
-        if visited > 480 or depth > 24 or node is None or node.get_process_id() != pid:
-            raise BrowserFailure('native-tree')
+        require(visited <= 480 and depth <= 24 and node is not None and node.get_process_id() == pid)
         role = node.get_role()
-        # Browser dialogs are native Views, never content in a web document.
-        if role in (Atspi.Role.DOCUMENT_WEB, Atspi.Role.EMBEDDED) or not shown(node):
+        flags = node.get_state_set()
+        require(flags is not None and not flags.contains(states.DEFUNCT)
+                and role not in (roles.INVALID, roles.UNKNOWN))
+        # Never inspect content inside a web document.
+        if role in (roles.DOCUMENT_WEB, roles.EMBEDDED):
             return
-        if role in (Atspi.Role.DIALOG, Atspi.Role.ALERT):
-            if dialog is not None:
-                raise BrowserFailure('native-dialog')
+        shown = ancestors_shown and flags.contains(states.VISIBLE) and flags.contains(states.SHOWING)
+        if shown and role in (roles.FRAME, roles.WINDOW):
+            shown_window = True
+        if shown and role in (roles.DIALOG, roles.ALERT):
+            require(dialog is None)
             dialog = {'buttons': [], 'text': []}
             dialogs.append(dialog)
-        if dialog is not None:
+        if shown and dialog is not None:
             name = node.get_name() or ''
-            if len(name) > 1024:
-                raise BrowserFailure('native-name')
-            if role == Atspi.Role.PUSH_BUTTON:
-                states = node.get_state_set()
-                if not states.contains(Atspi.StateType.ENABLED) or not states.contains(Atspi.StateType.SENSITIVE):
-                    raise BrowserFailure('native-control')
+            require(len(name) <= 1024)
+            if role == roles.PUSH_BUTTON:
+                require(flags.contains(states.ENABLED) and flags.contains(states.SENSITIVE))
                 dialog['buttons'].append(name)
             else:
                 dialog['text'].append(name)
                 text = node.get_text_iface()
                 if text is not None:
                     length = text.get_character_count()
-                    if not 0 <= length <= 1024:
-                        raise BrowserFailure('native-text')
+                    require(0 <= length <= 1024)
                     if length:
-                        dialog['text'].append(text.get_text(0, length))
+                        value = text.get_text(0, length)
+                        require(type(value) is str and len(value) == length)
+                        dialog['text'].append(value)
         size = node.get_child_count()
-        if not 0 <= size <= 100:
-            raise BrowserFailure('native-children')
+        require(0 <= size <= 100)
         for index in range(size):
-            scan(node.get_child_at_index(index), depth + 1, dialog)
+            scan(node.get_child_at_index(index), depth + 1, shown, dialog)
+        require(node.get_child_count() == size)
 
-    dialogs = []
-    size = apps[0].get_child_count()
-    if not 0 < size <= 16:
-        return 'unavailable'
-    for index in range(size):
-        scan(apps[0].get_child_at_index(index), 0)
-    if not dialogs:
-        return 'absent'
-    if len(dialogs) != 1:
-        return 'unavailable'
-    return 'present' if dialog_has_offer(dialogs[0]) else 'unavailable'
-
+    try:
+        flags = app.get_state_set()
+        require(app.get_role() == roles.APPLICATION and flags is not None and not flags.contains(states.DEFUNCT))
+        size = app.get_child_count()
+        require(0 < size <= 16)
+        for index in range(size):
+            scan(app.get_child_at_index(index), 0)
+        require(app.get_child_count() == size and app.get_process_id() == pid)
+        if not dialogs:
+            return 'absent' if shown_window else 'tree'
+        if len(dialogs) == 1 and dialog_has_offer(dialogs[0]):
+            return 'present'
+        return 'tree'
+    except Exception:
+        return 'tree'
 
 
 def visit(package, revision, capture, stage):
@@ -2066,13 +2150,9 @@ def journey(toolbar, capture, stage):
     if toolbar.revision == 'original':
         return True
 
-    if prompt_state(toolbar) != 'absent':
-        return partial('prompt-unverified')
-    toolbar.focus('allow-origin', offered_status, site=True, allow='enabled', stage='offer')
-    require(markers() == {'offered'})
-    toolbar.key('Enter', popup_may_close=True)
-    if not wait_for(lambda: prompt_state(toolbar) == 'present', client.deadline, 8):
-        return partial('prompt-unverified')
+    refusal = confirm_permission_prompt(toolbar)
+    if refusal is not None:
+        return partial(refusal)
     stage('prompt-witnessed')
     with boundary('negative-prompt'):
         dismissed_during_prompt = 'popup' not in toolbar.live_targets()
@@ -2085,7 +2165,7 @@ def journey(toolbar, capture, stage):
         escape_owned(toolbar, 'present')
     except (BrowserFailure, OSError, subprocess.SubprocessError):
         return partial('refusal-unverified')
-    if not wait_for(lambda: prompt_state(toolbar) == 'absent', client.deadline, 6):
+    if wait_for_prompt(toolbar, 'absent', 6) != 'absent':
         return partial('refusal-unverified')
 
     current = markers()

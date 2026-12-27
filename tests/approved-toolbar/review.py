@@ -20,7 +20,8 @@ import subjects
 FILES = Path(__file__).resolve().parent
 CASES = ("reader", "full")
 LABELS = observations.FRAMES
-PARTIAL = {"prompt-unverified", "refusal-unverified", "recovery-unverified", "offer-expired"}
+PROMPT_STOP = frozenset({"prompt-unverified", *browser.PROMPT_REFUSALS})
+PARTIAL = PROMPT_STOP | {"refusal-unverified", "recovery-unverified", "offer-expired"}
 CHECKPOINTS = ("identity", "prepare", "build", "verify-package", "scope", "display",
                "window-manager", "startup", "inventory", "closed", "publish")
 CHECKPOINTS += tuple(browser.STAGES) + tuple(browser.FAILURE_STAGES)
@@ -67,6 +68,10 @@ def validate_stages(package, revision, report):
                          ["prompt-witnessed", "popup-dismissed", "reopened", "ended", "no-grant"]))
     else:
         require(tail and tail[-1] in PARTIAL)
+        if tail[-1] in PROMPT_STOP:
+            require(len(tail) == 1)
+        elif tail[-1] != "offer-expired":
+            require(tail[0] == "prompt-witnessed")
         require(tail[:-1] in ([], ["prompt-witnessed"], ["prompt-witnessed", "dismissed"],
                               ["prompt-witnessed", "popup-dismissed"],
                               ["prompt-witnessed", "popup-dismissed", "reopened"],
