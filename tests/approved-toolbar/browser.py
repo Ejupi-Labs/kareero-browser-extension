@@ -87,6 +87,10 @@ FAILURE_STAGES += ('first-worker-discovery', 'first-worker-attach', 'first-worke
                    'first-action-worker-discovery', 'first-action-worker-attach', 'first-action-call',
                    'first-action-worker-release', 'first-action-target', 'first-action-attach',
                    'first-action-frame', 'first-action-snapshot', 'first-action-status', 'first-action-enabled')
+EVAL_CLASSES = ('command', 'context', 'transport', 'timeout', 'detached', 'target-empty', 'target-address',
+                'target-kind', 'target-lost', 'exception', 'missing-api', 'invalid-context', 'no-window',
+                'result', 'value', 'oversized', 'nontrue')
+FAILURE_STAGES += tuple(f'{phase}-{kind}' for phase in ('worker-eval', 'action-eval') for kind in EVAL_CLASSES)
 
 # Only a refusal category. These fixed Chromium component identifiers
 # confer no access and do not stand in for our original worker.
@@ -301,6 +305,7 @@ class Pipe:
         self.number = 0
         self.messages = 0
         self.diagnostics = None
+        self.eval_phase = None
         os.set_blocking(reader, False)
         os.set_blocking(writer, False)
 
@@ -354,6 +359,15 @@ class Pipe:
             if absolute is not None and time.monotonic() >= deadline:
                 raise ReplyFailure('timeout')
             if 'id' in frame:
+                if self.eval_phase and self.targets.invalid:
+                    raise BrowserFailure(self.eval_phase + '-target-kind')
+                if self.eval_phase and set(frame) == {'id', 'sessionId', 'error'}:
+                    error = frame.get('error')
+                    if (type(frame.get('id')) is int and frame['id'] == self.number and frame.get('sessionId') == session
+                            and type(error) is dict and type(error.get('code')) is int and type(error.get('message')) is str):
+                        kind = 'context' if error['message'] in ('Cannot find context with specified id',
+                                'Execution context was destroyed.') else 'command'
+                        raise BrowserFailure(self.eval_phase + '-' + kind)
                 try:
                     result = read_reply(frame, self.number, session)
                 except CommandFailure:
@@ -365,6 +379,22 @@ class Pipe:
             if type(frame.get('method')) is not str or type(frame.get('params', {})) is not dict:
                 raise ReplyFailure('malformed')
             self.targets.event(frame['method'], frame.get('params', {}))
+            if self.eval_phase:
+                method, params = frame['method'], frame.get('params', {})
+                if self.targets.invalid:
+                    target = params.get('targetInfo')
+                    url = target.get('url') if type(target) is dict else None
+                    if method == 'Target.targetDestroyed' and params.get('targetId') == self.targets.blank:
+                        kind = 'target-lost'
+                    elif type(target) is dict and (type(url) is not str or not url):
+                        kind = 'target-empty'
+                    elif type(url) is str and url not in ('about:blank', self.targets.worker_url, self.targets.popup_url):
+                        kind = 'target-address'
+                    else:
+                        kind = 'target-kind'
+                    raise BrowserFailure(self.eval_phase + '-' + kind)
+                if method == 'Target.detachedFromTarget' and params.get('sessionId') == session:
+                    raise BrowserFailure(self.eval_phase + '-detached')
             if self.targets.startup_active and self.targets.invalid:
                 raise BrowserFailure(self.targets.startup_failure or 'startup-target-rejected')
 
@@ -786,9 +816,45 @@ def wait_for(predicate, deadline, span):
     return None
 
 
-def evaluate(client, session, expression):
-    reply = client.request('Runtime.evaluate', {'expression': expression, 'returnByValue': True,
-                                               'awaitPromise': True}, session=session)
+def evaluate(client, session, expression, phase=None):
+    if phase is not None:
+        require(phase in ('worker-eval', 'action-eval'))
+        client.eval_phase = phase
+    try:
+        reply = client.request('Runtime.evaluate', {'expression': expression, 'returnByValue': True,
+                                                   'awaitPromise': True}, session=session)
+    except ReplyFailure as failure:
+        if phase:
+            raise BrowserFailure(phase + ('-timeout' if failure.kind == 'timeout' else '-transport')) from None
+        raise
+    except (OSError, ValueError):
+        if phase:
+            raise BrowserFailure(phase + '-transport') from None
+        raise
+    finally:
+        if phase:
+            client.eval_phase = None
+    if phase:
+        if type(reply) is not dict:
+            raise BrowserFailure(phase + '-result')
+        if 'exceptionDetails' in reply:
+            details = reply['exceptionDetails']
+            exception = details.get('exception') if type(details) is dict else None
+            description = exception.get('description') if type(exception) is dict else None
+            classes = {
+                "TypeError: Cannot read properties of undefined (reading 'query')": 'missing-api',
+                "TypeError: Cannot read properties of undefined (reading 'openPopup')": 'missing-api',
+                'Error: Extension context invalidated.': 'invalid-context',
+                'Error: No current window': 'no-window',
+            }
+            kind = classes.get(description, 'exception') if type(description) is str else 'exception'
+            raise BrowserFailure(phase + '-' + kind)
+        if type(reply.get('result')) is not dict:
+            raise BrowserFailure(phase + '-result')
+        if 'value' not in reply['result']:
+            raise BrowserFailure(phase + '-value')
+        if len(json.dumps(reply['result']['value'], ensure_ascii=True)) > 65536:
+            raise BrowserFailure(phase + '-oversized')
     require('exceptionDetails' not in reply and type(reply.get('result')) is dict)
     result = reply['result']
     require('value' in result and len(json.dumps(result['value'], ensure_ascii=True)) <= 65536)
@@ -936,7 +1002,7 @@ class Toolbar:
               const grant = await chrome.permissions.contains({{origins:[{json.dumps(SITE + '/*')}]}});
               const permissions = await chrome.permissions.getAll();
               return [grant, tabs.map(t => [t.id, t.windowId]), permissions.origins || []];
-            }})()""")
+            }})()""", phase='worker-eval' if self.first_diagnostic else None)
         with boundary('first-worker-validation') if self.first_diagnostic else nullcontext():
             require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
                     and type(evidence[1]) is list and len(evidence[1]) == 1
@@ -956,8 +1022,12 @@ class Toolbar:
             self.targets.accepted_popup = True
             with self.worker(action=True) as session:
                 with boundary('first-action-call' if self.first_diagnostic else 'action-target'):
-                    require(evaluate(self.client, session,
-                                     '(async () => { await chrome.action.openPopup(); return true; })()') is True)
+                    result = evaluate(self.client, session,
+                                      '(async () => { await chrome.action.openPopup(); return true; })()',
+                                      phase='action-eval' if self.first_diagnostic else None)
+                    if self.first_diagnostic and result is not True:
+                        raise BrowserFailure('action-eval-nontrue')
+                    require(result is True)
             with boundary('first-action-target' if self.first_diagnostic else 'action-target'):
                 target = wait_for(lambda: self.live_targets().get('popup'), self.client.deadline, 5)
                 require(target is not None and target != previous)

@@ -487,7 +487,8 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
             if case == 'attach': toolbar.attach.side_effect = ['session', ValueError('private')]
             if case == 'frame': toolbar.frame.side_effect = ValueError('private')
             def wait(predicate, *_): return predicate()
-            label = 'first-action-worker-release' if case == 'release' else 'first-action-' + case
+            label = ('action-eval-nontrue' if case == 'call' else
+                     'first-action-worker-release' if case == 'release' else 'first-action-' + case)
             with (self.subTest(case=case), patch.object(browser, 'wait_for', side_effect=wait),
                   patch.object(browser, 'evaluate', return_value=case != 'call') as evaluate):
                 if case == 'success':
@@ -529,6 +530,56 @@ class FirstToolbarDiagnosticsTests(unittest.TestCase):
             toolbar.focus.assert_not_called()
             toolbar.wait_status.assert_called_once_with({''})
             self.assertEqual(toolbar.snapshot.call_count, int(case == 'enabled'))
+
+
+class EvaluationDiagnosticsTests(unittest.TestCase):
+    def run_frames(self, phase, frames, expected=None):
+        from unittest.mock import patch
+        gate = browser.Targets('full')
+        gate.blank = 'blank'
+        gate.accepted_popup = True
+        with patch.object(browser.os, 'set_blocking'):
+            client = browser.Pipe(5, 6, 90, gate)
+        writes = []
+        def write(_, packet):
+            writes.append(bytes(packet))
+            return len(packet)
+        with (patch.object(browser.time, 'monotonic', return_value=0), patch.object(client, 'transfer'),
+              patch.object(browser.os, 'write', side_effect=write), patch.object(client, 'message', side_effect=frames)):
+            if expected:
+                with self.assertRaisesRegex(browser.BrowserFailure, '^' + phase + '-' + expected + '$'):
+                    browser.evaluate(client, 'current', 'fixed-expression', phase=phase)
+            else:
+                self.assertIs(browser.evaluate(client, 'current', 'fixed-expression', phase=phase), True)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(browser.json.loads(writes[0][:-1]), {'id': 1, 'method': 'Runtime.evaluate',
+            'params': {'expression': 'fixed-expression', 'returnByValue': True, 'awaitPromise': True}, 'sessionId': 'current'})
+        self.assertIsNone(client.eval_phase)
+
+    def test_existing_request_path_classifies_both_evaluations(self):
+        for phase in ('worker-eval', 'action-eval'):
+            good = {'id': 1, 'sessionId': 'current', 'result': {'result': {'value': True}}}
+            cases = [
+                ([{'id': 1, 'sessionId': 'current', 'error': {'code': -1, 'message': 'Cannot find context with specified id'}}], 'context'),
+                ([{'id': 1, 'sessionId': 'current', 'error': {'code': -1, 'message': 'private'}}], 'command'),
+                ([browser.ReplyFailure('timeout')], 'timeout'), ([browser.ReplyFailure('malformed')], 'transport'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'exceptionDetails': {'exception': {'description': 'private'}}}}], 'exception'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'exceptionDetails': {'exception': {'description': 'Error: No current window'}}}}], 'no-window'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'exceptionDetails': {'exception': {'description': 'Error: Extension context invalidated.'}}}}], 'invalid-context'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'exceptionDetails': {'exception': {'description': "TypeError: Cannot read properties of undefined (reading 'query')"}}}}], 'missing-api'),
+                ([{'id': 1, 'sessionId': 'other', 'result': {'result': {'value': True}}}], 'transport'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'result': []}}], 'result'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'result': {}}}], 'value'),
+                ([{'id': 1, 'sessionId': 'current', 'result': {'result': {'value': 'x' * 65537}}}], 'oversized'),
+                ([{'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'current'}}, good], 'detached'),
+                ([{'method': 'Target.targetDestroyed', 'params': {'targetId': 'blank'}}, good], 'target-lost'),
+                ([{'method': 'Target.targetCreated', 'params': {'targetInfo': {'targetId': 'x', 'url': '', 'type': 'page'}}}, good], 'target-empty'),
+                ([{'method': 'Target.targetCreated', 'params': {'targetInfo': {'targetId': 'x', 'url': 'https://example.invalid/', 'type': 'page'}}}, good], 'target-address'),
+                ([{'method': 'Target.targetCreated', 'params': {'targetInfo': {'targetId': 'x', 'url': 'about:blank', 'type': 'service_worker'}}}, good], 'target-kind'),
+            ]
+            for frames, label in cases:
+                with self.subTest(phase=phase, label=label): self.run_frames(phase, frames, label)
+            self.run_frames(phase, [{'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'old'}}, good])
 
 
 class StartupSandboxTests(unittest.TestCase):
