@@ -868,11 +868,11 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                         method = args[3][1][1] if args[1] == 'Get' else args[1]
                     reads.append(method)
                 expected = ['GetRole']
-                if reason in ('control-active', 'control-focusable') or reason.endswith(('-children', '-close')):
+                if reason in ('control-active', 'control-focusable', 'control-link') or reason.endswith(('-children', '-close')):
                     expected.append('GetState')
-                if reason.endswith(('-children', '-close')):
+                if reason.endswith(('-children', '-close', '-link')):
                     expected.extend(['Parent', 'children'])
-                if reason.endswith('-close'):
+                if reason.endswith(('-close', '-link')):
                     expected.append('Name')
                 self.assertEqual(reads, expected)
                 self.assertEqual(reader.bus.method_calls[-1].args[0], refused)
@@ -887,6 +887,142 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             self.assertTrue(all(call.args[0][0] == app[0] for call in reader.bus.accessible.call_args_list))
             document.prove.assert_not_called()
             press.assert_not_called()
+
+    def test_testing_notice_never_becomes_a_target_and_must_survive_each_confirmation(self):
+        roles = IntEnum('Role', 'FRAME ALERT PANEL GROUPING FILLER LABEL STATIC PUSH_BUTTON DOCUMENT_WEB MENU '
+                        'LINK TOOL_BAR DIALOG MENU_ITEM')
+        states = IntEnum('State', 'SHOWING VISIBLE FOCUSED FOCUSABLE MODAL DEFUNCT ACTIVE EDITABLE PRESSED CHECKED '
+                         'EXPANDED SELECTED INVALID BUSY HAS_POPUP STALE TRUNCATED ARMED ENABLED SENSITIVE')
+        app, frame, doc, bar, extensions, menu, action, alert, group, label, close, link, other = [
+            (':1.7', '/' + part) for part in 'root frame doc bar extensions menu action alert group label close link other'.split()]
+        for case, when, reason in (
+                ('stable', 0, None), ('no-close', 1, None), ('absent', 1, None),
+                ('automation', 1, 'infobar-automation'), ('wrong-link', 1, 'infobar-control-link'),
+                ('two-links', 1, 'infobar-control-link'), ('link-child', 1, 'infobar-control-link-children'),
+                ('reuse', 1, 'repeat'), ('second-alert', 1, 'state-other-alert-visible'),
+                ('wrong-link', 2, 'infobar-changed'), ('missing', 2, 'infobar-changed'),
+                ('appeared', 2, 'state-other-alert-visible'), ('new-link', 2, 'infobar-changed'),
+                ('wrong-parent', 2, 'infobar-changed'), ('move', 2, 'infobar-changed'),
+                ('order', 2, 'infobar-changed'), ('role', 2, 'infobar-changed'),
+                ('wrapper', 2, 'infobar-changed'), ('label', 2, 'infobar-changed'),
+                ('flags', 2, 'infobar-changed'), ('hidden', 2, 'infobar-changed'),
+                ('missing', 3, 'infobar-changed'), ('transfer', 3, 'infobar-changed'),
+                ('order', 4, 'infobar-changed'),
+                ('missing', 5, 'infobar-changed'), ('wrong-link', 6, 'infobar-changed'),
+                *((flag, 2, 'infobar-changed') for flag in
+                  ('FOCUSED', 'SELECTED', 'ACTIVE', 'EDITABLE', 'ARMED', 'EXPANDED'))):
+            reader = object.__new__(native.Native)
+            reader.atspi = Mock(Role=roles, StateType=states)
+            reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
+            reader.toolbar.client.deadline = 100
+            reader.owners = Mock()
+            kinds = {frame: roles.FRAME, doc: roles.DOCUMENT_WEB, bar: roles.TOOL_BAR, extensions: roles.PUSH_BUTTON,
+                     menu: roles.DIALOG, action: roles.MENU_ITEM, alert: roles.ALERT, group: roles.PANEL,
+                     label: roles.STATIC, close: roles.PUSH_BUTTON, link: roles.LINK, other: roles.LINK}
+            parents = {alert: frame, group: alert, label: group, link: group, close: group, other: group, menu: frame}
+            names = {doc: page.TITLE, extensions: 'Extensions', menu: 'Extensions', action: 'Kareero Companion',
+                     alert: 'Infobar Container', group: 'Infobar', label: native.TESTING_NOTICE, close: 'Close',
+                     link: 'Download Chrome', other: 'Download Chrome'}
+            tree = {app: [frame], frame: [alert, doc, bar], alert: [group], group: [label, link, close],
+                    bar: [extensions], menu: [action]}
+            sample = 0
+            if case in ('appeared', 'absent'):
+                tree[frame].remove(alert)
+
+            def children(node, maximum, **kwargs):
+                nonlocal sample
+                if node == app:
+                    sample += 1
+                    if sample == 5:
+                        tree[frame].append(menu)
+                    if sample == when:
+                        if case == 'appeared':
+                            tree[frame].insert(0, alert)
+                        elif case == 'missing':
+                            tree[frame].remove(alert)
+                        elif case == 'transfer':
+                            tree[frame][0] = link
+                            kinds[link] = roles.DOCUMENT_WEB
+                        elif case == 'no-close':
+                            tree[group].remove(close)
+                        elif case == 'wrong-link':
+                            names[link] += ' '
+                        elif case == 'automation':
+                            names[label] = native.AUTOMATION_NOTICE
+                        elif case == 'two-links':
+                            tree[group].append(other)
+                        elif case == 'link-child':
+                            tree[link] = [other]
+                        elif case == 'reuse':
+                            tree[bar].append(link)
+                        elif case == 'second-alert':
+                            kinds[other] = roles.ALERT
+                            tree[frame].append(other)
+                        elif case == 'new-link':
+                            tree[group][1] = other
+                        elif case == 'wrong-parent':
+                            parents[link] = alert
+                        elif case == 'move':
+                            parents[link] = alert
+                            tree[group].remove(link)
+                            tree[alert].append(link)
+                        elif case == 'order':
+                            tree[group].reverse()
+                        elif case == 'role':
+                            kinds[label] = roles.LABEL
+                        elif case == 'wrapper':
+                            names[alert] = 'Infobar'
+                        elif case == 'label':
+                            names[label] += ' '
+                return tree.get(node, [])
+
+            def accessible(node, method, answer, params=None, *args, **kwargs):
+                if method == 'GetRole':
+                    return int(kinds[node])
+                if method == 'GetState':
+                    flags = {states.SHOWING, states.VISIBLE, states.ENABLED, states.SENSITIVE}
+                    if node == (doc if sample <= 2 else extensions if sample <= 4 else action):
+                        flags.add(states.FOCUSED)
+                    if node in (link, other, close):
+                        flags.add(states.FOCUSABLE)
+                    if sample == when and node == link:
+                        if case in states.__members__:
+                            flags.add(states[case])
+                        if case == 'flags':
+                            flags.remove(states.FOCUSABLE)
+                        if case == 'hidden':
+                            flags.remove(states.SHOWING)
+                    return [sum(1 << flag for flag in flags), 0]
+                if method == 'GetAttributeValue' and node == doc:
+                    return page.TITLE if params[1][0] == 'Title' else page.ADDRESS
+                if method == 'GetExtents' and node in (doc, extensions, action):
+                    return (1, 1, 10, 10)
+                self.assertEqual(method, 'Get')
+                self.assertIn(params[1][1], ('Parent', 'Name'))
+                return parents[node] if params[1][1] == 'Parent' else names[node]
+
+            reader.bus.accessible.side_effect = accessible
+            reader.bus.children.side_effect = children
+            with (self.subTest(case=case, when=when), patch.object(native, 'Native', return_value=reader),
+                  patch.object(native.time, 'monotonic', return_value=10), patch.object(native.time, 'sleep'),
+                  patch.object(native, 'released'), patch.object(browser, 'focused_window', return_value=1),
+                  patch.object(browser, 'desktop_command', return_value=b'') as command,
+                  patch.object(native, 'next_step', wraps=native.next_step) as step):
+                if reason:
+                    with self.assertRaises(browser.BrowserFailure) as refusal:
+                        native.invoke(reader.toolbar, Mock())
+                    marker = native.stage(when >= 5, when <= 2) + reason
+                    self.assertEqual(str(refusal.exception), marker)
+                    self.assertIn(marker, review.CHECKPOINTS)
+                    self.assertEqual(sample, when)
+                else:
+                    native.invoke(reader.toolbar, Mock())
+                    self.assertEqual(sample, 6)
+                keys = ['alt+shift+t', 'Return', 'Return']
+                self.assertEqual([call.args[0][-1] for call in command.call_args_list],
+                                 keys[:(when - 1) // 2] if reason else keys)
+                for call in step.call_args_list:
+                    self.assertTrue(all(row['identity'] in (doc, extensions, action) for row in call.args[0]))
 
     def test_no_native_input_after_competing_or_exhausted_sample(self):
         toolbar = Mock()

@@ -1,4 +1,5 @@
 """Read the native Chrome toolbar before issuing any gesture in the private display."""
+from collections import namedtuple
 import ctypes
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ TESTING_NOTICE = ('Chrome for Testing v159.0.8154.112 is only for automated test
                   'For regular browsing, use a standard version of Chrome that updates automatically.')
 INFOBARS = ('Infobar Container', 'Infobar')
 AUTOMATION_NOTICE = 'Chrome is being controlled by automated test software'
+Notice = namedtuple('Notice', 'path alert name flags nodes')
 
 
 def stage(menu, initial=False):
@@ -150,13 +152,16 @@ class Native:
                     reason = 'bus'
                 raise browser.BrowserFailure(prefix + reason) from None
 
-    def _infobar(self, alert, path, flags, seen, window):
-        """Classify a refused wrapper. Nothing here can authorize a toolbar action."""
+    def _infobar(self, alert, path, wrapper, flags, seen, window):
+        """Return the ordered native evidence or a closed refusal. Never produce a toolbar row."""
         bus, states, roles = self.bus, self.atspi.StateType, self.atspi.Role
         checked = browser.sample_require
         pending = [(alert, path[-1], 1)]
-        known = {alert}
-        message, close = None, False
+        wrapper_flags = tuple(flags)
+        ceiling = min(480, len(seen) + 12)
+        seen[alert] = None
+        evidence = []
+        message, close, download = None, False, False
 
         def prop(node, field, kind):
             return bus.accessible(node, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, field)),
@@ -175,14 +180,15 @@ class Native:
                         kind = 'label'
                     elif role == roles.PUSH_BUTTON:
                         kind = 'close'
+                    elif role == roles.LINK:
+                        kind = 'link'
                     else:
-                        return {roles.ALERT: 'control-alert', roles.IMAGE: 'control-image',
-                                roles.LINK: 'control-link'}.get(role, 'control-other')
+                        return {roles.ALERT: 'control-alert', roles.IMAGE: 'control-image'}.get(role, 'control-other')
                     flags = bus.accessible(node, 'GetState', '(au)', reason='state-read')
                     checked(type(flags) is list and len(flags) == 2 and
                             all(type(word) is int and 0 <= word < 2**32 for word in flags), 'structure')
                 else:
-                    kind = 'group'
+                    role, kind = int(roles.ALERT), 'group'
 
                 def has(flag):
                     return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
@@ -193,25 +199,30 @@ class Native:
                        states.ACTIVE, states.PRESSED, states.CHECKED, states.EXPANDED, states.SELECTED,
                        states.HAS_POPUP, states.ARMED)):
                     return 'control-active'
-                if kind != 'close' and has(states.FOCUSABLE):
+                if kind not in ('close', 'link') and has(states.FOCUSABLE):
                     return 'control-focusable'
                 checked(prop(node, 'Parent', '(so)') == owner, 'parent')
-                room = min(12, 480 - len(seen)) - len(known)
+                room = ceiling - len(seen)
                 children = bus.children(node, room, app=self.app)
                 checked(len(children) <= room and (not children or (level < 4 and len(path) + level <= 24)), 'tree-limit')
                 if kind != 'group' and children:
+                    if kind == 'link':
+                        return 'control-link-children'
                     return 'control-label-children' if kind == 'label' else 'control-button-children'
                 for child in children:
                     browser.require_native_child(child, self.app)
-                    checked(child not in known and child not in seen, 'parent')
-                    known.add(child)
+                    checked(child not in seen, 'parent')
+                    seen[child] = None
                     pending.append((child, node, level + 1))
-                if node == alert:
-                    continue
-                name = prop(node, 'Name', 's')
+                name = wrapper if node == alert else prop(node, 'Name', 's')
                 checked(type(name) is str, 'structure')
+                evidence.append((node, owner, role, name, tuple(flags), tuple(children)))
                 if kind == 'group':
                     checked(not name or name in INFOBARS, 'text')
+                elif kind == 'link':
+                    if download or name != 'Download Chrome':
+                        return 'control-link'
+                    download = True
                 elif kind == 'close':
                     if close:
                         return 'control-duplicate-close'
@@ -228,7 +239,9 @@ class Native:
             sample = SimpleNamespace(client=bus, environment=self.toolbar.environment, pid=self.toolbar.pid)
             checked(browser.focused_window(sample) == window, 'parent')
             checked(time.monotonic() < bus.deadline, 'deadline')
-            return message or 'missing'
+            if message != 'testing' or not download:
+                return message or 'missing'
+            return Notice(path, alert, wrapper, wrapper_flags, tuple(evidence))
         except browser.PromptSampleFailure as error:
             reason = error.args[0] if error.args else None
             if reason == 'deadline':
@@ -253,18 +266,26 @@ class Native:
         state = self.atspi.StateType
         rows, dialogs, documents = [], set(), []
         seen, parents = {}, {}
+        first = initial and not confirming and not hasattr(self, '_notice')
+        expected = getattr(self, '_notice', None)
+        protected = {node[0] for node in expected.nodes} if expected else set()
+        notice = None
         with browser.boundary(prefix + 'window'):
             window = browser.focused_window(self.toolbar)
 
         def visit(item, path, toolbar=False, bubble=False):
+            nonlocal notice
             browser.require_native_child(item, self.app)
-            guard(prefix, item not in path, 'repeat')
+            guard(prefix, item not in path and (item not in seen or seen[item] is not None), 'repeat')
             guard(prefix, len(path) <= 24 and len(seen) < 480, 'tree')
             roles = self.atspi.Role
             observed = roles(bus.accessible(item, 'GetRole', '(u)'))
             role = next((name for name in (*TRAVERSAL, 'DOCUMENT_WEB', 'TOOL_BAR', 'MENU', 'DIALOG',
                                           'INVALID', 'UNKNOWN', 'ALERT', 'FRAME', 'WINDOW')
                          if observed == getattr(roles, name, None)), 'OTHER')
+            # A former notice node must never be treated as a document or key target.
+            if item in protected:
+                guard(prefix, item == expected.alert and role == 'ALERT', 'infobar-changed')
             flags = bus.accessible(item, 'GetState', '(au)', reason='state-read')
             context = 'menu' if bubble else 'toolbar' if toolbar else 'root' if len(path) == 1 else 'other'
             reason = 'state-' + context + '-'
@@ -278,9 +299,11 @@ class Native:
             if role in ('INVALID', 'UNKNOWN', 'ALERT'):
                 visibility = ('visible' if has(state.SHOWING) and has(state.VISIBLE)
                               else 'hidden-focus' if has(state.FOCUSED) else 'hidden')
-                if (initial and not confirming and not menu and context == 'other' and item not in seen
+                if ((first or expected is not None) and notice is None and context == 'other' and item not in seen
                         and role == 'ALERT' and visibility == 'visible'):
-                    # The initial observation still ends here, even on an exact match.
+                    if not first:
+                        guard(prefix, path == expected.path and item == expected.alert and tuple(flags) == expected.flags,
+                              'infobar-changed')
                     if has(state.FOCUSED):
                         raise browser.BrowserFailure('native-initial-alert-focused')
                     if has(state.MODAL):
@@ -293,12 +316,17 @@ class Native:
                     except browser.PromptSampleFailure as error:
                         if error.args == ('deadline',):
                             raise
+                        guard(prefix, first, 'infobar-changed')
                         raise browser.BrowserFailure('native-initial-alert-read-failed') from None
+                    guard(prefix, first or (type(name) is str and name == expected.name), 'infobar-changed')
                     if type(name) is not str:
                         raise browser.BrowserFailure('native-initial-alert-read-failed')
                     if name in INFOBARS:
-                        reason = self._infobar(item, path, flags, seen, window)
-                        raise browser.BrowserFailure('native-initial-infobar-' + reason)
+                        notice = self._infobar(item, path, name, flags, seen, window)
+                        guard(prefix, first or notice == expected, 'infobar-changed')
+                        if isinstance(notice, str):
+                            raise browser.BrowserFailure('native-initial-infobar-' + notice)
+                        return
                     result = 'match' if name == TESTING_NOTICE else 'different' if name else 'empty'
                     raise browser.BrowserFailure('native-initial-alert-' + result)
                 guard(prefix, False, reason + role.lower() + '-' + visibility)
@@ -349,6 +377,7 @@ class Native:
 
         for root in bus.children(self.app, 16, app=self.app):
             visit(root, (self.app,))
+        guard(prefix, first or notice == expected, 'infobar-changed')
         for dialog in dialogs:
             canonical = bus.accessible(dialog, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, 'Parent')),
                                        browser.PROPERTIES, inner='(so)')
@@ -367,6 +396,8 @@ class Native:
                 (focused['identity'] == documents[0] and focused['name'] == TITLE) or
                 (focused['toolbar'] and focused['role'] in ('ENTRY', 'TEXT', 'COMBO_BOX')
                  and focused['name'] == 'Address and search bar')), focus_reason(focused))
+            if first:
+                self._notice = notice
             return 'toolbar', focused, window
         step, row = next_step(rows, menu)
         return step, row, window

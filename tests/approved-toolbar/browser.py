@@ -103,7 +103,7 @@ NATIVE_STATE_FAILURES = tuple(
 NATIVE_REASONS = ('bus', 'deadline', 'window', 'tree', 'state', *NATIVE_STATE_FAILURES, 'hidden', 'repeat', 'dialog',
                   'document-count', 'title', 'uri', 'extent', 'focus-count', 'menu-identity',
                   'title-read', 'uri-read', 'extent-read', 'state-read',
-                  'action-identity', 'revisited', 'exhausted', 'changed',
+                  'action-identity', 'revisited', 'exhausted', 'changed', 'infobar-changed',
                   *('focus-' + role.lower().replace('_', '-') for role in NATIVE_ROLES))
 FAILURE_STAGES += tuple(f'native-{phase}-{reason}' for phase in ('initial', 'traverse', 'menu')
                         for reason in NATIVE_REASONS)
@@ -113,7 +113,7 @@ FAILURE_STAGES += tuple('native-initial-infobar-' + reason for reason in
                         ('testing', 'automation', 'missing', 'text', 'control', 'ownership', 'bounds', 'unreadable'))
 FAILURE_STAGES += tuple('native-initial-infobar-control-' + reason for reason in
                         ('alert', 'image', 'link', 'other', 'active', 'focusable', 'label-children',
-                         'button-children', 'duplicate-close', 'different-close'))
+                         'button-children', 'duplicate-close', 'different-close', 'link-children'))
 
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
