@@ -54,11 +54,12 @@ READ = r"""(() => {
       [...el.getClientRects()].every(r=>r.bottom<=edge)) &&
     [root,d.body,surface,last.parentElement,last].every(el=>
       ['::before','::after'].every(p=>getComputedStyle(el,p).content==='none'));
+  const viewportChecks = [view.scale===1,view.width===innerWidth,
+    view.offsetLeft===0 && view.offsetTop===0 && view.pageLeft===0 && view.pageTop===0,
+    root.clientWidth===innerWidth,root.clientHeight===innerHeight,
+    root.scrollTop===0 && root.scrollLeft===0 && d.body.scrollTop===0 && d.body.scrollLeft===0];
   const viewport = {height:view.height,scrollHeight:root.scrollHeight,bottom,
-    padding:getComputedStyle(surface).paddingBottom,empty,
-    clear:view.scale===1 && view.width===innerWidth && !view.offsetLeft && !view.offsetTop &&
-      !view.pageLeft && !view.pageTop && root.clientWidth===innerWidth && root.clientHeight===innerHeight &&
-      !root.scrollTop && !root.scrollLeft && !d.body.scrollTop && !d.body.scrollLeft};
+    padding:getComputedStyle(surface).paddingBottom,empty,clear:viewportChecks.every(Boolean)};
   const fits = [root.scrollWidth===innerWidth,root.scrollHeight===innerHeight ||
     (devicePixelRatio===1.5 && root.scrollHeight===innerHeight+1),!scrollX,!scrollY,
     surface.clientWidth===352,getComputedStyle(root).fontSize==='15px'];
@@ -72,7 +73,7 @@ READ = r"""(() => {
     !d.querySelector('iframe,input,textarea,select,dialog,a,[contenteditable]') &&
     d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
       nodes.map(el=>el.textContent).filter(Boolean).join('\n');
-  return {ready,focused,fits,viewport,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+  return {ready,focused,fits,viewport,viewportChecks,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
     size:[innerWidth,innerHeight],measured,ring:[a.matches(':focus-visible'),s.outlineStyle==='solid',
       s.outlineWidth==='3px',s.outlineOffset==='2px',s.outlineColor],
     controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
@@ -126,7 +127,11 @@ def check_controls(actual, busy):
                   for row, want in zip(actual, required)), reason)
 
 
-def viewport_edge(data, scale):
+VIEWPORT_CHECKS = ('popup-visual-scale', 'popup-visual-width', 'popup-visual-offset',
+                   'popup-client-width', 'popup-client-height', 'popup-document-scroll')
+
+
+def viewport_edge(data, scale, *, diagnostic=False):
     # Compare independently reported CSS geometry before binding it to the PNG.
     view = data['viewport']
     require(type(view) is dict and set(view) == {'height','scrollHeight','bottom','padding','empty','clear'})
@@ -138,16 +143,18 @@ def viewport_edge(data, scale):
           and math.floor(visual+.5) == height, 'popup-viewport-rounding')
     check(view['empty'] is True and view['padding'] == '18px'
           and math.floor(bottom*64+.5) == data['boxes'][-1][0][3]+18*64, 'popup-padding')
+    overflow = 'popup-content-edge' if diagnostic else 'popup-overflow'
     edge = math.floor(visual*scale+.5)
     if root == height:
-        check(math.floor(bottom*scale+.5) <= edge, 'popup-overflow')
+        check(math.floor(bottom*scale+.5) <= edge, overflow)
         return edge
-    check(visual != height and math.floor(bottom+.5) == root, 'popup-viewport-rounding')
-    check(0 < (bottom-visual)*scale < 1 and math.floor(bottom*scale+.5) == edge, 'popup-overflow')
+    check(visual != height and math.floor(bottom+.5) == root,
+          'popup-root-rounding' if diagnostic else 'popup-viewport-rounding')
+    check(0 < (bottom-visual)*scale < 1 and math.floor(bottom*scale+.5) == edge, overflow)
     return edge
 
 
-def layout(data, revision, appearance, label, owner):
+def layout(data, revision, appearance, label, owner, *, diagnostic=False):
     require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport'})
     width, height = data['size']
     check(type(width) is int and width == 352, 'popup-viewport-width')
@@ -181,10 +188,10 @@ def layout(data, revision, appearance, label, owner):
             check(left <= x < r <= right and top <= y < b <= bottom, 'popup-line-bounds')
             check(end <= y, 'popup-line-order')
             end = b
-    viewport_edge(data, SCALE[appearance])
+    viewport_edge(data, SCALE[appearance], diagnostic=diagnostic)
 
 
-def inspect(raw, revision, appearance, label, owner):
+def inspect(raw, revision, appearance, label, owner, *, diagnostic=False):
     rows, busy = expected(revision, label)
     with browser.boundary('popup-theme'):
         require(raw['dark'] is (appearance == 'dark'))
@@ -198,6 +205,11 @@ def inspect(raw, revision, appearance, label, owner):
         require(type(raw['fits']) is list and len(raw['fits']) == len(browser.ROOT_FIT))
         for value, reason in zip(raw['fits'], browser.ROOT_FIT):
             check(value is True, reason)
+        if diagnostic:
+            checks = raw['viewportChecks']
+            require(label == 'initial' and type(checks) is list and len(checks) == len(VIEWPORT_CHECKS))
+            for value, reason in zip(checks, VIEWPORT_CHECKS):
+                check(value is True, reason)
     require(raw['ready'] is True)
     require(type(raw['epoch']) in (int,float) and math.isfinite(raw['epoch']) and raw['epoch'] > 0)
     check_controls(raw['controls'], busy)
@@ -220,7 +232,7 @@ def inspect(raw, revision, appearance, label, owner):
               'contrast': ratios,
               'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner), 'viewport': raw['viewport']}
     with browser.boundary('popup-geometry'):
-        layout(result, revision, appearance, label, owner)
+        layout(result, revision, appearance, label, owner, diagnostic=diagnostic)
     return result
 
 
@@ -229,13 +241,14 @@ def capture_size(actual, size, scale):
     check(abs(actual[1]-size[1]*scale) < 1, 'popup-capture-height')
 
 
-def verify_pixels(png, data, appearance):
+def verify_pixels(png, data, appearance, *, diagnostic=False):
     scale = SCALE[appearance]
     width, height = struct.unpack_from('>II', png, 16)
     capture_size((width,height), data['size'], scale)
-    edge = viewport_edge(data, scale)
-    check(math.floor(data['viewport']['bottom']*scale+.5) <= height, 'popup-overflow')
-    check(height == edge, 'popup-capture-height')
+    edge = viewport_edge(data, scale, diagnostic=diagnostic)
+    check(math.floor(data['viewport']['bottom']*scale+.5) <= height,
+          'popup-content-edge' if diagnostic else 'popup-overflow')
+    check(height == edge, 'popup-capture-edge' if diagnostic else 'popup-capture-height')
     safe = pixels.sanitize(png, width, height)
     with Image.open(BytesIO(safe)) as image:
         for index, (box, lines) in enumerate(data['boxes']):
@@ -345,7 +358,92 @@ def clear_center(bounds):
         require(not (left <= 960 < right and top <= 675 < bottom))
 
 
-def observe_screen(png):
+def _text_patches(image, data, appearance):
+    # The first measured text line of the heading, Open and End. Never
+    # choose a different region in response to what is on the desktop.
+    with browser.boundary('screen-patch-geometry'):
+        scale = SCALE[appearance]
+        width, height = image.size
+        require(data['size'][0] == 352 and width == 352 * scale and 200 <= data['size'][1] <= 600
+                and abs(height-data['size'][1]*scale) < 1 and len(data['boxes']) == 8)
+        patches = []
+        previous = 8
+        for index in (0, 2, 4):
+            box, lines = data['boxes'][index]
+            require(type(lines) is list and 1 <= len(lines) <= 6)
+            line = lines[0]
+            require(all(type(row) is list and len(row) == 4 and all(type(n) is int for n in row)
+                        for row in (box, line)))
+            require(box[0] <= line[0] < line[2] <= box[2] and box[1] <= line[1] < line[3] <= box[3])
+            x, y, right, bottom = (round(n*scale/64) for n in line)
+            require(8 <= x < right <= width-8 and previous <= y < bottom <= height-8
+                    and 16 <= right-x <= 504 and 8 <= bottom-y <= 64)
+            previous = bottom
+            patch = image.crop((x, y, right, bottom))
+            require(any(high-low >= 72 for low, high in patch.getextrema()))
+            patches.append((x, y, patch))
+        return patches
+
+
+def _patch_matches(patch, raw, width, budget):
+    # Scan one row with the most ink transitions, verify every remaining
+    # byte at each possible placement. Share the work limit across patches.
+    stride = patch.width*3
+    data = patch.tobytes()
+    rows = [data[i:i+stride] for i in range(0, len(data), stride)]
+    sample = max(range(len(rows)), key=lambda i: sum(a != b for a, b in zip(rows[i], rows[i][3:])))
+    offset = 0
+    matches = []
+    while True:
+        check(budget > 0, 'screen-patch-limit')
+        budget -= 1
+        at = raw.find(rows[sample], offset)
+        if at < 0:
+            return matches, budget
+        offset = at+1
+        if at % 3:
+            continue
+        y, x = divmod(at//3, width)
+        y -= sample
+        if x+patch.width > width or y < 0 or (y+patch.height)*width*3 > len(raw):
+            continue
+        if all(raw.startswith(row, ((y+i)*width+x)*3) for i, row in enumerate(rows)):
+            matches.append((x, y))
+            if len(matches) == 2:
+                return matches, budget
+
+
+def _refuse_missing_row(image, screen, data, appearance):
+    check(image.mode == screen.mode == 'RGB' and image.width <= screen.width <= 1920
+          and image.height <= screen.height <= 1350, 'screen-patch-geometry')
+    patches = _text_patches(image, data, appearance)
+    raw = screen.tobytes()
+    budget = 4096
+    origins = []
+    for left, top, patch in patches:
+        matches, budget = _patch_matches(patch, raw, screen.width, budget)
+        origins.append([(x-left, y-top) for x, y in matches])
+    check(all(origins), 'screen-patch-absent')
+    check(all(len(found) == 1 for found in origins), 'screen-patch-ambiguous')
+    x, y = origins[0][0]
+    check(origins[0] == origins[1] == origins[2] and 0 <= x <= screen.width-image.width
+          and 0 <= y <= screen.height-image.height, 'screen-patch-inconsistent')
+    area = screen.crop((x, y, x+image.width, y+image.height))
+    difference = ImageChops.difference(image, area)
+    check(difference.getbbox(), 'screen-patch-equal')
+    interior = difference.crop((8, 8, image.width-8, image.height-8))
+    check(interior.getbbox(), 'screen-patch-perimeter')
+    raise browser.BrowserFailure('screen-patch-interior')
+
+
+def observe_screen(png, data=None, appearance=None):
     # Only an in-memory comparison inside the isolated display. No desktop output.
     with Image.open(BytesIO(png)) as image, private_screen() as screen:
-        clear_center(foreground(image.convert('RGB'), screen.convert('RGB')))
+        action, desktop = image.convert('RGB'), screen.convert('RGB')
+        try:
+            bounds = foreground(action, desktop)
+        except browser.BrowserFailure as failure:
+            if str(failure) == 'screen-no-row' and data is not None:
+                _refuse_missing_row(action, desktop, data, appearance)
+            raise
+        clear_center(bounds)

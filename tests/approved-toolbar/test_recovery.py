@@ -1,4 +1,5 @@
 """Inert controls for the read-only evidence and the held synthetic greeting."""
+import base64
 import copy
 from io import BytesIO
 import json
@@ -389,6 +390,91 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(browser.BrowserFailure):
             visit.press('Enter',OPEN)
         visit.display.press.assert_not_called()
+
+
+class InitialObservationTests(unittest.TestCase):
+    def observe(self, revision, appearance, owner, reason, *, screen_failure=None, held=False):
+        toolbar = Mock(revision=revision, popup_id='popup', frame_id='frame', popup_session='action')
+        toolbar.live_targets.return_value = {'worker':1,'blank':2}
+        visit = recovery.Visit(toolbar,appearance,Mock())
+        visit.step = visit.inventory = visit.guard = Mock()
+        visit.await_state = Mock(side_effect=lambda label: setattr(visit,'label',label))
+        visit.capture, visit.press = Mock(), Mock()
+        toolbar.frame.return_value = 'frame'
+        data = display('initial',revision)
+        data.update(focus=owner,ring=bool(owner))
+        raw = {'epoch':1,'active':owner}
+        scale = frames.SCALE[appearance]
+        dimensions = tuple(round(n*scale) for n in data['size'])
+        header = bytes(16)+struct.pack('>II',*dimensions)
+        toolbar.client.request.return_value = {'data':base64.b64encode(header).decode()}
+        keys = Mock()
+        if held:
+            keys.verify.side_effect = [None,browser.BrowserFailure('screen-pointer')]
+        with patch.object(keyboard,'Display',return_value=keys), \
+                patch.object(keyboard,'attach',return_value='listener'), \
+                patch.object(keyboard,'confirm') as confirm, patch.object(recovery,'witness'), \
+                patch.object(browser,'focused_window',return_value='window'), \
+                patch.object(browser,'evaluate',return_value=raw), \
+                patch.object(browser,'checked_screenshot',return_value=header), \
+                patch.object(frames,'inspect',return_value=data) as inspected, \
+                patch.object(frames,'verify_pixels',return_value=b'png') as pixels, \
+                patch.object(frames,'observe_screen',side_effect=screen_failure) as screen, \
+                self.assertRaisesRegex(browser.BrowserFailure,'^'+reason+'$'):
+            visit.probe()
+        keys.close.assert_called_once_with()
+        toolbar.open.assert_called_once_with()
+        keys.press.assert_not_called()
+        visit.press.assert_not_called()
+        visit.capture.assert_not_called()
+        self.assertEqual((visit.records,visit.keys,visit.native,visit.observed),({},[],set(),{}))
+        if owner == STOP:
+            toolbar.client.request.assert_not_called()
+            return
+        toolbar.client.request.assert_called_once_with('Page.captureScreenshot',
+            {'format':'png','fromSurface':False,'captureBeyondViewport':False},session='action')
+        self.assertEqual(keys.verify.call_count,2)
+        keys.verify.assert_called_with([],False)
+        confirm.assert_called_with(toolbar,'listener',[])
+        inspected.assert_called_with(raw,revision,appearance,'initial',owner,diagnostic=True)
+        pixels.assert_called_once_with(header,data,appearance,diagnostic=True)
+        screen.assert_called_once_with(b'png',data,appearance)
+
+    def test_exact_foreground_still_refuses_at_actual_focus(self):
+        for revision in ('original','changed'):
+            for appearance in frames.SCALE:
+                for owner in ('',OPEN):
+                    self.observe(revision,appearance,owner,'screen-initial-verified')
+
+    def test_no_retry_or_input_on_uncertain_pixels_or_changed_pointer(self):
+        self.observe('original','light',STOP,'first-action-status')
+        self.observe('changed','dark',OPEN,'screen-pointer',held=True)
+        reason = 'screen-patch-inconsistent'
+        self.observe('original','light','',reason,screen_failure=browser.BrowserFailure(reason))
+
+    def test_only_the_empty_refusal_can_leave_the_display(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            proof = {'native':None,'revision':'changed','appearance':'light','complete':False,
+                     'stages':['browser-ready'],'frames':{},'keys':[],'confirmedUs':None,
+                     'failure':'screen-initial-verified'}
+            def read(item, limit):
+                value = item.read_bytes()
+                self.assertLessEqual(len(value),limit)
+                return value
+            def output(value):
+                (folder/'visit.json').write_text(json.dumps(value))
+                (folder/'status').write_text((value['failure'] or 'retired')+'\n')
+                return recovery.visit_output(folder,'light','changed',read)
+            self.assertEqual(output(proof),(proof,{}))
+            for invalid in (report(), {**proof,'stages':[]}, {**proof,'failure':'native-live'},
+                            {**proof,'native':{}}, {**proof,'failure':'unknown'},
+                            {**proof,'keys':[['Tab','',OPEN,1,2]]}, {**proof,'offset':23}):
+                with self.assertRaises(browser.BrowserFailure):
+                    output(invalid)
+            (folder/'initial.png').write_bytes(b'forbidden')
+            with self.assertRaises(browser.BrowserFailure):
+                output(proof)
 
 
 class GreetingTests(unittest.TestCase):

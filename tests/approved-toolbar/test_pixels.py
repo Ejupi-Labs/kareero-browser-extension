@@ -2,8 +2,11 @@
 import io
 import struct
 import unittest
+from unittest.mock import patch
 import zlib
 from PIL import Image, PngImagePlugin
+import browser
+import frames
 import pixels
 
 
@@ -59,6 +62,137 @@ class PixelTests(unittest.TestCase):
         for data in (animation, bytes(damaged), out.getvalue()):
             with self.subTest(length=len(data)), self.assertRaises(ValueError):
                 pixels.sanitize(data, 180, 80)
+
+
+def initial():
+    rows, busy = frames.expected('changed', 'initial')
+    measured = []
+    for (tag, key, text), top in zip(rows, (12, 46, 80, 134, 144, 200, 239, 317.5)):
+        height = 44 if tag == 'button' else 24 if text else 0
+        box = [int(n*64) for n in (18, top, 334, top+height)]
+        lines = [[int(n*64) for n in (40, top+4, 176, top+20)]] if text else []
+        measured.append([tag, key, text, box, lines, True, 'rgb(0, 0, 0)', 'rgb(255, 255, 255)', True, True])
+    return {'ready': True, 'focused': True, 'hover': False, 'active': '', 'epoch': 1,
+            'fits': [True]*6, 'scale': 1.5, 'dark': True, 'size': [352, 379],
+            'viewportChecks': [True]*6, 'controls': frames.controls(busy), 'measured': measured,
+            'viewport': {'height': 569/1.5, 'scrollHeight': 380, 'bottom': 379.5,
+                         'padding': '18px', 'empty': True, 'clear': True}}
+
+
+def first_view(raw):
+    return frames.inspect(raw, 'changed', 'dark', 'initial', '', diagnostic=True)
+
+
+class FirstViewTests(unittest.TestCase):
+    def test_exact_viewport_checks_are_live_only(self):
+        raw = initial()
+        self.assertNotIn('viewportChecks', first_view(raw))
+        for index, name in enumerate(('visual-scale', 'visual-width', 'visual-offset',
+                                      'client-width', 'client-height', 'document-scroll')):
+            for value in (False, 1):
+                bad = initial()
+                bad['viewportChecks'][index] = value
+                bad['viewport']['clear'] = False
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(
+                        browser.BrowserFailure, '^popup-'+name+'$'):
+                    first_view(bad)
+        for checks in ([True]*5, [True]*7, None):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^popup-geometry$'):
+                first_view(dict(raw, viewportChecks=checks))
+
+    def test_root_content_and_capture_edges_are_separate(self):
+        for bottom, reason in ((379.484375, 'root-rounding'), (379.671875, 'content-edge')):
+            bad = initial()
+            bad['viewport']['bottom'] = bottom
+            bad['measured'][-1][3][3] = int((bottom-18)*64)
+            with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
+                first_view(bad)
+        data = first_view(initial())
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-content-edge$'):
+            frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 568), data, 'dark', diagnostic=True)
+        data['viewport'].update(height=568/1.5, bottom=378.5, scrollHeight=379)
+        data['boxes'][-1][0][3] = int(360.5*64)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-capture-edge$'):
+            frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 569), data, 'dark', diagnostic=True)
+
+
+class PatchTests(unittest.TestCase):
+    def setUp(self):
+        self.data = first_view(initial())
+        self.action = Image.new('RGB', (528, 569), 'white')
+        self.patches = []
+        for i in (0, 2, 4):
+            box = tuple(round(n*1.5/64) for n in self.data['boxes'][i][1][0])
+            self.patches.append(box)
+            for x in range(10, 96):
+                self.action.putpixel((box[0]+x, box[1]+6), (x, i, 63))
+        # One distinctive scanline outside the selected text.
+        for x in range(256):
+            self.action.putpixel((x+10, 440), (x, 0, 0))
+        self.desktop = Image.new('RGB', (1152, 640), 'black')
+        self.desktop.paste(self.action, (20, 30))
+
+    def refusal(self, reason):
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-'+reason+'$'):
+            frames._refuse_missing_row(self.action, self.desktop, self.data, 'dark')
+
+    def test_light_scale_uses_the_same_three_owners(self):
+        raw = initial()
+        raw.update(scale=1, dark=False, size=[352, 380])
+        raw['viewport']['height'] = 380
+        data = frames.inspect(raw, 'original', 'light', 'initial', '', diagnostic=True)
+        action = Image.new('RGB', (352, 380), 'white')
+        for index in (0, 2, 4):
+            line = data['boxes'][index][1][0]
+            action.putpixel((line[0]//64+12, line[1]//64+6), (0, index, 0))
+        desktop = Image.new('RGB', (480, 480), 'black')
+        desktop.paste(action, (31, 48))
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-equal$'):
+            frames._refuse_missing_row(action, desktop, data, 'light')
+
+    def test_equality_and_single_pixel_differences_never_authorize(self):
+        self.refusal('equal')
+        self.desktop.putpixel((27, 38), (255, 255, 254))
+        self.refusal('perimeter')
+        self.desktop.putpixel((28, 38), (255, 255, 254))
+        self.refusal('interior')
+
+    def test_each_of_three_patches_must_be_unique_and_agree(self):
+        for box in self.patches:
+            with self.subTest(box=box):
+                self.desktop.paste(self.action, (20, 30))
+                self.desktop.paste(self.action.crop(box), (620, 30))
+                self.refusal('ambiguous')
+                self.desktop.putpixel((20+box[0], 30+box[1]), (255, 255, 254))
+                self.refusal('inconsistent')
+                self.desktop.paste('black', (620, 30, 1152, 640))
+                self.refusal('absent')
+
+    def test_missing_paint_bad_bounds_or_excessive_search_refuse(self):
+        self.action.paste('white', self.patches[0])
+        self.refusal('geometry')
+        self.data['boxes'][0][1][0][0] = -1
+        self.refusal('geometry')
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-limit$'):
+            frames._patch_matches(Image.new('RGB', (20, 8)), bytes(3000), 100, 3)
+
+    def test_only_absent_row_uses_same_capture(self):
+        encoded = io.BytesIO()
+        self.action.save(encoded, 'PNG')
+        self.desktop.putpixel((30, 470), (0, 0, 1))
+        with patch.object(frames, 'private_screen', side_effect=self.desktop.copy) as grab:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-interior$'):
+                frames.observe_screen(encoded.getvalue(), self.data, 'dark')
+            grab.assert_called_once_with()
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-no-row$'):
+                frames.observe_screen(encoded.getvalue())
+        self.desktop.paste(self.action, (20, 30))
+        self.desktop.paste(self.action, (600, 30))
+        with patch.object(frames, 'private_screen', side_effect=self.desktop.copy), \
+                patch.object(frames, '_refuse_missing_row') as diagnostic:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-duplicate$'):
+                frames.observe_screen(encoded.getvalue(), self.data, 'dark')
+            diagnostic.assert_not_called()
 
 
 if __name__ == '__main__':
