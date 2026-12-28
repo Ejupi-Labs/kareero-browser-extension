@@ -91,13 +91,34 @@ def prepare_accessibility():
     return verified
 
 
-def register():
+def register(receipt=False):
     directory = ROOT / "profile" / "NativeMessagingHosts"
     directory.mkdir(mode=0o700)
     spec = {"name": HOST, "description": "Approved site decision",
             "path": "/visit/native/site_offer.py", "type": "stdio", "allowed_origins": [EXTENSION]}
+    if receipt:
+        spec.update(description="Unexpected native entry", path="/visit/native/entry_only.py")
+        executable = Path(spec["path"])
+        require(executable.is_file() and not executable.is_symlink() and os.access(executable, os.X_OK)
+                and executable.read_bytes() == (ROOT / "check/entry_only.py").read_bytes()
+                and executable.stat().st_uid == 0 and not executable.stat().st_mode & 0o222)
     with (directory / (HOST + ".json")).open("x", encoding="ascii") as output:
         json.dump(spec, output, separators=(",", ":"))
+    return directory / (HOST + ".json"), json.dumps(spec, separators=(",", ":")).encode("ascii")
+
+
+def verify_tripwire(registration):
+    directory = ROOT / 'profile' / 'NativeMessagingHosts'
+    require(directory.resolve(strict=True) == directory and list(directory.iterdir()) == [registration])
+    require(registration.name == 'com.ejupilabs.kareero.browser_session.json' and
+            registration.is_file() and not registration.is_symlink() and registration.stat().st_nlink == 1
+            and 0 < registration.stat().st_size <= 512)
+    data = registration.read_bytes()
+    require(json.loads(data, object_pairs_hook=browser.unique_keys) == {
+        'name': 'com.ejupilabs.kareero.browser_session', 'description': 'Unexpected native entry',
+        'path': '/visit/native/entry_only.py', 'type': 'stdio',
+        'allowed_origins': ['chrome-extension://ecmebohahpppjkdmbelpjhgjajogncjk/']})
+    return data
 
 
 def run(package, revision):
@@ -106,8 +127,13 @@ def run(package, revision):
     require([line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"])
     require({item.name for item in RESULT.iterdir()} == {"status"})
     verified = prepare_accessibility()
-    register()
-    capture = Capture(package, revision, RESULT)
+    receipt = package == "receipt"
+    if receipt:
+        registration, expected = register(True)
+        require(verify_tripwire(registration) == expected)
+    else:
+        register()
+    capture = Capture("full" if receipt else package, revision, RESULT)
     stages = []
 
     def step(name):
@@ -116,7 +142,14 @@ def run(package, revision):
         (RESULT / "status").write_text(name + "\n", encoding="ascii")
 
     try:
-        done = browser.visit(package, revision, capture, step, accessibility=verified)
+        if receipt:
+            import receipt_visit
+            done = receipt_visit.visit(revision, capture, step, verified)
+            require(verify_tripwire(registration) == expected and not registration.is_symlink()
+                    and browser.markers(include_entry=True) == set())
+            step("retired-no-entry")
+        else:
+            done = browser.visit(package, revision, capture, step, accessibility=verified)
     except browser.BrowserFailure as failure:
         hint = str(failure)
         name = hint if hint in browser.FAILURE_STAGES else "protocol"

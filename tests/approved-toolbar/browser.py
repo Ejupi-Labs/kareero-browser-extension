@@ -62,12 +62,17 @@ PROMPT_REPLY_LIMIT = max(map(len, PROMPT_REPLIES))
 PROMPT_RETIREMENT = .15
 PROMPT_REFUSALS = (*(f'prompt-before-{result}' for result in ('present', *PROMPT_FAILURES)),
                    'prompt-after-missing', 'prompt-after-unverified')
-STAGES = ('browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dismissed',
+STAGES = ('application-ready', 'toolbar-open', 'decision', 'cancel', 'returned', 'retired-no-entry',
+          'browser-ready', 'initial', 'offered', 'prompt-witnessed', 'popup-dismissed',
           'dismissed', 'reopened', 'ended', 'no-grant', 'prompt-unverified', *PROMPT_REFUSALS,
           'refusal-unverified', 'recovery-unverified', 'offer-expired')
 
 
-FAILURE_STAGES = ('admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
+FAILURE_STAGES = ('fixture-blank', 'fixture-fetch', 'fixture-loaded', 'fixture-identity', 'fixture-network',
+                  'native-owner', 'native-toolbar', 'native-menu', 'native-action', 'native-key',
+                  'popup-binding', 'popup-identity', 'popup-key', 'popup-edges', 'popup-focus',
+                  'popup-visual', 'popup-decision', 'popup-cancel', 'popup-recovery', 'native-entry',
+                  'admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
                   'focus', 'screenshot', 'negative-prompt', 'protocol', 'browser-retirement',
                   'resource-browser', 'resource-helper', 'resource-packs', 'resource-locale',
                   'resource-libraries', 'resource-visit', 'namespace-denied', 'namespace-unavailable',
@@ -534,6 +539,7 @@ class Pipe:
         self.messages = 0
         self.diagnostics = None
         self.eval_phase = None
+        self.observer = None
         os.set_blocking(reader, False)
         os.set_blocking(writer, False)
 
@@ -565,21 +571,25 @@ class Pipe:
         del self.buffer[:end + 1]
         return result
 
-    def request(self, method, params=None, *, session=None, timeout=4, absolute=None):
+    def send(self, method, params, session, deadline):
         self.number += 1
         payload = {'id': self.number, 'method': method, 'params': params or {}}
         if session is not None:
             payload['sessionId'] = session
         packet = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode() + b'\0'
         require(len(packet) <= 32768)
-        deadline = time.monotonic() + timeout
-        if absolute is not None:
-            deadline = min(deadline, absolute)
         while packet:
             self.transfer(self.writer, True, deadline)
             written = os.write(self.writer, packet)
             require(written > 0)
             packet = packet[written:]
+        return self.number
+
+    def request(self, method, params=None, *, session=None, timeout=4, absolute=None):
+        deadline = time.monotonic() + timeout
+        if absolute is not None:
+            deadline = min(deadline, absolute)
+        self.send(method, params, session, deadline)
         while True:
             if absolute is not None and time.monotonic() >= deadline:
                 raise ReplyFailure('timeout')
@@ -607,6 +617,8 @@ class Pipe:
                 return result
             if type(frame.get('method')) is not str or type(frame.get('params', {})) is not dict:
                 raise ReplyFailure('malformed')
+            if self.observer is not None:
+                self.observer(frame)
             self.targets.event(frame['method'], frame.get('params', {}))
             if self.eval_phase:
                 method, params = frame['method'], frame.get('params', {})
@@ -668,7 +680,7 @@ def isolated_env():
             'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'ACCESSIBILITY_ENABLED': '1'}
 
 
-def launch_resources():
+def launch_resources(*, receipt=False):
     groups = (
         ('resource-browser', ('/tools/chrome-linux64/chrome',), True),
         ('resource-helper', ('/tools/chrome-linux64/chrome_crashpad_handler',), True),
@@ -681,7 +693,8 @@ def launch_resources():
                                 '/tools/chrome-linux64/libvk_swiftshader.so',
                                 '/tools/chrome-linux64/vk_swiftshader_icd.json',
                                 '/tools/chrome-linux64/libvulkan.so.1'), False),
-        ('resource-visit', ('/visit/extension/manifest.json', '/visit/native/site_offer.py',
+        ('resource-visit', ('/visit/extension/manifest.json',
+                            '/visit/native/entry_only.py' if receipt else '/visit/native/site_offer.py',
                             '/visit/xauthority'), False),
     )
     for label, paths, executable in groups:

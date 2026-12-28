@@ -15,10 +15,11 @@ import observations
 import packages
 import pixels
 import subjects
+import receipt_frames
 
 
 FILES = Path(__file__).resolve().parent
-CASES = ("reader", "full")
+CASES = ("receipt",) if subjects.RECEIPT else ("reader", "full")
 LABELS = observations.FRAMES
 PROMPT_STOP = frozenset({"prompt-unverified", *browser.PROMPT_REFUSALS})
 PARTIAL = PROMPT_STOP | {"refusal-unverified", "recovery-unverified", "offer-expired"}
@@ -54,6 +55,8 @@ def read(path, limit):
 
 
 def validate_stages(package, revision, report):
+    if package == "receipt":
+        return receipt_frames.verify_report(report, revision)
     require(type(report) is dict and set(report) == {"revision", "package", "stages", "frames", "complete"})
     require(report["revision"] == revision and report["package"] == package)
     phases = report["stages"]
@@ -81,6 +84,8 @@ def validate_stages(package, revision, report):
 
 
 def validate_frame(package, label, data, content):
+    if package == "receipt":
+        return receipt_frames.verify_frame(label, data, content)
     require(type(data) is dict and set(data) == {
         "width", "height", "focus", "ring", "focusInside", "horizontalOverflow", "verticalOverflow", "sha256"})
     require(data["focus"] in ("", "approved-read", "allow-origin", "stop")
@@ -113,6 +118,18 @@ def invoke(*args, deadline):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def fingerprint(root):
+    require(root.resolve(strict=True) == root and root.is_dir())
+    files = {}
+    for path in root.rglob("*"):
+        require(not path.is_symlink())
+        if path.is_dir():
+            require(path == root / "icons")
+            continue
+        files[path.relative_to(root).as_posix()] = sha256(read(path, packages.MAX_MEMBER)).hexdigest()
+    return files
+
+
 def snapshot(repo, outer, revision, package, change):
     destination = outer / "checkout"
     head = subjects.revisions()[revision]
@@ -122,7 +139,15 @@ def snapshot(repo, outer, revision, package, change):
         require(subjects.git(destination, "rev-parse", "HEAD").decode().strip() == head)
         require(subjects.git(destination, "status", "--porcelain", "--ignored") == b"")
         change("verify-package")
-        proofs = packages.prepare(destination, outer / "extension", package)
+        if package == "receipt":
+            require(subjects.RECEIPT)
+            selected = revision == "changed"
+            proofs = packages.prepare(destination, outer / "extension", "full", attachment=selected)
+            require(subjects.git(destination, "status", "--porcelain", "--ignored") == b"")
+            replica = packages.prepare(destination, outer / "replica", "full", attachment=selected)
+            require(proofs == replica and fingerprint(outer / "extension") == fingerprint(outer / "replica"))
+        else:
+            proofs = packages.prepare(destination, outer / "extension", package)
         require(subjects.git(destination, "status", "--porcelain", "--ignored") == b"")
         require(set(proofs) == {"archive", "manifest", "membership"}
                 and all(HASH.fullmatch(value) for value in proofs.values()))
@@ -149,6 +174,7 @@ def run(repo, work, tools, package, revision, change):
     output = work / "result"
     output.mkdir(mode=0o700)
     (work / "root").mkdir(mode=0o700)
+    original = fingerprint(work / "extension") if package == "receipt" else None
     change("scope")
     try:
         invoke("/usr/bin/sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
@@ -162,6 +188,12 @@ def run(repo, work, tools, package, revision, change):
     change("inventory")
     require((work / "root").is_dir() and not list((work / "root").iterdir()))
     report, verified = visit_output(output, package, revision)
+    if package == "receipt":
+        require(fingerprint(work / "extension") == original == fingerprint(work / "replica"))
+        report.update(tree=subjects.TREES[subjects.revisions()[revision]], run=os.environ["GITHUB_RUN_ID"],
+                      attempt=1, workflowSha=os.environ["GITHUB_WORKFLOW_SHA"], package="full",
+                      popup=original["browser-session.html"], worker=original["browser-session.mjs"],
+                      script=original["browser-session-popup.mjs"])
     report.update(proof)
     report["source"] = subjects.revisions()[revision]
     return report, verified

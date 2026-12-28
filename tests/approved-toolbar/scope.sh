@@ -7,7 +7,7 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [[ $# == 5 && $EUID -eq 0 && $$ -eq 1 ]]
 [[ $1 == /* && $2 == /* && $3 == /* ]]
-case $4:$5 in full:original|reader:original|full:changed|reader:changed) ;; *) exit 1 ;; esac
+case $4:$5 in receipt:original|receipt:changed|full:original|reader:original|full:changed|reader:changed) ;; *) exit 1 ;; esac
 inputs=$1
 files=$2
 case_root=$3
@@ -60,7 +60,11 @@ boundary=37
 read_only_tree "$inputs" tools
 read_only_tree "$files" visit/check
 read_only_tree "$case_root/extension" visit/extension
-install -m0555 "$files/site_offer.py" visit/native/site_offer.py
+if [[ $4 == receipt ]]; then
+    install -m0555 "$files/entry_only.py" visit/native/entry_only.py
+else
+    install -m0555 "$files/site_offer.py" visit/native/site_offer.py
+fi
 install -d -m700 -o61002 -g61002 visit/home visit/profile visit/run visit/state visit/result
 boundary=38
 owner=$(stat -c '%u' "$case_root/result")

@@ -15,6 +15,15 @@ TREES = {ORIGINAL: '2df5fea4eac9260be1bb98471ff76ec2db3b2900',
          CHANGED: '0694508b321e18ff285bb6961e318574c87371b2'}
 REPO = 'Ejupi-Labs/kareero-browser-extension'
 REF = 'refs/heads/exercise-a-site-decision-in-the-real-toolbar'
+RECEIPT_REF = 'refs/heads/inspect-the-selected-application-from-the-browser-toolbar'
+RECEIPT = os.environ.get('GITHUB_REF') == RECEIPT_REF
+RECEIPT_HEADS = {
+    'return-to-the-approved-page-after-a-permission-decision': CHANGED,
+    'keep-the-chosen-tab-through-receipt-verification': '87238bf8303f692b851c71dbeb8618397d12b0a8',
+}
+if RECEIPT:
+    ORIGINAL, CHANGED = RECEIPT_HEADS.values()
+    TREES = {ORIGINAL: TREES[ORIGINAL], CHANGED: '53a1ee8a2c9f872c5c08476c3f197ab33c76d4d1'}
 WORKFLOW = '.github/workflows/checks.yml'
 CHROME_SIZE = 209036698
 CHROME_SHA256 = '6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb'
@@ -40,18 +49,18 @@ def unique(items):
     return result
 
 
-def event_ok(env, event, root):
+def event_ok(env, event, root, ref=REF):
     sha = env.get('GITHUB_SHA', '')
     require(re.fullmatch(r'[0-9a-f]{40}', sha) is not None)
     expected = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REPOSITORY': REPO,
-                'GITHUB_REF': REF, 'GITHUB_REF_TYPE': 'branch', 'GITHUB_RUN_ATTEMPT': '1',
+                'GITHUB_REF': ref, 'GITHUB_REF_TYPE': 'branch', 'GITHUB_RUN_ATTEMPT': '1',
                 'GITHUB_WORKFLOW': 'Companion checks', 'GITHUB_WORKFLOW_SHA': sha,
-                'GITHUB_WORKFLOW_REF': f'{REPO}/{WORKFLOW}@{REF}', 'GITHUB_WORKSPACE': str(root)}
+                'GITHUB_WORKFLOW_REF': f'{REPO}/{WORKFLOW}@{ref}', 'GITHUB_WORKSPACE': str(root)}
     require(all(env.get(name) == value for name, value in expected.items()))
     require(type(event) is dict and type(event.get('inputs')) is dict
             and event['inputs'] == {'verified_revision': sha}
             and type(event.get('repository')) is dict and event['repository'].get('full_name') == REPO
-            and event.get('ref') in (REF, REF.removeprefix('refs/heads/')))
+            and event.get('ref') in (ref, ref.removeprefix('refs/heads/')))
     return sha
 
 
@@ -66,6 +75,7 @@ def git(root, *args):
 
 def allowed(name):
     return (name == 'specs/browser-agent-session/check-a-site-decision-in-the-real-toolbar.md'
+            or (RECEIPT and name == 'specs/browser-agent-session/check-the-receipt-choice-before-attaching.md')
             or name == '.github/workflows/checks.yml'
             or re.fullmatch(r'tests/approved-toolbar/[a-z][a-z0-9_]*\.(?:py|sh)', name) is not None)
 
@@ -78,7 +88,13 @@ def check(root: Path):
         require(event_file.is_absolute() and not event_file.is_symlink() and event_file.is_file()
                 and event_file.stat().st_size <= 1024 * 1024)
         event = json.loads(event_file.read_text('utf-8'), object_pairs_hook=unique)
-        head = event_ok(os.environ, event, root)
+        head = event_ok(os.environ, event, root, RECEIPT_REF if RECEIPT else REF)
+        if RECEIPT:
+            require(os.environ.get('GITHUB_REPOSITORY_OWNER') == 'Ejupi-Labs')
+            require(re.fullmatch('[1-9][0-9]{0,18}', os.environ.get('GITHUB_RUN_ID', '')))
+            for name, revision in {**RECEIPT_HEADS, RECEIPT_REF.removeprefix('refs/heads/'): head}.items():
+                require(git(root, 'rev-parse', '--verify', 'refs/remotes/origin/' + name).decode().strip() == revision)
+            git(root, 'merge-base', '--is-ancestor', '739a18ec811f71826b0b179a504a5e9fff54dc16', head)
         require(git(root, 'rev-parse', '--verify', 'HEAD').decode('ascii').strip() == head)
         require(git(root, 'status', '--porcelain=v1', '--untracked-files=all') == b'')
         for commit, tree in TREES.items():

@@ -64,11 +64,19 @@ def load(data):
     return json.loads(data.decode('utf-8'), object_pairs_hook=pairs)
 
 
-def verify(source, payload, package):
+def runtime_members(package, attachment):
+    if attachment:
+        if package != 'full':
+            fail()
+        return FULL | {'browser-session-attachment.mjs'}
+    return FULL if package == 'full' else READER
+
+
+def verify(source, payload, package, *, attachment=False):
     if (package not in ('full', 'reader') or len(payload) > MAX_ARCHIVE or len(payload) < 22
             or payload[-22:-18] != b'PK\x05\x06' or payload[-2:] != b'\x00\x00'):
         fail()
-    allowed = (FULL if package == 'full' else READER) | {'SOURCE.json', 'LICENSE'}
+    allowed = runtime_members(package, attachment) | {'SOURCE.json', 'LICENSE'}
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         infos = archive.infolist()
         if (len(infos) != len(allowed) or {i.filename for i in infos} != allowed
@@ -99,6 +107,10 @@ def verify(source, payload, package):
     if manifest.get('permissions') != (['activeTab', 'scripting', 'nativeMessaging'] if package == 'full' else ['scripting', 'nativeMessaging']):
         fail()
     if manifest.get('optional_host_permissions') != ['https://*/*'] or any(k in manifest for k in ('host_permissions', 'content_scripts', 'externally_connectable')):
+        fail()
+    if package == 'full' and (manifest.get('optional_permissions') != ['webRequest'] or
+                              manifest.get('action', {}).get('default_popup') != 'browser-session.html' or
+                              manifest.get('background') != {'service_worker': 'browser-session.mjs', 'type': 'module'}):
         fail()
     record = load(entries['SOURCE.json'])
     if set(record) != {'formatVersion', 'repository', 'target', 'license', 'artworkNotice', 'builders', 'members'} or \
@@ -180,7 +192,7 @@ def extract(destination, entries):
             fail()
 
 
-def prepare(source: Path, destination: Path, package: str):
+def prepare(source: Path, destination: Path, package: str, *, attachment=False):
     try:
         if not isinstance(source, Path) or not isinstance(destination, Path) or not source.is_absolute() or not destination.is_absolute() or source.is_symlink() or not source.is_dir() or package not in ('full', 'reader'):
             fail()
@@ -198,7 +210,7 @@ def prepare(source: Path, destination: Path, package: str):
             archive = stage / ('kareero-browser-session.zip' if package == 'full' else 'kareero-companion.zip')
             if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_ARCHIVE:
                 fail()
-            entries, evidence = verify(source, archive.read_bytes(), package)
+            entries, evidence = verify(source, archive.read_bytes(), package, attachment=attachment)
             shutil.rmtree(stage)
             extract(destination, entries)
             return evidence
