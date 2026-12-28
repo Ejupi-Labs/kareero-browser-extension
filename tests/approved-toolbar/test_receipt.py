@@ -734,6 +734,18 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
         self.assertNotIn('native-traverse-alert-match', review.CHECKPOINTS)
         self.assertNotIn('native-initial-alert-private', review.CHECKPOINTS)
 
+    def test_announcement_refusals_remain_closed_across_both_readers(self):
+        prefix = 'native-initial-infobar-'
+        for reason in ('unreadable', *browser.INFOBAR_FAILURES):
+            marker = prefix + reason
+            with self.subTest(reason=reason), patch.object(review, 'read', return_value=(marker+'\n').encode()):
+                self.assertEqual(session.browser.FAILURE_STAGES.count(marker), 1)
+                self.assertLess(len(marker), 64)
+                self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
+        for reason in ('private', 'alert-name-read', 'child-state-read', 'label-state-extra'):
+            self.assertNotIn(prefix+reason, session.browser.FAILURE_STAGES)
+            self.assertNotIn(prefix+reason, review.CHECKPOINTS)
+
     def test_exact_native_infobar_is_evidence_only_and_never_admits_input(self):
         roles = IntEnum('Role', 'FRAME ALERT PANEL GROUPING FILLER LABEL STATIC PUSH_BUTTON DOCUMENT_WEB MENU ENTRY IMAGE LINK')
         states = IntEnum('State', 'SHOWING VISIBLE FOCUSED FOCUSABLE MODAL DEFUNCT ACTIVE EDITABLE PRESSED CHECKED '
@@ -749,12 +761,19 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 ('named-group', 'text'), ('missing', 'missing'), ('wrong-close', 'control-different-close'),
                 ('two-close', 'control-duplicate-close'), ('focused', 'control-active'), ('pressed', 'control-active'),
                 ('focusable-label', 'control-focusable'), ('editable', 'control-active'), ('modal', 'control-active'),
-                ('popup', 'control-active'), ('busy', 'unreadable'), ('clipped', 'unreadable'),
+                ('popup', 'control-active'), ('busy', 'label-busy'), ('clipped', 'label-truncated'),
                 ('label-child', 'control-label-children'), ('button-child', 'control-button-children'),
                 ('foreign', 'ownership'), ('repeat', 'ownership'), ('detached', 'ownership'),
                 ('reparented', 'ownership'), ('owner', 'ownership'), ('window', 'ownership'),
-                ('hidden', 'unreadable'), ('defunct', 'unreadable'), ('bad-state', 'unreadable'),
-                ('name-failure', 'unreadable'), ('depth', 'bounds'), ('width', 'bounds'),
+                ('hidden', 'label-not-showing'), ('invisible', 'label-not-visible'),
+                ('defunct', 'label-defunct'), ('invalid', 'label-invalid'), ('stale', 'label-stale'),
+                ('bad-state', 'label-state-malformed'), ('state-denied', 'label-state-read'),
+                ('role-denied', 'child-role-read'), ('bad-role', 'child-role-malformed'),
+                ('role-binding', 'child-role-binding'), ('state-binding', 'alert-state-binding'),
+                ('parent-denied', 'label-parent'), ('children-denied', 'label-children'),
+                ('structure', 'label-structure'), ('owner-denied', 'owner-call'), ('window-denied', 'window-call'),
+                ('name-failure', 'label-name-read'), ('bad-name', 'label-name-malformed'),
+                ('depth', 'bounds'), ('width', 'bounds'),
                 ('DOCUMENT_WEB', 'control-other'), ('ALERT', 'control-alert'), ('MENU', 'control-other'),
                 ('ENTRY', 'control-other'), ('LINK', 'control-link'), ('IMAGE', 'control-image'),
                 ('timeout', 'deadline'), ('late-window', 'deadline'), ('confirm', 'confirm'), ('other', 'other')):
@@ -762,7 +781,12 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             reader.atspi = Mock(Role=roles, StateType=states)
             reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
             reader.toolbar.client.deadline = 40
-            reader.owners = Mock(side_effect=[None, browser.PromptSampleFailure('owner') if case == 'owner' else None])
+            if case == 'role-binding':
+                reader.atspi.Role = IntEnum('Role', {r.name: r.value for r in roles if r != roles.FILLER})
+            if case == 'state-binding':
+                reader.atspi.StateType = IntEnum('State', {s.name: s.value for s in states if s != states.STALE})
+            failures = {'owner': browser.PromptSampleFailure('owner'), 'owner-denied': browser.BrowserFailure('private')}
+            reader.owners = Mock(side_effect=[None, failures.get(case)])
             kinds = {frame: roles.FRAME, alert: roles.ALERT, group: roles.PANEL, close: roles.PUSH_BUTTON,
                      label: roles.STATIC if case == 'automation' else roles.LABEL, extra: roles.LABEL}
             tree = {app: [frame], frame: [alert], alert: [group], group: [close, label]}
@@ -807,12 +831,22 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 tree[label], tree[extra], parents[extra] = [extra], [close], label
 
             def accessible(node, method, *args, **kwargs):
+                if node == label:
+                    if (case, method) in (('role-denied', 'GetRole'), ('state-denied', 'GetState'),
+                                          ('parent-denied', 'Get')):
+                        raise browser.PromptSampleFailure('private')
+                    if case == 'bad-role' and method == 'GetRole':
+                        return True
                 if method == 'GetRole':
                     return int(kinds[node])
                 if method == 'GetState':
                     if node == close:
                         return [{'focused': 30, 'pressed': 534}.get(case, 22), 0]
                     if node == label:
+                        if case in ('invalid', 'stale'):
+                            return [6 | (1 << states[case.upper()]), 0]
+                        if case == 'invisible':
+                            return [2, 0]
                         if case in ('popup', 'busy', 'clipped'):
                             bit = {'popup': states.HAS_POPUP, 'busy': states.BUSY, 'clipped': states.TRUNCATED}[case]
                             return [6 | (1 << bit), 0]
@@ -824,10 +858,19 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     return parents[node]
                 if node == label and case in ('timeout', 'name-failure'):
                     raise browser.PromptSampleFailure('deadline' if case == 'timeout' else 'private')
+                if node == label and case == 'bad-name':
+                    return None
                 return names[node]
 
+            def children(node, *args, **kwargs):
+                if node == label and case == 'children-denied':
+                    raise browser.PromptSampleFailure('children')
+                if node == label and case == 'structure':
+                    return None
+                return tree.get(node, [])
+
             reader.bus.accessible.side_effect = accessible
-            reader.bus.children.side_effect = lambda node, *args, **kwargs: tree.get(node, [])
+            reader.bus.children.side_effect = children
             document = Mock()
             marker = {'deadline': 'native-initial-deadline', 'confirm': 'native-initial-state-other-alert-visible',
                       'other': 'native-traverse-state-other-alert-visible'}.get(reason, 'native-initial-infobar-' + reason)
@@ -840,6 +883,8 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                         self.assertEqual(toolbar.client.deadline, 13)
                         if case == 'late-window':
                             clock.return_value = 13
+                        if case == 'window-denied':
+                            raise browser.BrowserFailure('private')
                         if case == 'window':
                             return 2
                     return 1
@@ -853,12 +898,15 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             self.assertLess(len(marker), 64)
             with patch.object(review, 'read', return_value=(marker + '\n').encode()):
                 self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
-            if case in ('testing', 'automation'):
+            if case in ('testing', 'automation', 'window-denied', 'owner-denied'):
                 self.assertEqual(reader.owners.call_count, 2)
-                self.assertEqual(focus.call_count, 2)
-            if reason.startswith('control-'):
+                self.assertEqual(focus.call_count, 1 if case == 'owner-denied' else 2)
+            if case == 'state-binding':
+                self.assertEqual(reader.bus.method_calls[-1].args[0], alert)
+                self.assertNotIn(alert, [call.args[0] for call in reader.bus.children.call_args_list])
+            if reason.startswith(('control-', 'child-', 'label-')):
                 # The first failing observation must be the final read.
-                refused = (extra if case == 'two-close' else
+                refused = (group if case == 'role-binding' else extra if case == 'two-close' else
                            close if case in ('focused', 'pressed', 'wrong-close', 'button-child') else label)
                 reads = []
                 for method, args, _ in reader.bus.method_calls:
@@ -874,6 +922,14 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     expected.extend(['Parent', 'children'])
                 if reason.endswith(('-close', '-link')):
                     expected.append('Name')
+                if reason.startswith('label-'):
+                    expected = ['GetRole', 'GetState']
+                    if case in ('parent-denied', 'children-denied', 'structure', 'bad-name', 'name-failure'):
+                        expected.append('Parent')
+                    if case in ('children-denied', 'structure', 'bad-name', 'name-failure'):
+                        expected.append('children')
+                    if case in ('bad-name', 'name-failure'):
+                        expected.append('Name')
                 self.assertEqual(reads, expected)
                 self.assertEqual(reader.bus.method_calls[-1].args[0], refused)
                 self.assertEqual(reader.owners.call_count, 1)
@@ -897,6 +953,8 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             (':1.7', '/' + part) for part in 'root frame doc bar extensions menu action alert group label close link other'.split()]
         for case, when, reason in (
                 ('stable', 0, None), ('no-close', 1, None), ('absent', 1, None),
+                ('link-denied', 1, 'infobar-link-state-read'),
+                *(('link-denied', sample_number, 'infobar-changed') for sample_number in range(2, 7)),
                 ('automation', 1, 'infobar-automation'), ('wrong-link', 1, 'infobar-control-link'),
                 ('two-links', 1, 'infobar-control-link'), ('link-child', 1, 'infobar-control-link-children'),
                 ('reuse', 1, 'repeat'), ('second-alert', 1, 'state-other-alert-visible'),
@@ -986,6 +1044,8 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     if node in (link, other, close):
                         flags.add(states.FOCUSABLE)
                     if sample == when and node == link:
+                        if case == 'link-denied':
+                            raise browser.PromptSampleFailure('state-read')
                         if case in states.__members__:
                             flags.add(states[case])
                         if case == 'flags':
@@ -1015,6 +1075,8 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     self.assertEqual(str(refusal.exception), marker)
                     self.assertIn(marker, review.CHECKPOINTS)
                     self.assertEqual(sample, when)
+                    if case == 'link-denied':
+                        self.assertEqual(reader.bus.method_calls[-1].args[:2], (link, 'GetState'))
                 else:
                     native.invoke(reader.toolbar, Mock())
                     self.assertEqual(sample, 6)

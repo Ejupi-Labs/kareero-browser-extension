@@ -167,13 +167,19 @@ class Native:
             return bus.accessible(node, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, field)),
                                   browser.PROPERTIES, inner=kind)
 
+        # Only the observation already in progress may supply a diagnosis.
+        # Keep the actual role, flags, native exceptions and names private.
+        fault = 'alert-structure'
         try:
             while pending:
                 checked(time.monotonic() < bus.deadline, 'deadline')
                 node, owner, level = pending.pop()
                 if node != alert:
+                    fault = 'child-role-read'
                     role = bus.accessible(node, 'GetRole', '(u)')
-                    checked(type(role) is int, 'structure')
+                    if type(role) is not int:
+                        return 'child-role-malformed'
+                    fault = 'child-role-binding'
                     if role in (roles.PANEL, roles.GROUPING, roles.FILLER):
                         kind = 'group'
                     elif role in (roles.LABEL, roles.STATIC):
@@ -184,26 +190,41 @@ class Native:
                         kind = 'link'
                     else:
                         return {roles.ALERT: 'control-alert', roles.IMAGE: 'control-image'}.get(role, 'control-other')
+                    part = kind
+                    fault = part + '-state-read'
                     flags = bus.accessible(node, 'GetState', '(au)', reason='state-read')
-                    checked(type(flags) is list and len(flags) == 2 and
-                            all(type(word) is int and 0 <= word < 2**32 for word in flags), 'structure')
+                    if not (type(flags) is list and len(flags) == 2 and
+                            all(type(word) is int and 0 <= word < 2**32 for word in flags)):
+                        return part + '-state-malformed'
                 else:
+                    part = 'alert'
                     role, kind = int(roles.ALERT), 'group'
 
                 def has(flag):
                     return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
 
-                checked(has(states.SHOWING) and has(states.VISIBLE) and not any(has(flag) for flag in
-                        (states.INVALID, states.DEFUNCT, states.BUSY, states.STALE, states.TRUNCATED)), 'structure')
+                fault = part + '-state-binding'
+                if not has(states.SHOWING):
+                    return part + '-not-showing'
+                if not has(states.VISIBLE):
+                    return part + '-not-visible'
+                for flag, reason in ((states.INVALID, 'invalid'), (states.DEFUNCT, 'defunct'),
+                                     (states.BUSY, 'busy'), (states.STALE, 'stale'),
+                                     (states.TRUNCATED, 'truncated')):
+                    if has(flag):
+                        return part + '-' + reason
                 if any(has(flag) for flag in (states.MODAL, states.FOCUSED, states.EDITABLE,
                        states.ACTIVE, states.PRESSED, states.CHECKED, states.EXPANDED, states.SELECTED,
                        states.HAS_POPUP, states.ARMED)):
                     return 'control-active'
                 if kind not in ('close', 'link') and has(states.FOCUSABLE):
                     return 'control-focusable'
+                fault = part + '-parent'
                 checked(prop(node, 'Parent', '(so)') == owner, 'parent')
                 room = ceiling - len(seen)
+                fault = part + '-children'
                 children = bus.children(node, room, app=self.app)
+                fault = part + '-structure'
                 checked(len(children) <= room and (not children or (level < 4 and len(path) + level <= 24)), 'tree-limit')
                 if kind != 'group' and children:
                     if kind == 'link':
@@ -214,8 +235,15 @@ class Native:
                     checked(child not in seen, 'parent')
                     seen[child] = None
                     pending.append((child, node, level + 1))
-                name = wrapper if node == alert else prop(node, 'Name', 's')
-                checked(type(name) is str, 'structure')
+                if node == alert:
+                    name = wrapper
+                    checked(type(name) is str, 'structure')
+                else:
+                    fault = part + '-name-read'
+                    name = prop(node, 'Name', 's')
+                    if type(name) is not str:
+                        return part + '-name-malformed'
+                    fault = part + '-structure'
                 evidence.append((node, owner, role, name, tuple(flags), tuple(children)))
                 if kind == 'group':
                     checked(not name or name in INFOBARS, 'text')
@@ -233,9 +261,11 @@ class Native:
                     checked(message is None and name in (TESTING_NOTICE, AUTOMATION_NOTICE), 'text')
                     message = 'testing' if name == TESTING_NOTICE else 'automation'
 
+            fault = 'owner-call'
             self.owners()
             checked(time.monotonic() < bus.deadline, 'deadline')
             # Limit even the existing window identity probes to this same sample.
+            fault = 'window-call'
             sample = SimpleNamespace(client=bus, environment=self.toolbar.environment, pid=self.toolbar.pid)
             checked(browser.focused_window(sample) == window, 'parent')
             checked(time.monotonic() < bus.deadline, 'deadline')
@@ -250,13 +280,10 @@ class Native:
                 return 'bounds'
             if reason in ('parent', 'node-owner', 'app-return', 'node-repeat', 'owner', 'registry'):
                 return 'ownership'
-            return reason if reason in ('control', 'text') else 'unreadable'
-        except browser.BrowserFailure:
-            checked(time.monotonic() < bus.deadline, 'deadline')
-            return 'ownership'
+            return reason if reason in ('control', 'text') else fault
         except Exception:
             checked(time.monotonic() < bus.deadline, 'deadline')
-            return 'unreadable'
+            return fault
 
     def _read(self, menu, initial, prefix, confirming):
         bus = self.bus

@@ -111,6 +111,15 @@ FAILURE_STAGES += tuple('native-initial-alert-' + reason for reason in
                         ('focused', 'modal', 'focusable', 'match', 'empty', 'different', 'read-failed'))
 FAILURE_STAGES += tuple('native-initial-infobar-' + reason for reason in
                         ('testing', 'automation', 'missing', 'text', 'control', 'ownership', 'bounds', 'unreadable'))
+INFOBAR_CHILDREN = ('group', 'label', 'link', 'close')
+INFOBAR_FIELDS = ('not-showing', 'not-visible', 'invalid', 'defunct', 'busy', 'stale', 'truncated',
+                  'state-binding', 'parent', 'children', 'structure')
+INFOBAR_FAILURES = (
+    'child-role-read', 'child-role-malformed', 'child-role-binding', 'owner-call', 'window-call',
+    *(f'{kind}-{field}' for kind in ('alert', *INFOBAR_CHILDREN) for field in INFOBAR_FIELDS),
+    *(f'{kind}-{field}' for kind in INFOBAR_CHILDREN for field in
+      ('state-read', 'state-malformed', 'name-read', 'name-malformed')))
+FAILURE_STAGES += tuple('native-initial-infobar-' + reason for reason in INFOBAR_FAILURES)
 FAILURE_STAGES += tuple('native-initial-infobar-control-' + reason for reason in
                         ('alert', 'image', 'link', 'other', 'active', 'focusable', 'label-children',
                          'button-children', 'duplicate-close', 'different-close', 'link-children'))
