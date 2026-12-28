@@ -100,7 +100,7 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
 
 // Drive the same popup owner and native handoff used by the full Companion.
 // No script can run between choosing a tab and a native authorization.
-function chooseTab(f) {
+function chooseTab(f, receipt = false) {
   const { api } = f;
   const popupUrl = 'chrome-extension://example/browser-session.html';
   const client = {
@@ -108,6 +108,10 @@ function chooseTab(f) {
     postMessage: value => samples.push(value),
   };
   api.runtime.id = 'example';
+  if (receipt) api.permissions = { onRemoved: listeners(), contains: async query => {
+    assert.deepEqual(query, { permissions: ['webRequest'] });
+    return true;
+  } };
   api.windows.getLastFocused = async () => ({ id: 2, type: 'normal', incognito: false, focused: false });
   api.windows.onRemoved = listeners();
   const original = api.tabs.query;
@@ -121,9 +125,9 @@ function chooseTab(f) {
     postMessage: value => messages.push(value), disconnect: () => port.onDisconnect.fire(),
   };
   owner.observe(port, popupUrl);
-  port.onMessage.fire({ type: 'choose_tab', receipt: false, windowId: 2, tabId: 8,
+  port.onMessage.fire({ type: 'choose_tab', receipt, windowId: 2, tabId: 8,
     expiresAt: Math.floor(performance.timeOrigin + performance.now()) + 5000 });
-  return { owner, messages, port, confirm: async () => {
+  return { owner, messages, port, samples, confirm: async () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(samples.length, 1);
     assert.deepEqual(f.posted, []);
@@ -133,6 +137,31 @@ function chooseTab(f) {
     assert.deepEqual(f.identityReads, []);
   } };
 }
+
+test('the posting decision adds no fields or private suffix to the native hello', async () => {
+  const origin = 'https://jobs.lever.co', employer = 'North-Shop', postingId = 'Fa123456-ABCD-1234-EF12-123456789abB';
+  const url = origin + '/' + employer + '/' + postingId + '/apply';
+  const f = fixture(null, { initialUrl: url + '?private=hidden#form' });
+  const popup = chooseTab(f, true);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function answer() {
+    await settle();
+    popup.port.onMessage.fire({ type: 'attachment_popup_checked', sample: popup.samples.at(-1).sample, focused: true });
+    await settle();
+  }
+  try {
+    await answer();
+    assert.deepEqual(popup.messages, [{ state: 'receipt_offer', origin, employer, postingId }]);
+    popup.port.onMessage.fire({ type: 'request_receipt' });
+    assert.deepEqual(f.posted, []);
+    popup.port.onMessage.fire({ type: 'receipt_granted', expiresAt: Math.floor(performance.timeOrigin + performance.now()) + 5000 });
+    await answer();
+    assert.equal(popup.samples.length, 2);
+    assert.deepEqual(f.posted, [{ ...hello, origin, url }]);
+    assert.deepEqual(f.identityReads, []);
+    assert.deepEqual(f.targets, []);
+  } finally { popup.owner.end(); f.session.end(); }
+});
 
 test('a toolbar handoff queues one frame until the original document has normal focus', async () => {
   const f = fixture();

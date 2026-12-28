@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { attachmentOwner } from '../src/browser-session-attachment.mjs';
 
 const origin = 'https://jobs.lever.co';
+const offer = { state: 'receipt_offer', origin, employer: 'example', postingId: '11111111-1111-4111-8111-111111111111' };
 const page = origin + '/example/11111111-1111-4111-8111-111111111111/apply?source=public#form';
 const sender = { id: 'example', url: 'chrome-extension://example/browser-session.html' };
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -61,7 +62,7 @@ function fixture(t) {
     const port = connect();
     await port.send(choose(true));
     await port.answer();
-    assert.deepEqual(port.replies, [{ state: 'receipt_offer', origin }]);
+    assert.deepEqual(port.replies, [offer]);
     await port.send({ type: 'request_receipt' });
     return port;
   }
@@ -133,10 +134,28 @@ test('only the exact hosted application is eligible, including the European host
   const port = f.connect();
   await port.send(choose(true));
   await port.answer();
-  assert.deepEqual(port.replies, [{ state: 'receipt_offer', origin: 'https://jobs.eu.lever.co' }]);
+  assert.deepEqual(port.replies, [{ ...offer, origin: 'https://jobs.eu.lever.co' }]);
   port.leave();
   assert.deepEqual(f.attachments, []);
   f.released();
+});
+
+test('only the exact public employer segment and posting code leave the chosen address', async t => {
+  const f = fixture(t);
+  for (const employer of ['East-' + 'A'.repeat(123), 'West']) {
+    for (const suffix of ['a', 'B']) {
+      const postingId = 'Fa123456-ABCD-1234-EF12-123456789ab' + suffix;
+      f.tab.url = origin + '/' + employer + '/' + postingId + '/apply?private=hidden#form';
+      const port = f.connect();
+      await port.send(choose(true));
+      await port.answer();
+      assert.deepEqual(port.replies, [{ ...offer, employer, postingId }]);
+      port.leave();
+      f.released();
+    }
+  }
+  assert.deepEqual(f.permissions, []);
+  assert.deepEqual(f.attachments, []);
 });
 
 test('rejects foreign senders, overlapping sessions and malformed or premature input', async t => {

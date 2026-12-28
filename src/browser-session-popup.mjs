@@ -1,3 +1,5 @@
+import { receiptOffer } from './browser-session-attachment.mjs';
+
 const openPage = document.querySelector('#approved-read');
 const allow = document.querySelector('#allow-origin');
 const site = document.querySelector('#requested-site');
@@ -20,7 +22,7 @@ function enable(control, enabled) {
 }
 
 function show(message, { idle = false, ending = false } = {}) {
-  for (const control of starters) enable(control, idle);
+  for (const control of starters) enable(control, idle && !(control === withReceipt && retainedDetails));
   enable(stop, !ending);
   enable(allow, !!offer);
   // Keep the selected text node intact if a reply arrives while it is being read.
@@ -288,6 +290,8 @@ starters.push(attach, withReceipt);
 
 const details = document.querySelector('#receipt-details');
 const receiptOrigin = document.querySelector('#receipt-origin');
+const employer = document.querySelector('#receipt-employer');
+const postingId = document.querySelector('#receipt-posting');
 const allowReceipt = document.querySelector('#allow-receipt');
 const cancelReceipt = document.querySelector('#cancel-receipt');
 const declined = 'Receipt verification is off. This tab is unattached. Choose Attach this tab to continue without verification.';
@@ -298,23 +302,52 @@ const validId = id => Number.isSafeInteger(id) && id >= 0;
 const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 let attachment = null;
+let retainedDetails = false;
+let retiredControl = null;
+
+for (const control of [allowReceipt, cancelReceipt]) {
+  control.addEventListener('blur', () => {
+    if (retiredControl !== control) return;
+    retiredControl = null;
+    control.hidden = true;
+  });
+}
+
+function readingDetails() {
+  const selection = document.getSelection();
+  return !details.hidden && selection?.isCollapsed === false && selection.containsNode?.(details, true);
+}
+
+function eraseDetails() {
+  retainedDetails = false;
+  details.hidden = true;
+  for (const field of [receiptOrigin, employer, postingId]) field.textContent = '';
+}
+
+// Retiring the port must retire the choice even while its text is selected.
+document.addEventListener('selectionchange', () => {
+  if (!retainedDetails || readingDetails()) return;
+  eraseDetails();
+  enable(withReceipt, !dismissed && attach.getAttribute('aria-disabled') === 'false');
+});
 
 function clearReceipt() {
-  const selection = document.getSelection();
-  if (selection?.isCollapsed !== false || !selection.containsNode?.(details, true)) {
-    details.hidden = true;
-    receiptOrigin.textContent = '';
-  }
+  retiredControl = null;
   for (const control of [allowReceipt, cancelReceipt]) {
     enable(control, false);
     control.hidden = control !== document.activeElement;
+    if (!control.hidden) retiredControl = control;
   }
+  if (readingDetails()) {
+    retainedDetails = true;
+    enable(withReceipt, false);
+  } else eraseDetails();
 }
 
 function attachTab(turn, receipt) {
   const start = receipt ? withReceipt : attach;
   let deadline = Math.floor(clock()) + 5000;
-  let phase = 'choosing', windowId, tabId, port, timer, sample;
+  let phase = 'choosing', windowId, tabId, port, timer, sample, chosenUrl;
   let initiator = document.activeElement === start ? start : null;
   const removals = [];
   const owner = { dispose, request, cancel };
@@ -369,6 +402,10 @@ function attachTab(turn, receipt) {
     if (!validId(tab?.id) || tab.windowId !== windowId || tab.active !== true || tab.incognito !== false ||
         tab.status === 'loading' || tab.discarded || tab.pendingUrl ||
         (tabId !== undefined && tab.id !== tabId)) return false;
+    if (receipt) {
+      if (typeof tab.url !== 'string' || (tabId !== undefined && tab.url !== chosenUrl)) return false;
+      chosenUrl = tab.url;
+    }
     tabId = tab.id;
     return true;
   }
@@ -397,11 +434,17 @@ function attachTab(turn, receipt) {
   }
   function reply(value) {
     if (!live() || !visible()) return fail();
-    if (phase === 'awaiting-offer' && exact(value, ['state', 'origin']) && value.state === 'receipt_offer' &&
-        ['https://jobs.lever.co', 'https://jobs.eu.lever.co'].includes(value.origin)) {
+    if (phase === 'awaiting-offer' && value?.state === 'receipt_offer') {
+      const expected = receiptOffer(chosenUrl);
+      if (!expected || retainedDetails || !exact(value, ['state', 'origin', 'employer', 'postingId']) ||
+          value.origin !== expected.origin || value.employer !== expected.employer ||
+          value.postingId !== expected.postingId) return fail();
       phase = 'offered';
+      retiredControl = null;
       bound(Math.floor(clock()) + 45_000);
-      receiptOrigin.textContent = value.origin;
+      receiptOrigin.textContent = expected.origin;
+      employer.textContent = expected.employer;
+      postingId.textContent = expected.postingId;
       details.hidden = allowReceipt.hidden = cancelReceipt.hidden = false;
       enable(allowReceipt, true);
       enable(cancelReceipt, true);
@@ -426,7 +469,10 @@ function attachTab(turn, receipt) {
   async function request() {
     initiator = allowReceipt;
     try {
-      if (phase !== 'offered' || !live() || !visible()) return fail();
+      const expected = receiptOffer(chosenUrl);
+      if (phase !== 'offered' || !live() || !visible() || details.hidden || retainedDetails || !expected ||
+          receiptOrigin.textContent !== expected.origin || employer.textContent !== expected.employer ||
+          postingId.textContent !== expected.postingId) return fail();
       phase = 'prompt';
       enable(allowReceipt, false);
       show('Waiting for your receipt decision…');

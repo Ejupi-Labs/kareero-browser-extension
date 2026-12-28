@@ -6,7 +6,7 @@ The Companion connects a paired Windows installation of Kareero to the exact Chr
 
 From a saved packet, Kareero can inspect an official application form, review the data to place and request separately approved submission. The initial hosted adapter handles supported Lever forms. If a submission has no confirmed receipt, check the attempt in Kareero before taking another action.
 
-To connect the current tab without asking for receipt access, choose **Attach this tab**. To verify a receipt on a supported Lever application, choose **Attach and verify a Lever receipt**, check the site shown in the popup and select **Allow receipt verification**. Chrome grants the permission to the extension. Kareero uses it for the separately reviewed submission in that session. Attaching a tab cannot submit an application.
+To connect the current tab without asking for receipt access, choose **Attach this tab**. To verify a receipt on a supported Lever application, choose **Attach and verify a Lever receipt**, check the site, employer and full posting code against the application you chose, then select **Allow receipt verification**. If the details differ, choose **Cancel attachment**. The popup uses the public employer segment and posting code from the chosen address. It omits the page title, query and fragment. Chrome grants the permission to the extension. Kareero uses it for the separately reviewed submission in that session. Attaching a tab cannot submit an application.
 
 If you cancel or decline, the tab stays unattached. You can still choose **Attach this tab**. Keep the chosen page open through the decision. Switching tabs, replacing the page or reloading it ends the attempt. Return to the intended page and start again.
 

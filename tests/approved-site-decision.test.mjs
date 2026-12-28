@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
+import { receiptOffer } from '../src/browser-session-attachment.mjs';
 
 const entries = [
   { name: 'full', file: '../src/browser-session-popup.mjs', worker: 'browser-session.mjs', attachment: true },
@@ -43,7 +44,8 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     closest() { return null; }
   }
   for (const id of ['approved-read', 'allow-origin', 'requested-site', 'status', 'stop',
-    ...(entry.attachment ? ['attachment', 'attachment-with-receipt', 'receipt-details', 'receipt-origin', 'allow-receipt', 'cancel-receipt'] : [])]) elements.set('#' + id, new Element(id));
+    ...(entry.attachment ? ['attachment', 'attachment-with-receipt', 'receipt-details', 'receipt-origin',
+      'receipt-employer', 'receipt-posting', 'allow-receipt', 'cancel-receipt'] : [])]) elements.set('#' + id, new Element(id));
   const window = { close() { closed++; }, addEventListener(type, fn) {
     if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn); },
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); }, getSelection: document.getSelection };
@@ -86,7 +88,8 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
                 ? offer.readId : '22222222-2222-4222-8222-222222222222', windowId: 7, tabId: 8 } }));
           } else if (message.type === 'attachment_popup_checked') {
             port.onMessage.fire(message.sample === offer.readId
-              ? { state: 'receipt_offer', origin: 'https://jobs.lever.co' } : { state: 'attached' });
+              ? { state: 'receipt_offer', origin: 'https://jobs.lever.co', employer: 'east', postingId: offer.readId }
+              : { state: 'attached' });
           }
         },
         disconnect() { if (!port.closed) { port.closed = true; port.onDisconnect.fire(); } },
@@ -129,7 +132,8 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
   }
   const chrome = { extension: { getViews: () => [window] },
     windows: { onRemoved: listeners(), getCurrent: async () => ({ id: 7, type: 'normal', incognito: false }), onFocusChanged: events.onFocusChanged },
-    tabs: { ...events, query: async () => [{ id: 8, windowId: 7, active: true, incognito: false }] },
+    tabs: { ...events, query: async () => [{ id: 8, windowId: 7, active: true, incognito: false,
+      url: 'https://jobs.lever.co/east/' + offer.readId + '/apply' }] },
     runtime: { connect, getURL: name => name, async sendMessage(message) {
     messages.push(plain(message));
     if (handler) return handler(plain(message));
@@ -140,7 +144,8 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     throw new Error('Unexpected message');
   } }, permissions: { async request(request) { prompts.push(plain(request)); return permission ? permission(plain(request)) : false; } } };
   const source = readFileSync(fileURLToPath(new URL(entry.file, import.meta.url)), 'utf8');
-  vm.runInNewContext(source, { document, window, chrome, navigator: { serviceWorker }, URL, TextEncoder, Date: { now: () => now },
+  const popup = source.replace("import { receiptOffer } from './browser-session-attachment.mjs';", '');
+  vm.runInNewContext(popup, { receiptOffer, document, window, chrome, navigator: { serviceWorker }, URL, TextEncoder, Date: { now: () => now },
     performance: { timeOrigin: 1000, now: () => now },
     setTimeout: schedule, clearTimeout: id => timers.delete(id),
     queueMicrotask, AbortController, HTMLElement: Element, HTMLButtonElement: Element, Node: Element, console });

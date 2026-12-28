@@ -2,13 +2,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { receiptOffer } from '../src/browser-session-attachment.mjs';
 
 const html = readFileSync(new URL('../src/browser-session.html', import.meta.url), 'utf8');
-const script = new vm.Script(readFileSync(new URL('../src/browser-session-popup.mjs', import.meta.url), 'utf8'));
+const script = new vm.Script(readFileSync(new URL('../src/browser-session-popup.mjs', import.meta.url), 'utf8')
+  .replace("import { receiptOffer } from './browser-session-attachment.mjs';", ''));
 const start = 'attachment-with-receipt';
 const allow = 'allow-receipt';
 const cancel = 'cancel-receipt';
 const origin = 'https://jobs.eu.lever.co';
+const posting = { state: 'receipt_offer', origin, employer: 'East-Store', postingId: 'FA123456-3bCF-4421-9Ba0-abcd1234567A' };
+const peer = { ...posting, postingId: posting.postingId.slice(0, -1) + 'b' };
+const address = row => row.origin + '/' + row.employer + '/' + row.postingId + '/apply?private=hidden#form';
+const fields = ['receipt-origin', 'receipt-employer', 'receipt-posting'];
+const displayed = ui => fields.map(id => ui.at(id).textContent);
 const sample = '12345678-1234-4234-8234-123456789abc';
 const second = '22222222-2222-4222-8222-222222222222';
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -44,14 +51,18 @@ async function mount() {
     elements.set(id, { ...target(), hidden: /\bhidden\b/u.test(tag), textContent: '',
       setAttribute: (key, value) => attrs.set(key, value), getAttribute: key => attrs.get(key),
       append(...text) { this.textContent += text.join(''); },
-      focus() { document.activeElement = this; document.fire('focusin'); } });
+      focus() {
+        if (document.activeElement !== this) document.activeElement?.fire('blur');
+        document.activeElement = this;
+        document.fire('focusin');
+      } });
   }
   const window = { ...target(), close() { closed++; } };
   window.top = window;
   const serviceWorker = target();
   const worker = 'browser-session.mjs';
   const host = { id: 4, type: 'normal', incognito: false, focused: false };
-  const tab = { id: 5, windowId: 4, active: true, incognito: false };
+  const tab = { id: 5, windowId: 4, active: true, incognito: false, url: address(posting) };
   const chrome = {
     extension: { getViews: () => [window] },
     windows: { getCurrent: async () => host, onFocusChanged: channel(), onRemoved: channel() },
@@ -73,7 +84,7 @@ async function mount() {
     },
     permissions: { request: options => new Promise((resolve, reject) => prompts.push({ options: plain(options), resolve, reject })) },
   };
-  script.runInNewContext({ chrome, document, window, navigator: { serviceWorker }, performance: { now: () => time, timeOrigin: 1000 },
+  script.runInNewContext({ receiptOffer, chrome, document, window, navigator: { serviceWorker }, performance: { now: () => time, timeOrigin: 1000 },
     setTimeout(fn, ms) { timers.set(fn, time + ms); return fn; }, clearTimeout: fn => timers.delete(fn) });
   await flush();
   const baseline = events.reduce((n, set) => n + set.size, 0);
@@ -88,7 +99,7 @@ async function mount() {
   }
   return { at, click, document, window, chrome, ports, prompts, messages, challenge, host, tab,
     get port() { return ports.at(-1); }, get closed() { return closed; },
-    async offer(value = { state: 'receipt_offer', origin }) {
+    async offer(value = posting) {
       click(start);
       await flush();
       await challenge();
@@ -135,7 +146,8 @@ test('one deliberate permission request, then fresh proof only on focused return
   await ui.offer();
   assert.equal(ui.at('receipt-origin').textContent, origin);
   assert.equal(ui.at('receipt-details').hidden, false);
-  assert.equal(ui.at(allow).getAttribute('aria-describedby'), 'receipt-origin receipt-scope');
+  assert.equal(ui.at(allow).getAttribute('aria-describedby'), 'receipt-identity receipt-scope');
+  assert.deepEqual(displayed(ui), [origin, posting.employer, posting.postingId]);
   assert.equal(ui.document.activeElement, ui.at(allow));
   let blocked = false;
   ui.at(allow).fire('keydown', { key: 'Enter', repeat: true, preventDefault() { blocked = true; } });
@@ -166,7 +178,10 @@ test('one deliberate permission request, then fresh proof only on focused return
 test('cancellation and negative decisions keep ordinary attachment a fresh choice', async () => {
   for (const result of ['cancel', 'denied', 'dismissed', 'error']) {
     const ui = await mount();
-    await ui.offer({ state: 'receipt_offer', origin: 'https://jobs.lever.co' });
+    const us = { ...posting, origin: 'https://jobs.lever.co' };
+    ui.tab.url = address(us);
+    await ui.offer(us);
+    assert.deepEqual(displayed(ui), [us.origin, us.employer, us.postingId]);
     if (result === 'cancel') ui.click(cancel);
     else {
       ui.click(allow);
@@ -176,6 +191,7 @@ test('cancellation and negative decisions keep ordinary attachment a fresh choic
     await flush();
     assert.equal(ui.document.activeElement, ui.at('attachment'));
     assert.equal(ui.at('receipt-details').hidden, true);
+    assert.deepEqual(displayed(ui), ['', '', '']);
     assert.equal(ui.at(allow).hidden, true);
     assert.match(ui.at('status').textContent, /verification is off.*unattached/i);
     assert.equal(ui.ports.length, 1);
@@ -209,8 +225,132 @@ test('a late response respects moved focus and selected text', async () => {
   }
 });
 
+test('the exact employer and full code precede the choice without private address details', async () => {
+  const long = { ...peer, employer: 'A-' + 'b'.repeat(126) };
+  for (const row of [posting, peer, long]) {
+    const ui = await mount();
+    ui.tab.url = address(row);
+    await ui.offer(row);
+    assert.deepEqual(displayed(ui), [origin, row.employer, row.postingId]);
+    assert.equal(ui.document.activeElement, ui.at(allow));
+    assert.doesNotMatch(JSON.stringify([ui.port.sent, ui.messages, ui.at('status').textContent]), /private|hidden|East-Store|FA123456/);
+    ui.click(cancel);
+    assert.deepEqual(displayed(ui), ['', '', '']);
+    ui.retired();
+  }
+});
+
+test('a retired selection stays readable but can never become a new choice', async () => {
+  const ui = await mount();
+  await ui.offer();
+  const previous = ui.port;
+  ui.select('receipt-details');
+  ui.click(cancel);
+  assert.deepEqual(displayed(ui), [origin, posting.employer, posting.postingId]);
+  assert.equal(ui.at(start).getAttribute('aria-disabled'), 'true');
+  ui.click(start);
+  ui.click(allow);
+  previous.onMessage.fire(peer);
+  assert.equal(ui.ports.length, 1);
+  assert.deepEqual(ui.prompts, []);
+  ui.select();
+  assert.deepEqual(displayed(ui), ['', '', '']);
+  assert.equal(ui.at('receipt-details').hidden, true);
+  ui.tab.url = address(peer);
+  await ui.offer(peer);
+  previous.onMessage.fire(posting);
+  assert.deepEqual(displayed(ui), [origin, peer.employer, peer.postingId]);
+  ui.click(cancel);
+  ui.retired();
+});
+
+test('expiry preserves a focused choice until Tab leaves it without hiding a later decision', async () => {
+  for (const id of [allow, cancel]) {
+    const ui = await mount();
+    await ui.offer();
+    const control = ui.at(id);
+    control.focus();
+    ui.select('receipt-details');
+    ui.advance(45_000);
+    assert.deepEqual(displayed(ui), [origin, posting.employer, posting.postingId]);
+    assert.equal(control.getAttribute('aria-disabled'), 'true');
+    assert.equal(control.tabIndex, -1);
+    ui.select();
+    assert.deepEqual(displayed(ui), ['', '', '']);
+    assert.equal(ui.document.activeElement, control);
+    assert.equal(control.hidden, false);
+    control.fire('keydown', { key: 'Tab' });
+    ui.at('approved-read').focus();
+    assert.equal(control.hidden, true);
+    ui.retired();
+
+    ui.tab.url = address(peer);
+    await ui.offer(peer);
+    ui.at(cancel).focus();
+    assert.equal(ui.at(allow).hidden, false);
+    ui.click(allow);
+    ui.at(cancel).focus();
+    assert.equal(ui.at(allow).hidden, false);
+    assert.equal(ui.at(cancel).hidden, false);
+    assert.deepEqual(displayed(ui), [origin, peer.employer, peer.postingId]);
+    ui.click(cancel);
+    ui.prompts[0].resolve(true);
+    await flush();
+    ui.retired();
+  }
+});
+
+test('a changed sampled address or a substituted display retires the receipt attempt', async () => {
+  for (const next of [address(peer), address(posting) + 'x', undefined]) {
+    const ui = await mount();
+    ui.click(start);
+    await flush();
+    ui.tab.url = next;
+    await ui.challenge();
+    ui.port.onMessage.fire(posting);
+    assert.deepEqual(displayed(ui), ['', '', '']);
+    assert.equal(ui.port.sent.length, 1);
+    ui.retired();
+  }
+  for (const id of fields) {
+    const ui = await mount();
+    await ui.offer();
+    ui.at(id).textContent += 'x';
+    ui.click(allow);
+    assert.deepEqual(ui.prompts, []);
+    ui.retired();
+  }
+  const ui = await mount();
+  await ui.offer();
+  ui.click(allow);
+  ui.tab.url = address(peer);
+  ui.prompts[0].resolve(true);
+  await flush();
+  assert.equal(ui.port.sent.at(-1).type, 'request_receipt');
+  assert.deepEqual(displayed(ui), ['', '', '']);
+  ui.retired();
+});
+
+test('matching unqualified tab and offer strings cannot make an application eligible', async () => {
+  for (const mismatch of [{ employer: 'a'.repeat(129) }, { employer: '-east' }, { employer: 'A_B' },
+    { postingId: posting.postingId.slice(1) }, { postingId: posting.postingId.replace('-', '.') },
+    { origin: 'https://jobs.lever.co.example' }]) {
+    const ui = await mount();
+    const row = { ...posting, ...mismatch };
+    ui.tab.url = address(row);
+    await ui.offer(row);
+    ui.click(allow);
+    assert.deepEqual(ui.prompts, []);
+    assert.deepEqual(displayed(ui), ['', '', '']);
+    ui.retired();
+  }
+});
+
 test('unproven, malformed and crossed answers cannot open a decision or close the popup', async () => {
-  for (const value of [{ state: 'receipt_offer', origin: origin + '/private' }, { state: 'receipt_offer', origin, extra: true },
+  for (const value of [peer, { ...posting, employer: 'West' }, { ...posting, employer: 'east-store' },
+    { ...posting, postingId: posting.postingId.toLowerCase() }, { ...posting, postingId: '<img>' },
+    { ...posting, origin: 'https://jobs.lever.co' }, { ...posting, employer: null }, { state: 'receipt_offer', origin },
+    { ...posting, origin: origin + '/private' }, { ...posting, extra: true },
     { state: 'receipt_offer', origin: 'https://jobs.lever.co.example' }, { state: 'ineligible' },
     { state: 'unavailable' }, { state: 'attached' }, null]) {
     const ui = await mount();
@@ -231,7 +371,7 @@ test('unproven, malformed and crossed answers cannot open a decision or close th
     await ui.challenge(invalid === 'id' ? { tabId: 6 } : invalid === 'extra' ? { private: true } : {},
       invalid === 'worker' ? 'crossed.mjs' : undefined);
     if (invalid === 'replay') {
-      ui.port.onMessage.fire({ state: 'receipt_offer', origin });
+      ui.port.onMessage.fire(posting);
       ui.click(allow);
       ui.prompts[0].resolve(true);
       await flush();

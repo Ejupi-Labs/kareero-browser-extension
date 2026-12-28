@@ -5,11 +5,15 @@ import { exactKeys } from './browser-session-wire.mjs';
 const browserId = value => Number.isSafeInteger(value) && value >= 0;
 const successes = ['attached', 'reader_attached', 'portal_attached'];
 
-function receiptOrigin(url) {
+// Both sides derive this public description from their own chosen-tab samples.
+export function receiptOffer(url) {
   const page = helloAddress(url);
-  return page && hostedApplicationRoute({
+  const route = page && hostedApplicationRoute({
     adapter: 'lever_hosted', title: 'Lever', pageUrl: url, destination: page.href,
-  })?.origin;
+  });
+  if (!route) return null;
+  const [, employer, postingId] = route.path.split('/');
+  return { state: 'receipt_offer', origin: route.origin, employer, postingId };
 }
 
 export function attachmentOwner(api, session, blocked, { windowClients = globalThis.clients } = {}) {
@@ -69,8 +73,8 @@ export function attachmentOwner(api, session, blocked, { windowClients = globalT
       return true;
     }
 
-    // Only the worker sees the full address. A focused toolbar can leave its
-    // normal hosting window reporting focused=false during this proof.
+    // The full address never crosses the popup port. A focused toolbar can
+    // leave its normal hosting window reporting focused=false during this proof.
     async function inspect(checkPermission) {
       if (!live()) return null;
       if (checkPermission) {
@@ -113,12 +117,12 @@ export function attachmentOwner(api, session, blocked, { windowClients = globalT
       stage = 'confirming';
       if (!await inspect(granted) || !live()) return cancel();
       if (scope.receipt && !granted) {
-        const origin = receiptOrigin(url);
-        if (!origin) return finish('ineligible');
+        const offer = receiptOffer(url);
+        if (!offer) return finish('ineligible');
         stage = 'offer';
         deadline = performance.now() + 45_000;
         arm();
-        port.postMessage({ state: 'receipt_offer', origin });
+        port.postMessage(offer);
         return;
       }
 
