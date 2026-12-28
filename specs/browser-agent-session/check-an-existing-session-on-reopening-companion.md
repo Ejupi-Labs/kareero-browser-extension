@@ -70,3 +70,9 @@ For this document observation alone use the bound action target’s compositor w
 Record inner and root heights, fractional visual height, surface bottom and final control bottom separately. Retain the existing fit predicate. If only its physical bottom edge fails, classify a padding overrun separately only when the unchanged empty 18 CSS pixel tail alone extends past the viewport and all content and paint checks pass. Preserve that refusal. Reject content clipping, scroll, unexpected dimensions or ambiguous evidence without an image.
 
 Retain at most one sanitized popup PNG and its hash per case after clean retirement. Verify the same closed geometry, fit classification, paint and hash in the receipt reader. Keep all other failures to fixed reasons. Exercise swapped owners, clipped lines, empty padding, missing paint, changed dimensions, input, grants and tampered receipts offline. Keep keyboard completion false and the recovery gate closed. This evidence covers only the initial action document. It cannot establish physical foreground visibility, keyboard operation or recovery.
+
+## Keep the document control compatible with the hosted test runner
+
+The previous first attempt stopped during the offline controls before Chrome started. The runner uses Python 3.10. One test enters a temporary directory through a newer test-case API once in each of eleven cases. Use the existing temporary directory context manager for the scope of each case. Keep the same status write and every assertion. Exercise all eleven cases without the newer API.
+
+After independent review, allow one first manual attempt on the corrected verifier. Bind the subject contract digest to this amendment. Keep the exact two products, observer, workflow, isolated account, first-document measurements and privacy and retirement checks. The browser remains blocked on every missing control. No input, physical visibility or recovery is authorized by this change.
