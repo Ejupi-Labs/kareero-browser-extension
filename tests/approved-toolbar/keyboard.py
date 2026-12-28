@@ -41,8 +41,16 @@ def expected(key, before, after):
     return events
 
 
-def attach(t):
-    reply = t.client.request('Runtime.evaluate', {'expression': LISTEN}, session=t.popup_session)
+def attach(t, *, document=False):
+    expression = LISTEN
+    if document:
+        expression = """(() => {
+          const events = """ + LISTEN + """;
+          for (const kind of ['pointermove','pointerup','wheel','scroll','input','beforeinput','contextmenu'])
+            window.addEventListener(kind,()=>events.push(['invalid']),{capture:true,passive:true,once:true});
+          return events;
+        })()"""
+    reply = t.client.request('Runtime.evaluate', {'expression': expression}, session=t.popup_session)
     require('exceptionDetails' not in reply and reply['result']['subtype'] == 'array')
     handle = reply['result']['objectId']
     require(type(handle) is str and 0 < len(handle) <= 256)

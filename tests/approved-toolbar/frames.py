@@ -58,7 +58,7 @@ READ = r"""(() => {
     view.offsetLeft===0 && view.offsetTop===0 && view.pageLeft===0 && view.pageTop===0,
     root.clientWidth===innerWidth,root.clientHeight===innerHeight,
     root.scrollTop===0 && root.scrollLeft===0 && d.body.scrollTop===0 && d.body.scrollLeft===0];
-  const viewport = {height:view.height,scrollHeight:root.scrollHeight,bottom,
+  const viewport = {height:view.height,scrollHeight:root.scrollHeight,bottom,controlBottom:edge,
     padding:getComputedStyle(surface).paddingBottom,empty,clear:viewportChecks.every(Boolean)};
   const fits = [root.scrollWidth===innerWidth,root.scrollHeight===innerHeight ||
     (devicePixelRatio===1.5 && root.scrollHeight===innerHeight+1),!scrollX,!scrollY,
@@ -134,14 +134,18 @@ VIEWPORT_CHECKS = ('popup-visual-scale', 'popup-visual-width', 'popup-visual-off
 def viewport_edge(data, scale, *, diagnostic=False):
     # Compare independently reported CSS geometry before binding it to the PNG.
     view = data['viewport']
-    require(type(view) is dict and set(view) == {'height','scrollHeight','bottom','padding','empty','clear'})
+    require(type(view) is dict and set(view) == {'height','scrollHeight','bottom','controlBottom','padding','empty','clear'})
     visual, root, bottom = view['height'], view['scrollHeight'], view['bottom']
     height = data['size'][1]
     check(view['clear'] is True, 'popup-overflow')
     check(type(root) is int and (root == height or (scale == 1.5 and root == height+1)), 'popup-scroll-height')
     check(all(type(n) in (float,int) and 0 < n <= 601 for n in (visual,bottom))
           and math.floor(visual+.5) == height, 'popup-viewport-rounding')
-    check(view['empty'] is True and view['padding'] == '18px'
+    control = view['controlBottom']
+    check(type(control) in (float,int) and 0 < control < visual
+          and view['empty'] is True and view['padding'] == '18px'
+          and bottom - control == 18
+          and math.floor(control*64+.5) == data['boxes'][-1][0][3]
           and math.floor(bottom*64+.5) == data['boxes'][-1][0][3]+18*64, 'popup-padding')
     overflow = 'popup-content-edge' if diagnostic else 'popup-overflow'
     edge = math.floor(visual*scale+.5)
@@ -154,8 +158,31 @@ def viewport_edge(data, scale, *, diagnostic=False):
     return edge
 
 
-def layout(data, revision, appearance, label, owner, *, diagnostic=False):
+DOCUMENT_STOPS = ('popup-document-only', 'popup-document-padding-overrun')
+
+
+def document_extent(data, scale):
+    # A document observation never authorizes input. Only the physical edge
+    # predicate can distinguish an otherwise intact frame with clipped padding.
+    view = data['viewport']
+    try:
+        edge = viewport_edge(data, scale, diagnostic=True)
+    except browser.BrowserFailure as failure:
+        if str(failure) != 'popup-content-edge':
+            raise
+        edge = math.floor(view['height']*scale+.5)
+        check(math.floor(view['bottom']+.5) == view['scrollHeight'] and
+              view['bottom'] > view['height'] and math.floor(view['bottom']*scale+.5) > edge,
+              'popup-content-edge')
+        return edge, DOCUMENT_STOPS[1]
+    return edge, DOCUMENT_STOPS[0]
+
+
+def layout(data, revision, appearance, label, owner, *, diagnostic=False, document=False):
     require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport'})
+    if document:
+        require(all(type(data[key]) is list for key in ('size','boxes','contrast')))
+        require(all(type(row) is list and len(row) == 2 for row in data['boxes']))
     width, height = data['size']
     check(type(width) is int and width == 352, 'popup-viewport-width')
     check(type(height) is int and 200 <= height <= 600, 'popup-viewport-height')
@@ -188,10 +215,13 @@ def layout(data, revision, appearance, label, owner, *, diagnostic=False):
             check(left <= x < r <= right and top <= y < b <= bottom, 'popup-line-bounds')
             check(end <= y, 'popup-line-order')
             end = b
+    if document:
+        require(label == 'initial' and owner in ('', OPEN) and diagnostic)
+        return document_extent(data, SCALE[appearance])
     viewport_edge(data, SCALE[appearance], diagnostic=diagnostic)
 
 
-def inspect(raw, revision, appearance, label, owner, *, diagnostic=False):
+def inspect(raw, revision, appearance, label, owner, *, diagnostic=False, document=False):
     rows, busy = expected(revision, label)
     with browser.boundary('popup-theme'):
         require(raw['dark'] is (appearance == 'dark'))
@@ -232,7 +262,7 @@ def inspect(raw, revision, appearance, label, owner, *, diagnostic=False):
               'contrast': ratios,
               'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner), 'viewport': raw['viewport']}
     with browser.boundary('popup-geometry'):
-        layout(result, revision, appearance, label, owner, diagnostic=diagnostic)
+        layout(result, revision, appearance, label, owner, diagnostic=diagnostic, document=document)
     return result
 
 
@@ -249,6 +279,28 @@ def verify_pixels(png, data, appearance, *, diagnostic=False):
     check(math.floor(data['viewport']['bottom']*scale+.5) <= height,
           'popup-content-edge' if diagnostic else 'popup-overflow')
     check(height == edge, 'popup-capture-edge' if diagnostic else 'popup-capture-height')
+    return painted(png, data, appearance, width, height)
+
+
+def document_pixels(png, data, revision, appearance):
+    edge, reason = layout(data, revision, appearance, 'initial', data['focus'],
+                          diagnostic=True, document=True)
+    width, height = struct.unpack_from('>II', png, 16)
+    capture_size((width, height), data['size'], SCALE[appearance])
+    check(height == edge, 'popup-capture-edge')
+    safe = painted(png, data, appearance, width, height)
+    if reason == DOCUMENT_STOPS[1]:
+        # Every complete pixel row below the last control must be bare surface.
+        start = math.ceil(data['viewport']['controlBottom']*SCALE[appearance])
+        surface = (43,33,28) if appearance == 'dark' else (255,253,249)
+        with Image.open(BytesIO(safe)) as image:
+            check(start < height and image.crop((0,start,width,height)).getextrema() ==
+                  tuple((channel,channel) for channel in surface), 'popup-padding')
+    return reason, safe
+
+
+def painted(png, data, appearance, width, height):
+    scale = SCALE[appearance]
     safe = pixels.sanitize(png, width, height)
     with Image.open(BytesIO(safe)) as image:
         for index, (box, lines) in enumerate(data['boxes']):

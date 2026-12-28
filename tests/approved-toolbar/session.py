@@ -131,7 +131,7 @@ def run(appearance, revision):
     try:
         report = recovery.run(appearance, revision, RESULT)
         require(verify_tripwire(registration) == expected)
-        recovery.validate(report,appearance,revision)
+        recovery.validate_document(report,appearance,revision)
     except browser.BrowserFailure as failure:
         name = str(failure) if str(failure) in browser.FAILURE_STAGES else "protocol"
         (RESULT / "status").write_text(name + "\n",encoding="ascii")

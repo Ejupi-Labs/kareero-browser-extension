@@ -75,7 +75,7 @@ def initial():
     return {'ready': True, 'focused': True, 'hover': False, 'active': '', 'epoch': 1,
             'fits': [True]*6, 'scale': 1.5, 'dark': True, 'size': [352, 379],
             'viewportChecks': [True]*6, 'controls': frames.controls(busy), 'measured': measured,
-            'viewport': {'height': 569/1.5, 'scrollHeight': 380, 'bottom': 379.5,
+            'viewport': {'height': 569/1.5, 'scrollHeight': 380, 'bottom': 379.5, 'controlBottom': 361.5,
                          'padding': '18px', 'empty': True, 'clear': True}}
 
 
@@ -103,7 +103,7 @@ class FirstViewTests(unittest.TestCase):
     def test_root_content_and_capture_edges_are_separate(self):
         for bottom, reason in ((379.484375, 'root-rounding'), (379.671875, 'content-edge')):
             bad = initial()
-            bad['viewport']['bottom'] = bottom
+            bad['viewport'].update(bottom=bottom, controlBottom=bottom-18)
             # Move the final control with the surface so the size check remains independent.
             box = bad['measured'][-1][3]
             height = box[3] - box[1]
@@ -114,7 +114,7 @@ class FirstViewTests(unittest.TestCase):
         data = first_view(initial())
         with self.assertRaisesRegex(browser.BrowserFailure, '^popup-content-edge$'):
             frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 568), data, 'dark', diagnostic=True)
-        data['viewport'].update(height=568/1.5, bottom=378.5, scrollHeight=379)
+        data['viewport'].update(height=568/1.5, bottom=378.5, controlBottom=360.5, scrollHeight=379)
         data['boxes'][-1][0][3] = int(360.5*64)
         with self.assertRaisesRegex(browser.BrowserFailure, '^popup-capture-edge$'):
             frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 569), data, 'dark', diagnostic=True)

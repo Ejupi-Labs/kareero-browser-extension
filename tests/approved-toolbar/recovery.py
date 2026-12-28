@@ -93,7 +93,7 @@ class Visit:
         require(browser.evaluate(self.client,self.t.popup_session,
             'new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))') is True)
 
-    def bind_popup(self, label):
+    def bind_popup(self, label, *, document=False):
         self.inventory(False)
         self.t.open()
         self.t.first_diagnostic = False
@@ -104,7 +104,7 @@ class Visit:
         self.owner = raw['active']
         self.epoch = raw['epoch']
         self.history = []
-        self.handle = keyboard.attach(self.t)
+        self.handle = keyboard.attach(self.t, document=True) if document else keyboard.attach(self.t)
         if label == 'initial':
             self.original = (self.t.popup_id,self.t.frame_id,self.epoch)
         else:
@@ -145,6 +145,52 @@ class Visit:
             require(raw['epoch'] == self.epoch)
         with boundary('popup-content'):
             return frames.inspect(raw,self.revision,self.appearance,self.label,self.owner,diagnostic=diagnostic)
+
+    def document_state(self):
+        self.guard()
+        with boundary('popup-binding'):
+            require(self.label == 'initial' and self.owner in ('', OPEN))
+            require((self.t.popup_id, self.t.frame(), self.epoch) == self.original)
+            require(browser.focused_window(self.t) == self.window)
+            raw = browser.evaluate(self.client, self.t.popup_session, frames.READ)
+            require(raw['epoch'] == self.epoch)
+        with boundary('popup-content'):
+            data = frames.inspect(raw, self.revision, self.appearance, 'initial', self.owner,
+                                  diagnostic=True, document=True)
+        with boundary('popup-owner'):
+            require(not self.keys and not self.records and not self.native and not self.history)
+            self.display.verify([], False)
+            keyboard.confirm(self.t, self.handle, [])
+            witness(set())
+        return data, raw
+
+    def observe_document(self):
+        # No foreground assertion or path to a keyboard action from this observation.
+        self.step('browser-ready')
+        self.display = keyboard.Display()
+        try:
+            with boundary('first-action-status'):
+                self.bind_popup('initial', document=True)
+            data, before = self.document_state()
+            with boundary('popup-view-capture'):
+                reply = self.client.request('Page.captureScreenshot',
+                    {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
+                scale = frames.SCALE[self.appearance]
+                encoded = reply['data']
+                require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
+                actual = struct.unpack_from('>II',base64.b64decode(encoded[:32],validate=True),16)
+                frames.capture_size(actual, data['size'], scale)
+                edge, _ = frames.document_extent(data, scale)
+                frames.check(actual[1] == edge, 'popup-capture-edge')
+                raw = browser.checked_screenshot(encoded, actual)
+            with boundary('popup-owner'):
+                require(self.document_state() == (data, before))
+            with boundary('screenshot'):
+                reason, png = frames.document_pixels(raw, data, self.revision, self.appearance)
+                require(0 < len(png) <= browser.PNG_LIMIT)
+            return reason, data, png
+        finally:
+            self.display.close()
 
     def foreground(self, *, diagnostic=False):
         self.guard()
@@ -303,7 +349,7 @@ def run(appearance,revision,folder):
     with boundary('startup'):
         require(time.monotonic() < deadline)
         pid,client = browser.launch(environment,targets,deadline,appearance)
-    failure = None
+    failure = document = None
     try:
         with boundary('browser-version'):
             require(browser.first_browser_reply(client,pid).get('product') == 'Chrome/159.0.8154.112')
@@ -316,20 +362,30 @@ def run(appearance,revision,folder):
         visit = Visit(t,appearance,folder)
         try:
             with boundary('protocol'):
-                visit.probe()
-                raise browser.BrowserFailure('protocol')
+                document = visit.observe_document()
+                failure = document[0]
         except browser.BrowserFailure as error:
             failure = str(error) if str(error) in browser.FAILURE_STAGES else 'protocol'
     finally:
         with boundary('browser-retirement'):
             browser.retire(pid,client)
+    return retired_document(visit, failure, document)
+
+
+def retired_document(visit, failure, document):
     with boundary('browser-retirement'):
         markers = browser.markers(include_entry=True)
-        require(time.monotonic() < client.deadline)
+        require(time.monotonic() < visit.client.deadline)
         require(not markers and failure is not None)
         require(not visit.keys and not visit.native and not visit.observed and not visit.records)
     report = visit.report(failure)
-    validate_probe(report,appearance,revision)
+    if document is not None:
+        _, data, png = document
+        report['frames'] = {'initial': {'display':data, 'hash':sha256(png).hexdigest()}}
+    validate_document(report, visit.appearance, visit.revision)
+    if document is not None:
+        with (visit.folder/'initial.png').open('xb') as file:
+            file.write(png)
     return report
 
 
@@ -402,16 +458,36 @@ def validate_probe(report, appearance, revision):
                                       'popup-dismissal', 'popup-recovery', 'popup-ended'))
 
 
+def validate_document(report, appearance, revision):
+    if report['failure'] not in frames.DOCUMENT_STOPS:
+        validate_probe(report, appearance, revision)
+        return
+    require(set(report) == {'native','revision','appearance','complete','failure','stages','frames','keys','confirmedUs'})
+    require(revision in browser.REVISION and appearance in frames.SCALE and
+            report['revision'] == revision and report['appearance'] == appearance)
+    require(report['complete'] is False and report['stages'] == ['browser-ready'] and report['keys'] == []
+            and report['native'] is None and report['confirmedUs'] is None)
+    require(type(report['frames']) is dict and set(report['frames']) == {'initial'})
+    record = report['frames']['initial']
+    require(type(record) is dict and set(record) == {'display','hash'})
+    digest = record['hash']
+    require(type(digest) is str and len(digest) == 64 and all(n in '0123456789abcdef' for n in digest))
+    data = record['display']
+    _, reason = frames.layout(data, revision, appearance, 'initial', data['focus'],
+                              diagnostic=True, document=True)
+    require(report['failure'] == reason)
+
+
 def visit_output(folder,appearance,revision,read):
     report = json.loads(read(folder/'visit.json',32768),object_pairs_hook=browser.unique_keys)
-    validate_probe(report,appearance,revision)
+    validate_document(report,appearance,revision)
     status = report['failure'] or 'retired'
     require(read(folder/'status',128)==(status+'\n').encode())
     images = {}
     for name,record in report['frames'].items():
         filename = name+'.png'
         png = read(folder/filename,browser.PNG_LIMIT)
-        require(frames.verify_pixels(png,record['display'],appearance)==png)
+        require(frames.document_pixels(png,record['display'],revision,appearance) == (report['failure'], png))
         require(sha256(png).hexdigest()==record['hash'])
         images[filename] = png
     require({item.name for item in folder.iterdir()}=={'status','visit.json',*images})
