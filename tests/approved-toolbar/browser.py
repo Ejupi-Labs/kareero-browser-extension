@@ -107,6 +107,8 @@ NATIVE_REASONS = ('bus', 'deadline', 'window', 'tree', 'state', *NATIVE_STATE_FA
                   *('focus-' + role.lower().replace('_', '-') for role in NATIVE_ROLES))
 FAILURE_STAGES += tuple(f'native-{phase}-{reason}' for phase in ('initial', 'traverse', 'menu')
                         for reason in NATIVE_REASONS)
+FAILURE_STAGES += tuple('native-initial-alert-' + reason for reason in
+                        ('focused', 'modal', 'focusable', 'match', 'empty', 'different', 'read-failed'))
 
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',

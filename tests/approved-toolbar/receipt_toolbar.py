@@ -13,6 +13,9 @@ BUTTONS = ('PUSH_BUTTON', 'MENU_ITEM')
 TRAVERSAL = (*BUTTONS, 'PUSH_BUTTON_MENU', 'TOGGLE_BUTTON', 'ENTRY', 'TEXT', 'COMBO_BOX', 'PAGE_TAB', 'RADIO_BUTTON')
 MENU = 'Extensions'
 LIMIT = 16
+# Chrome for Testing, English resource 11681 for the required browser build.
+TESTING_NOTICE = ('Chrome for Testing v159.0.8154.112 is only for automated testing. '
+                  'For regular browsing, use a standard version of Chrome that updates automatically.')
 
 
 def stage(menu, initial=False):
@@ -129,11 +132,11 @@ class Native:
                 and bus.identity(self.app[0], 'GetConnectionUnixProcessID', 'owner') == self.toolbar.pid
                 and bus.identity(self.app[0], 'GetConnectionUnixUser', 'owner') == browser.VIEWER)
 
-    def read(self, *, menu=False, initial=False):
+    def read(self, *, menu=False, initial=False, confirming=False):
         prefix = stage(menu, initial)
         with browser.boundary(prefix + 'tree'):
             try:
-                return self._read(menu, initial, prefix)
+                return self._read(menu, initial, prefix, confirming)
             except browser.PromptSampleFailure as error:
                 reason = error.args[0] if error.args else None
                 if reason in ('node-repeat', 'app-return'):
@@ -144,7 +147,7 @@ class Native:
                     reason = 'bus'
                 raise browser.BrowserFailure(prefix + reason) from None
 
-    def _read(self, menu, initial, prefix):
+    def _read(self, menu, initial, prefix, confirming):
         bus = self.bus
         self.session.deadline = bus.deadline = min(self.toolbar.client.deadline, time.monotonic() + 3)
         with browser.boundary(prefix + 'bus'):
@@ -177,6 +180,26 @@ class Native:
             if role in ('INVALID', 'UNKNOWN', 'ALERT'):
                 visibility = ('visible' if has(state.SHOWING) and has(state.VISIBLE)
                               else 'hidden-focus' if has(state.FOCUSED) else 'hidden')
+                if (initial and not confirming and not menu and context == 'other' and item not in seen
+                        and role == 'ALERT' and visibility == 'visible'):
+                    # The initial observation still ends here, even on an exact match.
+                    if has(state.FOCUSED):
+                        raise browser.BrowserFailure('native-initial-alert-focused')
+                    if has(state.MODAL):
+                        raise browser.BrowserFailure('native-initial-alert-modal')
+                    if has(state.FOCUSABLE):
+                        raise browser.BrowserFailure('native-initial-alert-focusable')
+                    try:
+                        name = bus.accessible(item, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, 'Name')),
+                                              browser.PROPERTIES, inner='s')
+                    except browser.PromptSampleFailure as error:
+                        if error.args == ('deadline',):
+                            raise
+                        raise browser.BrowserFailure('native-initial-alert-read-failed') from None
+                    if type(name) is not str:
+                        raise browser.BrowserFailure('native-initial-alert-read-failed')
+                    result = 'match' if name == TESTING_NOTICE else 'different' if name else 'empty'
+                    raise browser.BrowserFailure('native-initial-alert-' + result)
                 guard(prefix, False, reason + role.lower() + '-' + visibility)
             if item in seen:
                 guard(prefix, role == 'DIALOG' and item in dialogs and seen[item] == (role, flags)
@@ -262,7 +285,7 @@ def invoke(toolbar, document):
             document.prove(access=False)
 
             def confirm():
-                guard(prefix, native.read(menu=menu, initial=index == 0) == sample, 'changed')
+                guard(prefix, native.read(menu=menu, initial=index == 0, confirming=True) == sample, 'changed')
                 return True
 
             def issue(key):

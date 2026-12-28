@@ -662,6 +662,78 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 self.assertNotIn(node, [call.args[0] for call in reader.bus.children.call_args_list])
                 press.assert_not_called()
 
+    def test_only_the_passive_initial_alert_gets_one_name_read_and_always_stops(self):
+        roles = IntEnum('Role', 'FRAME TOOL_BAR ALERT')
+        states = IntEnum('State', dict(SHOWING=1, VISIBLE=2, FOCUSED=3, FOCUSABLE=4, MODAL=32, DEFUNCT=35))
+        app, frame, alert = [('app', part) for part in ('root', 'parent', 'alert')]
+        exact = ('Chrome for Testing v159.0.8154.112 is only for automated testing. '
+                 'For regular browsing, use a standard version of Chrome that updates automatically.')
+        for context, flags, notice, reason in (
+                ('first', [6, 0], exact, 'alert-match'),
+                ('first', [6, 0], exact[:-1], 'alert-different'),
+                ('first', [6, 0], exact.replace('112', '113'), 'alert-different'),
+                ('first', [6, 0], exact + ' ', 'alert-different'),
+                ('first', [6, 0], '', 'alert-empty'),
+                ('first', [6, 0], None, 'alert-read-failed'),
+                ('first', [6, 0], browser.PromptSampleFailure('private'), 'alert-read-failed'),
+                ('first', [6, 0], browser.PromptSampleFailure('deadline'), 'deadline'),
+                ('first', [30, 1], exact, 'alert-focused'),
+                ('first', [22, 1], exact, 'alert-modal'),
+                ('first', [22, 0], exact, 'alert-focusable'),
+                ('first', [30, 9], exact, 'state-other-defunct'),
+                ('first', [6, False], exact, 'state-other-malformed'),
+                ('first', [4, 0], exact, 'state-other-alert-hidden'),
+                ('first', [10, 0], exact, 'state-other-alert-hidden-focus'),
+                ('toolbar', [6, 0], exact, 'state-toolbar-alert-visible'),
+                ('confirm', [6, 0], exact, 'state-other-alert-visible'),
+                ('foreign', [6, 0], exact, 'tree'),
+                ('unowned', [6, 0], exact, 'bus')):
+            reader = object.__new__(native.Native)
+            reader.atspi = Mock(Role=roles, StateType=states)
+            reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
+            reader.toolbar.client.deadline = 11
+            reader.owners = Mock(side_effect=browser.PromptSampleFailure('owner') if context == 'unowned' else None)
+            child = ('foreign', 'alert') if context == 'foreign' else alert
+            reader.bus.children.side_effect = lambda item, *args, **kw: {app: [frame], frame: [child]}[item]
+
+            def accessible(item, method, *args, **kwargs):
+                if item == frame:
+                    return {'GetRole': roles.TOOL_BAR if context == 'toolbar' else roles.FRAME,
+                            'GetState': [6, 0]}[method]
+                if method != 'Get':
+                    return {'GetRole': roles.ALERT, 'GetState': flags}[method]
+                self.assertEqual((item, args, kwargs), (alert, ('(v)', ('(ss)', (browser.ACCESSIBLE, 'Name')),
+                                 browser.PROPERTIES), {'inner': 's'}))
+                self.assertEqual(reader.bus.deadline, 11)
+                if isinstance(notice, Exception):
+                    raise notice
+                return notice
+
+            reader.bus.accessible.side_effect = accessible
+            document = Mock()
+            marker = 'native-initial-' + reason
+            with (self.subTest(marker=marker, context=context), patch.object(native, 'Native', return_value=reader),
+                  patch.object(native.time, 'monotonic', return_value=10),
+                  patch.object(browser, 'focused_window', return_value=1),
+                  patch.object(native, 'press') as press, self.assertRaises(browser.BrowserFailure) as refusal):
+                if context == 'confirm':
+                    reader.read(initial=True, confirming=True)
+                else:
+                    native.invoke(reader.toolbar, document)
+            self.assertEqual(str(refusal.exception), marker)
+            self.assertIn(marker, browser.FAILURE_STAGES)
+            self.assertLess(len(marker), 64)
+            with patch.object(review, 'read', return_value=(marker + '\n').encode()):
+                self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
+            self.assertEqual([call.args[1] for call in reader.bus.accessible.call_args_list if call.args[0] == child],
+                             [] if context in ('unowned', 'foreign') else ['GetRole', 'GetState'] +
+                             (['Get'] if context == 'first' and flags == [6, 0] and type(flags[1]) is int else []))
+            self.assertNotIn(child, [call.args[0] for call in reader.bus.children.call_args_list])
+            document.prove.assert_not_called()
+            press.assert_not_called()
+        self.assertNotIn('native-traverse-alert-match', review.CHECKPOINTS)
+        self.assertNotIn('native-initial-alert-private', review.CHECKPOINTS)
+
     def test_no_native_input_after_competing_or_exhausted_sample(self):
         toolbar = Mock()
         toolbar.client.deadline = 100
