@@ -297,10 +297,30 @@ class ReceiptComparison(unittest.TestCase):
                 ('unknown', dict(request=None)), ('unknown', dict(resourceType='private')),
                 ('unknown', dict(frameId='')), ('document', dict(resourceType='Document'))):
             cases.append((label, event | dict(params=pause | change)))
-        for change in (dict(url=icon['url'] + '?extra'), dict(url='https://invalid.invalid/favicon.ico'),
-                       dict(url=page.ORIGIN + '/other/favicon.ico'), dict(urlFragment='#x'),
-                       dict(method='POST'), dict(hasPostData=True)):
-            cases.append(('resource', event | dict(params=pause | dict(request=icon | change))))
+        png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        for label, kind, change in (
+                ('embedded-png', 'Other', dict(url=png)), ('embedded-png', 'Image', dict(url=png, hasPostData=False)),
+                ('resource', 'Script', dict(url=png)), ('unknown', 'Invalid', dict(url=png)),
+                ('data', 'Image', dict(url=png[:-1])), ('data', 'Other', dict(url=png + '?extra')),
+                ('data', 'Image', dict(url='data:,')), ('fragment', 'Image', dict(url=png + '#x')),
+                ('fragment', 'Other', dict(urlFragment='#x')), ('fragment', 'Other', dict(url=page.ADDRESS, urlFragment='')),
+                ('application', 'Fetch', dict(url=page.ADDRESS)),
+                ('same-origin', 'Other', dict(url=page.ADDRESS + '?extra')),
+                ('same-origin', 'Other', dict(url=icon['url'] + '?extra')),
+                ('same-origin', 'Image', dict(url=page.ORIGIN + '/other/favicon.ico')),
+                ('same-origin', 'Other', dict(url=page.ORIGIN + ':443/favicon.ico')),
+                ('other-https', 'Other', dict(url='https://invalid.invalid/favicon.ico')),
+                ('other-https', 'Other', dict(url=page.ORIGIN + '.invalid/favicon.ico')),
+                ('other-https', 'Other', dict(url=page.ORIGIN + ':8443/favicon.ico')),
+                ('resource', 'Other', dict(url=page.ORIGIN + '@invalid.invalid/favicon.ico')),
+                ('resource', 'Other', dict(url=page.ORIGIN + ':bad/favicon.ico')),
+                ('resource', 'Other', dict(url='http://jobs.lever.co/favicon.ico')),
+                ('unknown', 'Other', dict(url=None)), ('unknown', 'Other', dict(method=False)),
+                ('payload', 'Other', dict(method='POST')), ('payload', 'Image', dict(url=png, method='HEAD')),
+                ('payload', 'Image', dict(url=png, hasPostData=True)), ('payload', 'Other', dict(hasPostData=0)),
+                ('payload', 'Other', dict(url=page.ADDRESS, postData='')),
+                ('payload', 'Image', dict(url=png, postDataEntries=[]))):
+            cases.append((label, event | dict(params=pause | dict(resourceType=kind, request=icon | change))))
         for phase in ('fetch-first', 'fetch-navigation', 'fetch-inventory'):
             for index, (reason, signal) in enumerate(cases if phase != 'fetch-first' else [('order', event)]):
                 with self.subTest(phase=phase, index=index):

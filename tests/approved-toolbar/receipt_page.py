@@ -1,6 +1,7 @@
 """One fixed document fulfilled over the isolated browser pipe, without a network fallback."""
 import base64
 import math
+import re
 import time
 
 import browser
@@ -14,6 +15,7 @@ BODY = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>' + TITLE +
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
         '"><body>Fictional position</body></html>').encode('ascii')
 POLICY = "default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+EMBEDDED_PNG = BODY.split(b'<link rel="icon" href="', 1)[1].split(b'"', 1)[0].decode('ascii')
 
 # Distinguish withheld access from disclosure of any other address. Never
 # invoke an accessor or send its value out of the extension worker.
@@ -201,10 +203,31 @@ class Document:
                         'Prefetch', 'EventSource', 'WebSocket', 'Manifest', 'SignedExchange', 'Ping',
                         'CSPViolationReport', 'Preflight', 'FedCM', 'Other'):
             return 'unknown'
-        if (request['url'] == ORIGIN + '/favicon.ico' and request['method'] == 'GET'
-                and request.get('hasPostData', False) is False
-                and not {'postData', 'postDataEntries', 'urlFragment'}.intersection(request)):
+        if (request['method'] != 'GET' or request.get('hasPostData', False) is not False
+                or {'postData', 'postDataEntries'}.intersection(request)):
+            return 'payload'
+        url = request['url']
+        if 'urlFragment' in request or '#' in url:
+            return 'fragment'
+        if url == ORIGIN + '/favicon.ico':
             return 'favicon'
+        if url == EMBEDDED_PNG:
+            return 'embedded-png' if kind in ('Image', 'Other') else 'resource'
+        if url.startswith('data:'):
+            return 'data'
+        if url == ADDRESS:
+            return 'application'
+        # Classify ordinary HTTPS authorities only. Do not repair ambiguous
+        # input, follow a reference or retain any portion of the address.
+        if url.startswith('https://') and '\\' not in url and url.isascii() and url.isprintable() and ' ' not in url:
+            authority = url[8:].partition('/')[0].partition('?')[0]
+            host, separator, port = authority.partition(':')
+            if (0 < len(host) <= 253 and all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+                                           for label in host.split('.'))
+                    and (not separator or (port.isdecimal() and len(port) <= 5 and int(port) <= 65535))):
+                if 'https://' + host.lower() == ORIGIN and (not separator or int(port) == 443):
+                    return 'same-origin'
+                return 'other-https'
         return 'resource'
 
     def observe(self, event):
