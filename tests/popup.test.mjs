@@ -718,7 +718,8 @@ async function mountDeliveryPopup(t, responses = {}, {firefoxPermission = null, 
   }
   for (const id of ['read-scope', 'destination']) {
     elements.get(id).textContent = markup.match(new RegExp(`<p[^>]*id="${id}"[^>]*>(.*?)</p>`))[1]
-      .replace(/<[^>]+>/g, '');
+      .split(/<[^<>]*>/).join('');
+    assert.doesNotMatch(elements.get(id).textContent, /[<>]/);
   }
   for (const [, id] of markup.matchAll(/\bid="(read-scope|changed-page-warning|read|status)"/g)) {
     const node = elements.get(id);
