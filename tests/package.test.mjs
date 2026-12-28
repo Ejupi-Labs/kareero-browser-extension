@@ -220,6 +220,11 @@ test('browser session package is opt-in and requests no persistent host or profi
     assert.throws(() => readFileSync(join(checked, 'kareero-chromium.zip')), { code: 'ENOENT' });
     const manifest = JSON.parse(entries.get('manifest.json').toString('utf8'));
     assert.equal(manifest.name, 'Kareero Companion');
+    assert.equal(manifest.action.default_popup, 'browser-session.html');
+    const popup = entries.get(manifest.action.default_popup).toString('utf8');
+    assert.match(popup, /<link rel="stylesheet" href="popup\.css">/);
+    assert.match(popup, /<main class="surface site-session full-companion">/);
+    assert.match(popup, /<section aria-labelledby="attach-title">\s*<h2 id="attach-title">Use the current tab<\/h2>/);
     checkSessionSource(entries, 'tools/companion-development-public-key.txt');
     const developmentKey = readFileSync(new URL('../tools/companion-development-public-key.txt', import.meta.url), 'utf8').trim();
     assert.equal(manifest.key, developmentKey);
@@ -352,6 +357,30 @@ test('a checkout export records changed files and normalizes only the documented
     assert.match(missing.stderr, /LICENSE is required/);
     assert.throws(() => readZip('missing'), { code: 'ENOENT' });
   } finally { rmSync(working, { recursive: true, force: true }); }
+});
+
+test('only the full Companion separates approved page access from the tab actions', () => {
+  for (const html of ['src/popup.html', 'companion/src/approved-reader.html']) {
+    assert.doesNotMatch(readFileSync(new URL(html, root), 'utf8'), /full-companion/);
+  }
+  const css = readFileSync(new URL('popup.css', source), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
+  const block = selector => rules.find(([, selectors]) => selectors.trim() === selector)?.[2];
+  const text = block('.full-companion :is(.prompt, h2)');
+  assert.match(text, /font-size:\s*1rem;/);
+  assert.match(text, /line-height:\s*1\.4;/);
+  assert.match(block('.full-companion :is(.prompt, button)'), /margin-top:\s*\.8rem;/);
+  const group = block('.full-companion section');
+  assert.match(group, /border-top:\s*2px solid var\(--border\);/);
+  assert.match(group, /margin-top:\s*1\.2rem;/);
+  assert.match(group, /padding-top:\s*\.8rem;/);
+  assert.match(block('.site-session'), /padding:\s*16px 18px 18px;/);
+  assert.match(block('.site-session button'), /min-height:\s*44px;/);
+  assert.match(block('.site-session button'), /overflow-wrap:\s*anywhere;/);
+  for (const [, selector, declarations] of rules) {
+    if (selector.includes('.full-companion'))
+      assert.doesNotMatch(declarations, /(?:^|;)\s*(?:height|max-height|block-size|max-block-size|overflow(?:-[xy])?)\s*:/);
+  }
 });
 
 test('the listing toolbar owns its layout, separate from both Chrome Companion popups', () => {
