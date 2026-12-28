@@ -40,7 +40,7 @@ def observation(label, revision='changed'):
 
 
 def paused():
-    return dict(requestId='interception-job-1.0', resourceType='Document', frameId='frame',
+    return dict(requestId='interception-job-1.0', networkId='network', resourceType='Document', frameId='frame',
                 request=dict(method='GET', url=page.ADDRESS))
 
 
@@ -122,6 +122,41 @@ class ReceiptComparison(unittest.TestCase):
         if fault == 'foreign':
             load['sessionId'] = 'another'
         stop = dict(sessionId='session', method='Page.frameStoppedLoading', params=dict(frameId='frame'))
+        owner = dict(requestId='network', loaderId='after', frameId='frame', type='Document')
+        sent = dict(sessionId='session', method='Network.requestWillBeSent',
+                    params=dict(**owner, documentURL=page.ADDRESS, request=paused()['request']))
+        pause = dict(sessionId='session', method='Fetch.requestPaused', params=paused())
+        received = dict(sessionId='session', method='Network.responseReceived',
+                        params=dict(**owner, response=dict(url=page.ADDRESS, status=200, mimeType='text/html')))
+        finished = dict(sessionId='session', method='Network.loadingFinished', params=dict(requestId='network'))
+        chunk = dict(sessionId='session', method='Network.dataReceived',
+                     params=dict(requestId='network', timestamp=1, dataLength=len(page.BODY), encodedDataLength=0))
+        if fault == 'network-pause':
+            pause['params']['networkId'] = 'another'
+        if fault == 'network-session':
+            sent['sessionId'] = 'another'
+        if fault == 'network-frame':
+            sent['params']['frameId'] = 'another'
+        if fault == 'network-get':
+            sent['params']['request']['method'] = 'POST'
+        if fault == 'network-redirect':
+            sent['params']['redirectResponse'] = {}
+        if fault == 'network-loader':
+            sent['params']['loaderId'] = received['params']['loaderId'] = 'another'
+        if fault == 'response-loader':
+            received['params']['loaderId'] = 'another'
+        if fault == 'response-id':
+            received['params']['requestId'] = 'another'
+        if fault == 'response-status':
+            received['params']['response']['status'] = 302
+        if fault == 'response-type':
+            received['params']['response']['mimeType'] = 'image/png'
+        if fault == 'response-url':
+            received['params']['response']['url'] += '?different'
+        if fault == 'finish-id':
+            finished['params']['requestId'] = 'another'
+        if fault == 'failed':
+            finished['method'] = 'Network.loadingFailed'
         blank = tab
         tab = blank | dict(url=page.ADDRESS, title=page.TITLE)
         changed = dict(method='Target.targetInfoChanged', params=dict(targetInfo=tab))
@@ -150,7 +185,14 @@ class ReceiptComparison(unittest.TestCase):
                 self.assertEqual(params, dict(url=page.ADDRESS, frameId='frame'))
                 if fault == 'fetch-first':
                     events.append(rejected)
-                events.append(dict(sessionId='session', method='Fetch.requestPaused', params=paused()))
+                if fault in ('pause-first', 'missing-request', 'duplicate-pause'):
+                    events.append(pause)
+                if fault != 'missing-request':
+                    if fault == 'duplicate-pause':
+                        events.append(pause)
+                    events.append(sent)
+                if fault not in ('pause-first', 'missing-request', 'duplicate-pause', 'missing-pause'):
+                    events.append(pause)
                 return pipe.number
             elif method == 'Fetch.fulfillRequest':
                 self.assertEqual(params, page.response(paused(), 'frame'))
@@ -162,6 +204,26 @@ class ReceiptComparison(unittest.TestCase):
                     events.append(answer)
                 if fault == 'fetch-navigation':
                     events.append(rejected)
+                if fault == 'duplicate-request':
+                    events.append(sent)
+                if fault != 'missing-response':
+                    events.append(received)
+                if fault == 'duplicate-response':
+                    events.append(received)
+                if fault in ('short-total', 'split-chunks'):
+                    chunk['params']['dataLength'] = 1
+                if fault == 'conflicting-data':
+                    chunk['params']['data'] = base64.b64encode(b'wrong').decode('ascii')
+                events.append(chunk)
+                if fault == 'split-chunks':
+                    events.append(chunk | dict(params=chunk['params'] | dict(
+                        timestamp=2, dataLength=len(page.BODY) - 1, encodedDataLength=7)))
+                if fault == 'duplicate-chunk':
+                    events.append(chunk)
+                if fault not in ('missing-finish', 'finish-last'):
+                    events.append(finished)
+                if fault == 'duplicate-finish':
+                    events.append(finished)
                 if fault == 'stale':
                     events.append(load)
                 if fault == 'early-empty':
@@ -184,6 +246,8 @@ class ReceiptComparison(unittest.TestCase):
                         events.append(stop if fault != 'frame' else stop | dict(params=dict(frameId='other')))
                 if fault == 'navigation-first':
                     events.append(answer)
+                if fault == 'finish-last':
+                    events.append(finished)
                 return pipe.number
             elif method == 'Target.getTargets':
                 self.assertFalse(events, 'requested inventory before completing navigation')
@@ -219,19 +283,24 @@ class ReceiptComparison(unittest.TestCase):
                     answer['error'] = dict(code=-1, message='private')
                 elif fault in ('timeout', 'malformed', 'empty'):
                     events.append(browser.ReplyFailure(fault))
-            elif method == 'Page.getResourceContent':
-                self.assertEqual((session_id, params), ('session', dict(frameId='frame', url=page.ADDRESS)))
+            elif method == 'Network.getResponseBody':
+                self.assertEqual((session_id, params), ('session', dict(requestId='network')))
                 self.assertEqual(calls.count('Target.getTargets'), 1)
                 self.assertLessEqual(deadline, 5)
                 answer['result'] = dict(base64Encoded=fault == 'encoding',
-                                        content='changed' if fault == 'bytes' else page.BODY.decode())
+                                        body='changed' if fault == 'bytes' else page.BODY.decode())
+                if fault == 'ambiguous':
+                    answer['result']['content'] = page.BODY.decode()
+                if fault == 'late-request':
+                    events.append(sent)
                 if fault == 'command':
                     del answer['result']
                     answer['error'] = dict(code=-1, message='private')
                 if fault == 'late-load':
                     events.append(load)
             else:
-                self.assertIn(method, ('Page.enable', 'Fetch.enable'))
+                self.assertIn(method, ('Page.enable', 'Network.enable', 'Fetch.enable'))
+                self.assertEqual(session_id, 'session')
             events.append(answer)
             return pipe.number
 
@@ -239,8 +308,10 @@ class ReceiptComparison(unittest.TestCase):
 
         def message(deadline):
             if not events:
-                self.assertIn(fault, ('missing-commit', 'missing-load', 'missing-stop', 'lost-navigation', 'lost-fulfill'))
-                self.assertEqual(deadline, 5 if fault.startswith('lost-') else 3)
+                self.assertIn(fault, ('missing-commit', 'missing-load', 'missing-stop', 'lost-navigation', 'lost-fulfill',
+                                      'missing-request', 'missing-pause', 'missing-finish'))
+                self.assertEqual(deadline, 5 if fault.startswith('lost-') or fault in
+                                 ('missing-request', 'missing-pause') else 3)
                 clock[0] = deadline
                 raise browser.ReplyFailure('timeout')
             event = events.pop(0)
@@ -258,11 +329,12 @@ class ReceiptComparison(unittest.TestCase):
         return document
 
     def test_paused_navigation_is_answered_before_reply_and_never_continued(self):
-        for ordering in (None, 'navigation-first', 'early-title'):
+        for ordering in (None, 'navigation-first', 'early-title', 'pause-first', 'finish-last', 'split-chunks'):
             with self.subTest(ordering=ordering):
                 document = self.navigate(ordering)
-                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate',
-                                             'Fetch.fulfillRequest', 'Target.getTargets', 'Page.getResourceContent'])
+                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Network.enable', 'Fetch.enable',
+                                             'Page.navigate', 'Fetch.fulfillRequest', 'Target.getTargets',
+                                             'Network.getResponseBody'])
                 self.proof.assert_called_once_with(access=False)
         for event in (dict(method='Fetch.requestPaused', params=paused()),
                       dict(method='Page.frameNavigated', params={'frame': {'id': 'changed'}}),
@@ -270,15 +342,37 @@ class ReceiptComparison(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 document.observe(dict(sessionId='session', **event))
 
+    def test_network_identity_and_completed_html_are_required_before_readback(self):
+        early = ('network-pause', 'network-session', 'network-frame', 'network-get', 'network-redirect',
+                 'missing-request', 'missing-pause', 'duplicate-pause')
+        late = ('ambiguous', 'late-request')
+        labels = {'network-loader': 'loader', 'duplicate-pause': 'fetch-order',
+                  'missing-pause': 'fetch', 'ambiguous': 'encoding'}
+        for fault in (*early, *late, 'network-loader', 'duplicate-request', 'duplicate-response',
+                      'duplicate-finish', 'duplicate-chunk', 'missing-response', 'missing-finish',
+                      'short-total', 'conflicting-data', 'response-loader', 'response-id',
+                      'response-url', 'response-type', 'response-status', 'finish-id', 'failed'):
+            with self.subTest(fault=fault):
+                with self.assertRaises(browser.BrowserFailure) as refusal:
+                    self.navigate(fault)
+                self.assertEqual(str(refusal.exception), 'fixture-' + labels.get(fault, 'network'))
+                self.assertEqual(self.calls.count('Page.navigate'), 1)
+                self.assertEqual(self.calls.count('Fetch.fulfillRequest'), int(fault not in early))
+                self.assertEqual(self.calls.count('Target.getTargets'), int(fault in late))
+                self.assertEqual(self.calls.count('Network.getResponseBody'), int(fault in late))
+                self.proof.assert_not_called()
+
     def test_no_response_for_a_body_or_response_metadata_in_the_first_pause(self):
-        for change in (dict(responseHeaders=[]), dict(responseStatusText='OK'),
+        for change in (dict(responseHeaders=[]), dict(responseStatusText='OK'), dict(networkId=''),
+                       dict(networkId=None), dict(networkId='invalid id'),
                        dict(request=paused()['request'] | dict(postDataEntries=[])),
                        dict(request=paused()['request'] | dict(hasPostData=0))):
             signal = dict(sessionId='session', method='Fetch.requestPaused', params=paused() | change)
             with self.subTest(change=change):
                 with self.assertRaises(browser.BrowserFailure):
                     self.navigate('fetch-first', rejected=signal)
-                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate'])
+                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Network.enable', 'Fetch.enable',
+                                             'Page.navigate'])
                 self.proof.assert_not_called()
 
     def test_no_second_fetch_is_answered_or_followed_by_another_command(self):
@@ -330,7 +424,7 @@ class ReceiptComparison(unittest.TestCase):
                     self.assertEqual(str(refusal.exception), marker)
                     self.assertIn(marker, browser.FAILURE_STAGES)
                     self.assertIn(marker, review.CHECKPOINTS)
-                    expected = ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate']
+                    expected = ['Page.getFrameTree', 'Page.enable', 'Network.enable', 'Fetch.enable', 'Page.navigate']
                     if phase != 'fetch-first':
                         expected.append('Fetch.fulfillRequest')
                     if phase == 'fetch-inventory':
@@ -356,7 +450,7 @@ class ReceiptComparison(unittest.TestCase):
                 if fault != 'late-load' and label in ('fetch', 'order', 'commit', 'loader', 'completion'):
                     self.assertNotIn('Target.getTargets', self.calls)
                 read = fault in ('bytes', 'encoding', 'command', 'late-load')
-                self.assertEqual(self.calls.count('Page.getResourceContent'), int(read))
+                self.assertEqual(self.calls.count('Network.getResponseBody'), int(read))
                 self.proof.assert_not_called()
 
     def test_target_refusal_reports_only_the_first_observed_guard(self):

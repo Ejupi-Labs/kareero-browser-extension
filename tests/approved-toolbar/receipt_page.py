@@ -137,12 +137,16 @@ class ApplicationTargets(browser.Targets):
         return seen
 
 
-def response(params, frame):
-    request = params.get('request')
+def check_get(request):
     require(type(request) is dict and request.get('method') == 'GET' and request.get('url') == ADDRESS
             and request.get('hasPostData', False) is False
-            and not {'postData', 'postDataEntries', 'urlFragment'}.intersection(request)
-            and params.get('resourceType') == 'Document' and params.get('frameId') == frame
+            and not {'postData', 'postDataEntries', 'urlFragment'}.intersection(request))
+
+
+def response(params, frame):
+    check_get(params.get('request'))
+    require(params.get('resourceType') == 'Document' and params.get('frameId') == frame
+            and browser.Targets.valid_identity(params.get('networkId'))
             and not {'redirectedRequestId', 'responseStatusCode', 'responseErrorReason',
                      'responseStatusText', 'responseHeaders'}.intersection(params)
             and browser.Targets.valid_identity(params.get('requestId')))
@@ -164,6 +168,9 @@ class Document:
         self.session = toolbar.attach(known['blank'])
         self.frame, self.original = self.tree('about:blank')
         self.interception = None
+        self.request_id = self.request_loader = None
+        self.responded = self.finished = False
+        self.chunks = set()
         self.loader = self.committed = None
         self.completed = self.stopped = self.readback = False
         self.missing = 'fixture-unresolved'
@@ -230,8 +237,51 @@ class Document:
                 return 'other-https'
         return 'resource'
 
+    def network(self, event):
+        method, params = event['method'], event['params']
+        require(event.get('sessionId') == self.session)
+        if method == 'Network.policyUpdated' and not params:
+            return
+        require(self.targets.observing_navigation and not self.finished)
+        identifier = params.get('requestId')
+        require(self.targets.valid_identity(identifier))
+        if method == 'Network.requestWillBeSent':
+            require(self.request_id is None and params['frameId'] == self.frame
+                    and params['type'] == 'Document' and params['documentURL'] == ADDRESS
+                    and 'redirectResponse' not in params and params.get('redirectHasExtraInfo', False) is False)
+            check_get(params['request'])
+            self.request_id = identifier
+            self.request_loader = self.check_loader(params['loaderId'], None)
+            return
+        require(self.targets.intercepted and identifier == self.request_id)
+        if method == 'Network.responseReceived':
+            reply = params['response']
+            require(not self.responded and params['frameId'] == self.frame and params['type'] == 'Document'
+                    and params['loaderId'] == self.request_loader and reply['url'] == ADDRESS
+                    and type(reply['status']) is int and reply['status'] == 200 and reply['mimeType'] == 'text/html'
+                    and all(reply.get(flag, False) is False for flag in
+                            ('fromDiskCache', 'fromServiceWorker', 'fromPrefetchCache')))
+            self.responded = True
+        elif method == 'Network.dataReceived':
+            # Several chunks are possible. They cannot establish body equality.
+            stamp, size, encoded = params['timestamp'], params['dataLength'], params['encodedDataLength']
+            require(self.responded and 'data' not in params
+                    and type(stamp) in (float, int) and math.isfinite(stamp) and stamp > 0
+                    and type(size) is int and 0 <= size <= len(BODY) and type(encoded) is int and encoded >= 0
+                    and len(self.chunks) <= len(BODY) and (stamp, size, encoded) not in self.chunks
+                    and sum(item[1] for item in self.chunks) + size <= len(BODY))
+            self.chunks.add((stamp, size, encoded))
+        else:
+            require(method == 'Network.loadingFinished' and self.responded
+                    and (not self.chunks or sum(item[1] for item in self.chunks) == len(BODY)))
+            self.finished = True
+
     def observe(self, event):
         method, params = event['method'], event.get('params', {})
+        if method.startswith('Network.'):
+            with browser.boundary('fixture-network'):
+                self.network(event)
+            return
         if method.startswith('Fetch.'):
             # No request other than the one paused inside navigate may be answered.
             raise browser.BrowserFailure('fixture-fetch-' + self.rejected_fetch(event))
@@ -247,6 +297,7 @@ class Document:
                         and frame['url'] == ADDRESS and not frame.get('parentId') and not frame.get('unreachableUrl')
                         and not frame.get('urlFragment') and frame['securityOrigin'] == ORIGIN)
                 self.committed = self.check_loader(frame.get('loaderId'), self.loader)
+                self.check_loader(self.committed, self.request_loader)
             elif method == 'Page.frameStartedLoading':
                 require(params['frameId'] == self.frame and self.committed is None)
             elif method == 'Page.loadEventFired':
@@ -271,16 +322,19 @@ class Document:
     def navigate(self):
         require(not self.targets.intercepted and not self.loader)
         self.call('Page.enable')
+        with browser.boundary('fixture-network'):
+            require(self.call('Network.enable') == {})
         self.call('Fetch.enable', {'patterns': [{'urlPattern': '*', 'requestStage': 'Request'}]})
         client = self.client
         self.targets.observing_navigation = True
         end = min(client.deadline, time.monotonic() + 5)
         navigation = client.send('Page.navigate', {'url': ADDRESS, 'frameId': self.frame}, self.session, end)
         pending = {navigation}
+        payload = network_id = None
         # A navigation reply need not mean that Chrome has committed the
         # page. Spend the original polling budget observing that same pipe.
         poll_end = end
-        while pending or not self.stopped:
+        while pending or not self.stopped or not self.finished:
             try:
                 if time.monotonic() >= poll_end:
                     raise browser.ReplyFailure('timeout')
@@ -288,6 +342,8 @@ class Document:
                 if time.monotonic() >= poll_end:
                     raise browser.ReplyFailure('timeout')
             except browser.ReplyFailure as failure:
+                if failure.kind == 'timeout' and (not self.request_id or self.stopped and not self.finished):
+                    raise browser.BrowserFailure('fixture-network') from None
                 if failure.kind != 'timeout' or pending:
                     raise
                 raise browser.BrowserFailure('fixture-commit' if not self.committed else 'fixture-completion') from None
@@ -300,6 +356,7 @@ class Document:
                         require(self.targets.intercepted and not result.get('errorText')
                                 and not result.get('isDownload') and result['frameId'] == self.frame)
                     self.loader = self.check_loader(result.get('loaderId'), self.committed)
+                    self.check_loader(self.loader, self.request_loader)
                 else:
                     require(result == {})
                 pending.remove(number)
@@ -307,32 +364,38 @@ class Document:
                     poll_end = min(end, time.monotonic() + 3)
             elif event['method'] == 'Fetch.requestPaused':
                 try:
-                    require(event.get('sessionId') == self.session and not self.targets.intercepted)
+                    require(event.get('sessionId') == self.session and self.interception is None)
                     require(type(event.get('params')) is dict)
                     payload = response(event['params'], self.frame)
                 except browser.BrowserFailure:
                     raise browser.BrowserFailure('fixture-fetch-' + self.rejected_fetch(event)) from None
                 self.interception = payload['requestId']
-                self.targets.intercepted = True
-                pending.add(client.send('Fetch.fulfillRequest', payload, self.session, end))
+                network_id = event['params']['networkId']
             else:
                 require(type(event['method']) is str and type(event.get('params', {})) is dict)
                 self.observe(event)
                 with browser.boundary('fixture-target'):
                     self.targets.event(event['method'], event.get('params', {}))
+            if payload is not None and self.request_id is not None:
+                with browser.boundary('fixture-network'):
+                    require(network_id == self.request_id)
+                self.targets.intercepted = True
+                pending.add(client.send('Fetch.fulfillRequest', payload, self.session, end))
+                payload = None
         require(time.monotonic() < end and self.targets.intercepted and self.loader)
         if not browser.wait_for(lambda: self.loaded(poll_end), poll_end, 3):
             raise browser.BrowserFailure(self.missing)
         self.targets.observing_navigation = False
         with browser.boundary('fixture-command'):
             require(time.monotonic() < end and not self.readback)
-            result = client.request('Page.getResourceContent', {'frameId': self.frame, 'url': ADDRESS},
+            result = client.request('Network.getResponseBody', {'requestId': self.request_id},
                                     session=self.session, absolute=end)
             require(time.monotonic() < end)
         with browser.boundary('fixture-encoding'):
-            require(result.get('base64Encoded') is False)
+            require(result.keys() == {'body', 'base64Encoded'} and result['base64Encoded'] is False
+                    and type(result['body']) is str)
         with browser.boundary('fixture-bytes'):
-            require(result.get('content') == BODY.decode('ascii'))
+            require(result['body'] == BODY.decode('ascii'))
         self.readback = True
         self.prove(access=False)
 
