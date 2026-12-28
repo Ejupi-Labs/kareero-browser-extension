@@ -1,12 +1,12 @@
-import { extractListing, FIXTURE_URL } from './listing.mjs';
+import { extractListing, FIXTURE_URL, isLeverObservation, leverPostingId } from './listing.mjs';
 
 const messages = {
   initial: '',
   reading: 'Reading this listing…',
   preview: 'Listing ready to review.',
   inaccessible: 'Kareero couldn’t read this tab. Keep viewing the page, or reopen the browser action on a supported listing and try again.',
-  unsupported: 'Open a supported Odoo job listing, then try again.',
-  unverifiable: 'This listing couldn’t be verified. Open it from the Odoo jobs list and try again.',
+  unsupported: 'Open a supported Odoo job listing or a public Lever job without tracking parameters. Choose the job page before applying.',
+  unverifiable: 'This listing couldn’t be verified. Open the job from the Lever or Odoo listings and read it again.',
   changed: 'The page changed. Open the listing you want and read it again.',
   stale: 'This preview is no longer available for sending. Read the listing again before trying.',
   unavailable: 'Couldn’t read this listing right now. Try again.',
@@ -16,8 +16,10 @@ const messages = {
 function exactKeys(value, keys) {
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join('|') === [...keys].sort().join('|');
 }
-function validObservation(value, timestamp) {
+function validObservation(value, timestamp, originalUrl) {
   if (!exactKeys(value, ['schemaVersion', 'source', 'title', 'employer', 'excerpt', 'observedAt']) || !exactKeys(value.source, ['kind', 'origin', 'listingId', 'originalUrl'])) return false;
+  if (value.source.originalUrl !== originalUrl || value.observedAt !== timestamp) return false;
+  if (value.schemaVersion === 2) return isLeverObservation(value);
   const validText = (text, max) => typeof text === 'string' && text.length > 0 && text.length <= max && !/[\u0000-\u001f\u007f-\u009f]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
   return value.schemaVersion === 1 && value.source.kind === 'odoo-recruitment' && value.source.origin === 'http://127.0.0.1:18669' && value.source.listingId === '1' && value.source.originalUrl === FIXTURE_URL && validText(value.title, 200) && (value.employer === null || validText(value.employer, 200)) && (value.excerpt === null || validText(value.excerpt, 1000)) && value.observedAt === timestamp && new TextEncoder().encode(JSON.stringify(value)).length <= 16384;
 }
@@ -34,7 +36,7 @@ function boundedDelivery(promise, timeoutMs) {
   });
 }
 
-const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED']);
+const deliveryOutcomes = new Set(['EMPTY', 'UNCONFIRMED', 'COMMITTED', 'RECORDED_FOR_THIS_SEND', 'IDENTICAL_ALREADY_WAITING', 'OCCUPIED_DIFFERENT', 'VERIFIED_EMPTY_NOT_COMMITTED', 'UNAVAILABLE', 'INVALID_INPUT', 'BUSY_REFUSED', 'STALE_PREVIEW', 'PREVIOUS_CHECK_REQUIRED', 'NOT_DISPATCHED', 'SUPPORT_UNAVAILABLE']);
 const safeDelivery = (received = false, canCheck = false, operationToken = null) => ({outcome: 'UNCONFIRMED', currentSlot: null, received, priorReceived: false, canCheck, canRetry: false, canSend: false, retryToken: null, operationToken});
 const retryId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 function normalizedDelivery(value, fresh = false) {
@@ -44,6 +46,8 @@ function normalizedDelivery(value, fresh = false) {
   if (value.operationToken !== null && !retryId(value.operationToken)) return null;
   if ((value.received || value.canCheck || value.canRetry) && value.operationToken === null) return null;
   if (value.canRetry ? !retryId(value.retryToken) : value.retryToken !== null) return null;
+  if (value.outcome === 'SUPPORT_UNAVAILABLE' &&
+      (value.currentSlot !== null || value.canRetry || value.canCheck !== (value.operationToken !== null))) return null;
   if (value.outcome === 'PREVIOUS_CHECK_REQUIRED' && (value.operationToken === null || !value.canCheck || value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   if (value.outcome === 'NOT_DISPATCHED' && (value.operationToken === null || value.received || !value.canCheck || !value.canSend || value.canRetry || value.currentSlot !== null)) return null;
   let slot = value.currentSlot;
@@ -56,11 +60,16 @@ function normalizedDelivery(value, fresh = false) {
   if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
   if (!fresh) slot = null;
   const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
-  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.received);
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.outcome === 'SUPPORT_UNAVAILABLE' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
 function deliveryCopy(state, checked, freshPreview) {
   if (!state || state.outcome === 'EMPTY') return '';
+  if (state.outcome === 'SUPPORT_UNAVAILABLE') {
+    const earlier = state.received ? ' The earlier receipt is still available.' :
+      state.canCheck ? ' Check the original send before retrying.' : '';
+    return 'This listing wasn’t sent. Update or reconnect the Kareero desktop app to save Lever jobs.' + earlier;
+  }
   if (state.outcome === 'PREVIOUS_CHECK_REQUIRED') return state.received
     ? 'An earlier send reached Kareero. Check the previous send to continue.'
     : 'Check the previous send before sending this listing.';
@@ -114,11 +123,14 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const history = !!attemptCapture || !!deliveryState?.canCheck || !!deliveryState?.received;
     const previous = history && (!attemptCapture || capture !== attemptCapture) && !(readState === 'stale' && !attemptToken);
     const canRetry = !!capture && capture === attemptCapture && !!deliveryState?.canRetry && deliveryChecked;
-    const result = deliveryState?.outcome === 'UNAVAILABLE' && !history
+    const arrived = capture?.observation.schemaVersion === 2 && capture === attemptCapture &&
+      deliveryState?.outcome === 'COMMITTED' && deliveryState.received;
+    const result = arrived ? 'Listing saved. Open Browser inbox in Kareero to choose a goal.'
+      : deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
       : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture);
     const earlierReceipt = priorReceipt && !deliveryState?.received;
-    const summary = previous && deliveryState.outcome !== 'PREVIOUS_CHECK_REQUIRED' ? `Previous send: ${result}` : result;
+    const summary = previous && !['PREVIOUS_CHECK_REQUIRED', 'SUPPORT_UNAVAILABLE'].includes(deliveryState.outcome) ? `Previous send: ${result}` : result;
     const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;
     const previousCheck = !!capture && deliveryState?.outcome === 'PREVIOUS_CHECK_REQUIRED';
     const sending = deliveryBusy === 'send';
@@ -127,7 +139,8 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const retry = canRetry && deliveryReady || deliveryBusy === 'retry';
     view.render({state: readState, message: messages[readState], observation,
       delivery: {visible: !!delivery && !!(deliveryMessage || send || check || retry), message: deliveryMessage,
-        previous, result, earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
+        previous, result, inboxNextStep: arrived ? '' : 'Open Browser inbox in Kareero.',
+        earlierReceipt: earlierReceipt || !!deliveryState?.priorReceived, received: !!deliveryState?.received,
         send, check, retry, sendDisabled: previousCheck, earlierActionPending: !!deliveryBusy && deliveryGeneration !== generation,
         busy: deliveryBusy}}, presentation, layoutChange);
   };
@@ -173,7 +186,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     let tab;
     try { tab = await activeTab(); } catch { return {state: 'inaccessible'}; }
     if (!tab) return {state: 'inaccessible'};
-    if (tab.url !== FIXTURE_URL) return {state: 'unsupported'};
+    if (tab.url !== FIXTURE_URL && !leverPostingId(tab.url)) return {state: 'unsupported'};
     if (disposed || token !== generation) return null;
     context = tab;
     let documentId;
@@ -198,7 +211,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     if (disposed || token !== generation) return null;
     if (!sameTab(tab, afterWitness)) return {state: 'changed'};
     if (data?.kind === 'changed') return {state: 'changed'};
-    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp)) return {state: 'unverifiable'};
+    if (!exactKeys(data, ['kind', 'observation']) || data.kind !== 'preview' || !validObservation(data.observation, timestamp, tab.url)) return {state: 'unverifiable'};
     return {state: 'preview', observation: data.observation, binding: {tabId: tab.id, windowId: tab.windowId, documentId}};
   }
   async function read() {
@@ -252,7 +265,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     }).catch(() => null);
     const predecessorResult = next => !!predecessor && attemptToken === predecessor.attempt && expectedOperation === predecessor.attempt
       && next?.operationToken === predecessor.token
-      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW'].includes(next.outcome);
+      && ['PREVIOUS_CHECK_REQUIRED', 'STALE_PREVIEW', 'SUPPORT_UNAVAILABLE'].includes(next.outcome);
     const restorePredecessor = next => {
       const saved = predecessor; predecessor = null;
       attemptCapture = saved.previousAttempt; attemptToken = saved.token;
@@ -273,8 +286,12 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
       if (kind === 'check' && newerView) { render(null, layoutChange); return; }
       const stalePrevious = kind === 'send' && next?.outcome === 'STALE_PREVIEW' && next.operationToken === previousToken;
       const previousCheck = kind === 'send' && next?.outcome === 'PREVIOUS_CHECK_REQUIRED' && previousToken !== null && next.operationToken === previousToken;
-      const correlated = !!next && (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck)
-        && (stalePrevious || previousCheck || next.operationToken === expectedOperation);
+      const unsupported = next?.outcome === 'SUPPORT_UNAVAILABLE';
+      const correlated = !!next && (unsupported
+        ? (kind === 'send' || kind === 'retry') && current?.observation.schemaVersion === 2 &&
+          next.operationToken === previousToken && next.received === state.received
+        : (next.outcome !== 'PREVIOUS_CHECK_REQUIRED' || previousCheck) &&
+          (stalePrevious || previousCheck || next.operationToken === expectedOperation));
       if (!correlated) {
         deliveryState = safeDelivery(!!deliveryState?.received, !!deliveryState?.canCheck, deliveryState?.operationToken ?? null);
         if (kind === 'check') deliveryChecked = true;
@@ -282,7 +299,7 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
         if (kind === 'send' || kind === 'retry' || kind === 'check' && next.outcome !== 'UNCONFIRMED' && next.outcome !== 'UNAVAILABLE') predecessor = null;
         priorReceipt ||= next.priorReceived;
         if (stalePrevious) { attemptCapture = previousAttempt ?? current; attemptToken = previousToken; }
-        if (previousCheck) { attemptCapture = previousAttempt; attemptToken = previousToken; }
+        if (previousCheck || unsupported) { attemptCapture = previousAttempt; attemptToken = previousToken; }
         deliveryState = next; deliveryChecked = kind === 'check';
         if (permissionAtStart !== permissionRevision) forgetRetry();
         if (next.outcome === 'STALE_PREVIEW' && capture === current && generation === readToken) {
@@ -387,13 +404,30 @@ function focusBounds(doc, focus, status) {
   return bottom - top <= viewportHeight(doc) ? {top, bottom} : action;
 }
 
-function revealDeliveryResult(doc, focus, status) {
+function includeBounds(doc, bounds, nodes, outlined = null, clearance = 0) {
+  let result = bounds;
+  for (const node of nodes) {
+    if (!node || node.hidden || node.closest?.('[hidden]')) continue;
+    const rect = node.getBoundingClientRect();
+    if (!(rect.bottom > rect.top)) continue;
+    const outline = node === outlined ? Math.max(clearance, outlineExtent(doc, node)) : 0;
+    const combined = {top: Math.min(result.top, rect.top - outline), bottom: Math.max(result.bottom, rect.bottom + outline)};
+    if (combined.bottom - combined.top <= viewportHeight(doc)) result = combined;
+    else break;
+  }
+  return result;
+}
+
+function revealBounds(doc, {top, bottom}) {
   const viewport = viewportHeight(doc);
   const scroller = doc.scrollingElement;
-  if (!viewport || !scroller || !focus.getBoundingClientRect) return;
-  const {top, bottom} = focusBounds(doc, focus, status);
+  if (!viewport || !scroller) return;
   if (top < 0) scroller.scrollTop += Math.floor(top);
   else if (bottom > viewport) scroller.scrollTop += Math.ceil(bottom - viewport);
+}
+
+function revealDeliveryResult(doc, focus, status) {
+  if (focus.getBoundingClientRect) revealBounds(doc, focusBounds(doc, focus, status));
 }
 
 function fitsViewport(doc, bounds) {
@@ -402,9 +436,9 @@ function fitsViewport(doc, bounds) {
 
 // Reading moves the same button into a compact header. The toolbar can grow
 // after that paint, shifting its scroll position even while Read keeps focus.
-function followRead(doc, button, status) {
+function followRead(doc, button, status, replacement) {
   const win = doc.defaultView, scroller = doc.scrollingElement;
-  const owns = () => doc.activeElement === button && doc.hasFocus?.() !== false &&
+  const owns = () => !doc.hidden && doc.activeElement === button && doc.hasFocus?.() !== false &&
     doc.getSelection?.()?.isCollapsed !== false;
   if (!scroller || !win.requestAnimationFrame || !owns()) return null;
   const listeners = new AbortController();
@@ -422,7 +456,11 @@ function followRead(doc, button, status) {
       frame = null;
       if (!owns() || button.hidden || scroller.scrollTop !== top) return cancel();
       const bounds = button.getBoundingClientRect();
-      if (bounds.bottom > bounds.top) revealDeliveryResult(doc, button, feedback);
+      if (bounds.bottom > bounds.top) {
+        const action = focusBounds(doc, button, feedback);
+        const identity = replacement && settled && !feedback ? ['role', 'company', 'origin'].map(id => doc.getElementById(id)) : [];
+        revealBounds(doc, includeBounds(doc, action, identity));
+      }
       top = scroller.scrollTop;
     });
   }
@@ -433,14 +471,20 @@ function followRead(doc, button, status) {
       reveal();
     } else if (scroller.scrollTop !== top) cancel();
   }
-  for (const type of ['keydown', 'pointerdown', 'focusin', 'wheel', 'touchmove']) {
+  for (const type of ['keydown', 'pointerdown', 'focusin', 'wheel', 'touchmove', 'dragstart']) {
     doc.addEventListener(type, cancel, {capture: true, passive: true, signal});
   }
+  doc.addEventListener('selectionchange', () => { if (!owns()) cancel(); }, {signal});
+  doc.addEventListener('visibilitychange', () => { if (doc.hidden) cancel(); }, {signal});
   win.addEventListener('blur', cancel, {signal});
   win.addEventListener('scroll', moved, {passive: true, signal});
   win.addEventListener('resize', moved, {signal});
   win.visualViewport?.addEventListener('resize', moved, {signal});
-  return {cancel, settle(preview) {
+  return {cancel, beforeLayout() {
+    if (!owns() || scroller.scrollTop !== top) cancel();
+  }, afterLayout() {
+    if (!signal.aborted && owns()) top = scroller.scrollTop;
+  }, settle(preview) {
     if (signal.aborted || !owns() || scroller.scrollTop !== top) return cancel();
     settled = true;
     feedback = preview ? null : status;
@@ -480,26 +524,91 @@ function restorePopupLayout(doc, preview, anchor) {
   if (movement) scroller.scrollTop += movement;
 }
 
-function mountDeliveryPresentation(doc, controls, status, read, readStatus, consent) {
+function mountDeliveryPresentation(doc, controls, status, read, readStatus, consent, destination, warning) {
   const win = doc.defaultView;
   const actions = Object.values(controls);
-  const pair = consent?.pair, allow = consent?.allow;
+  const pair = consent?.pair, allow = consent?.allow, disclosure = pair?.parentElement;
   const usable = control => !control.hidden && control.getAttribute?.('aria-disabled') !== 'true';
+  const compatibility = doc.getElementById('inbox-compatibility');
+  const decisionNodes = () => [destination, consent?.feedback,
+    compatibility && !compatibility.hidden ? doc.getElementById('identity') : null].filter(Boolean);
+  const decisionBounds = (target, feedback, outlined) => {
+    const action = focusBounds(doc, target);
+    const decision = includeBounds(doc, action, decisionNodes(), outlined);
+    // On a very short Odoo popup the permission answer sits between the
+    // destination and Send. It can still fit even when the full group cannot.
+    return decision === action && feedback ? focusBounds(doc, target, feedback) : decision;
+  };
+  const recoveryVisible = () => pair && consent?.allowed() && warning && !warning.hidden && !!warning.textContent;
+  const recoveryBounds = target => {
+    // Both controls use the same keyboard outline. Reserve the currently
+    // measured clearance for the other control before its next Tab arrival.
+    const clearance = Math.max(outlineExtent(doc, read), outlineExtent(doc, pair));
+    const rect = read.getBoundingClientRect();
+    const readBounds = {top: rect.top - clearance, bottom: rect.bottom + clearance};
+    const group = includeBounds(doc, readBounds, [warning, consent.feedback]);
+    if (pair.parentElement?.open) return target === read ? group : focusBounds(doc, pair);
+    const combined = includeBounds(doc, group, [pair], pair, clearance);
+    if (target === read || combined !== group && combined.bottom >= focusBounds(doc, pair).bottom) return combined;
+    return focusBounds(doc, pair);
+  };
   let interaction = 0, scrollTop = doc.scrollingElement?.scrollTop, current = null, frame = null;
   let tab = null, tabExpiry = null, pairWasVisible = false, sendPositionOwned = false;
   let travel = null, travelFrame = null;
+  let collapse = null, collapseFrame = null;
   const cancelTravel = () => {
+    if (travel?.immediate && travel.target === controls.send) sendPositionOwned = false;
     travel = null;
     if (travelFrame !== null) { win.cancelAnimationFrame(travelFrame); travelFrame = null; }
+  };
+  const cancelCollapse = () => {
+    collapse = null;
+    if (collapseFrame !== null) { win.cancelAnimationFrame(collapseFrame); collapseFrame = null; }
   };
   const rememberPairVisibility = () => {
     pairWasVisible = !!pair && doc.activeElement === pair && doc.hasFocus?.() !== false &&
       fitsViewport(doc, focusBounds(doc, pair));
   };
+  const review = doc.getElementById('review-job-details'), back = doc.getElementById('back-to-decision');
+  const detailsHeading = doc.getElementById('details-heading');
+  const localDetailsTarget = target => !!target && (target === review || target === back);
+  const returnedToDecision = from => from === destination && !!destination && !destination.hidden &&
+    destination.getAttribute('tabindex') === '-1' && !!review && !review.hidden;
+  const travelNodes = target => localDetailsTarget(target) ? [target]
+    : target === controls.send ? [target, ...decisionNodes()] : [read, warning, consent.feedback, pair];
+  const geometry = (nodes, position) => nodes.map(node => {
+    if (!node || node.hidden || node.closest?.('[hidden]')) return null;
+    const {top, bottom} = node.getBoundingClientRect();
+    return [top + position, bottom + position];
+  });
+  const unchanged = (before, after) => before.every((box, index) => box === null ? after[index] === null :
+    after[index] && box.every((edge, side) => Math.abs(edge - after[index][side]) <= 0.5));
+  const acceptTravelScroll = position => {
+    if (!travel?.immediate || !travel.departed || !unchanged(travel.geometry, geometry(travel.nodes, position)) ||
+        viewportHeight(doc) !== travel.height) return false;
+    if (position === travel.position) return true;
+    if (travel.closed || travel.position !== travel.startScroll) return false;
+    const {initial, height} = travel;
+    const targetBounds = focusBounds(doc, travel.target);
+    // Sequential focus can stop at an integer offset just short of the
+    // measured fractional bottom edge of the collapsed recovery summary.
+    const fractionalSummary = travel.target === pair && travel.from === read && !disclosure?.open && recoveryVisible() &&
+      targetBounds.top >= 0 && targetBounds.bottom > height && targetBounds.bottom < height + 1;
+    // WebKit can stop after exposing the button box and leave its outline clipped.
+    const returning = travel.target === controls.send && returnedToDecision(travel.from);
+    const detailsBoxVisible = (localDetailsTarget(travel.target) || returning) &&
+      fitsViewport(doc, travel.target.getBoundingClientRect());
+    if (fitsViewport(doc, initial) || !fitsViewport(doc, targetBounds) && !fractionalSummary && !detailsBoxVisible ||
+        !(initial.top < 0 && position < travel.startScroll || initial.bottom > height && position > travel.startScroll)) return false;
+    travel.position = position;
+    return true;
+  };
   const readScroll = () => {
     const position = doc.scrollingElement?.scrollTop;
     if (scrollTop !== position) {
+      if (acceptTravelScroll(position) || acceptCollapseScroll(position)) { scrollTop = position; return; }
       cancelTravel();
+      cancelCollapse();
       scrollTop = position;
       interaction++;
       sendPositionOwned = false;
@@ -515,12 +624,22 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   };
   const presentsResult = element => element === status || actions.includes(element);
   const changedReadPosition = position => position?.element === read && !position.permission && position.feedback !== readStatus;
+  const recoveringReadPosition = position => changedReadPosition(position) || position?.permissionFallback;
   const selectingText = () => doc.getSelection?.()?.isCollapsed === false;
   const owns = position => {
     readScroll();
+    // A selection may be observable at paint or readback before its event.
+    // Retire this permission handoff even if that selection later collapses.
+    if (position?.permissionFallback && selectingText()) {
+      if (current === position) {
+        interaction++;
+        clear();
+      }
+      return false;
+    }
     return position && position.interaction === interaction &&
-      doc.activeElement === position.element && doc.hasFocus?.() !== false &&
-      (!presentsResult(position.element) && !changedReadPosition(position) || !selectingText());
+      !doc.hidden && doc.activeElement === position.element && doc.hasFocus?.() !== false &&
+      (!presentsResult(position.element) && !recoveringReadPosition(position) || !selectingText());
   };
   const clear = () => {
     current = null;
@@ -533,7 +652,11 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (current !== position || !owns(position)) return;
       const target = position.element;
       if (target.hidden || target.closest?.('[hidden]')) return;
-      revealDeliveryResult(doc, target, position.feedback);
+      if (position.decision) {
+        if (!available(target) || !immediateTarget(read, target, false)) return;
+        revealBounds(doc, decisionBounds(target, position.permission ? position.feedback : null));
+      } else if (changedReadPosition(position) && recoveryVisible()) revealBounds(doc, recoveryBounds(target));
+      else revealDeliveryResult(doc, target, position.feedback);
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
     });
@@ -542,15 +665,20 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     tab = null;
     if (tabExpiry !== null) { win.clearTimeout(tabExpiry); tabExpiry = null; }
   };
+  const expireTab = () => {
+    if (travel?.physicalReverse && !travel.arrived) cancelTravel();
+    forgetTab();
+  };
   // Selection can precede selectionchange. Check it at settlement and paint
   // as well as retiring the pending reveal when the event arrives.
   const leaveAction = () => {
     cancelTravel();
+    cancelCollapse();
     forgetTab();
     if (doc.activeElement === controls.send) sendPositionOwned = false;
     // A render can clear the queued frame while the action still owns
     // its original position. Invalidate that position as well.
-    if (presentsResult(doc.activeElement) || changedReadPosition(current) && current.element === doc.activeElement) {
+    if (presentsResult(doc.activeElement) || recoveringReadPosition(current) && current.element === doc.activeElement) {
       interaction++;
       clear();
     }
@@ -562,44 +690,187 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const localTabTarget = (from, backwards) => {
     const order = [...doc.querySelectorAll('button, summary')].filter(element =>
       !element.disabled && !(element.tabIndex < 0) && !element.closest('[hidden]'));
+    if (detailsHeading && from === detailsHeading && !backwards) return back;
+    if (returnedToDecision(from) && !backwards) return controls.send;
     const index = order.indexOf(from);
     return index < 0 ? null : order[index + (backwards ? -1 : 1)];
   };
   const travelTargetUsable = target => consent?.allowed() && actions.includes(target) &&
     usable(target) && !target.disabled && !(target.tabIndex < 0) && !target.closest('[hidden]') && target.isConnected;
+  const immediateTarget = (from, target, backward) =>
+    (localDetailsTarget(target) && (!consent || consent.allowed()) && localTabTarget(from, backward) === target) ||
+    (!backward && (from === read || returnedToDecision(from)) && target === controls.send &&
+      destination && !destination.hidden && (!consent || consent.allowed())) ||
+    (recoveryVisible() && (backward ? from === pair && target === read : from === read && target === pair));
+  const available = target => target && usable(target) && !target.disabled && !(target.tabIndex < 0) &&
+    !target.closest('[hidden]') && target.isConnected;
+  const plainKey = event => event.isTrusted && !event.defaultPrevented && !event.isComposing &&
+    !event.altKey && !event.ctrlKey && !event.metaKey;
+  const scrollLimit = () => {
+    const scroller = doc.scrollingElement;
+    return scroller?.scrollHeight - (scroller?.clientHeight ?? doc.documentElement?.clientHeight);
+  };
+  const ownsCollapse = ticket => doc.activeElement === pair && doc.hasFocus?.() && !doc.hidden && !selectingText() &&
+    pair.parentElement === disclosure && available(pair) && viewportHeight(doc) === ticket.height &&
+    consent.description().id === ticket.grant && !ticket.press.defaultPrevented &&
+    !ticket.release?.defaultPrevented && !ticket.click?.defaultPrevented;
+  const acceptCollapseScroll = position => {
+    if (!collapse?.click || disclosure.open || !ownsCollapse(collapse) || collapse.position !== collapse.startScroll) return false;
+    // Closing a long disclosure can clamp the document to its new maximum
+    // before either the toggle or the corresponding scroll notice arrives.
+    const maximum = scrollLimit();
+    if (!(maximum >= 0 && maximum < collapse.maximum && position < collapse.startScroll && Math.abs(position - maximum) < 1)) return false;
+    collapse.position = position;
+    return true;
+  };
+  const beginCollapse = (event, from) => {
+    const activation = event.key === 'Enter' && (event.code === 'Enter' && event.location === 0 ||
+      event.code === 'NumpadEnter' && event.location === 3) || event.key === ' ' && event.code === 'Space' && event.location === 0;
+    if (!activation || event.repeat || event.shiftKey || !disclosure?.open || from !== pair || event.target !== pair ||
+        doc.hidden || selectingText() || !available(pair) || !doc.scrollingElement || !win.requestAnimationFrame) return false;
+    readScroll();
+    clear();
+    collapse = {press: event, startScroll: scrollTop, position: scrollTop, maximum: scrollLimit(), height: viewportHeight(doc),
+      grant: consent.description().id};
+    return true;
+  };
+  const scheduleCollapse = () => {
+    if (!collapse?.release || !collapse.toggled || collapseFrame !== null) return;
+    const ticket = collapse;
+    collapseFrame = win.requestAnimationFrame(() => {
+      collapseFrame = null;
+      readScroll();
+      if (collapse !== ticket) return;
+      collapse = null;
+      if (disclosure.open || !ownsCollapse(ticket) || scrollTop !== ticket.position) return;
+      const bounds = pair.getBoundingClientRect();
+      if (bounds.bottom > bounds.top) revealBounds(doc, focusBounds(doc, pair));
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    });
+  };
+  const releaseCollapse = event => {
+    if (!collapse) return;
+    const {press} = collapse;
+    if (collapse.release || !plainKey(event) || event.repeat || event.shiftKey || event.target !== pair ||
+        event.key !== press.key || event.code !== press.code || event.location !== press.location || !ownsCollapse(collapse)) return cancelCollapse();
+    collapse.release = event;
+    scheduleCollapse();
+  };
+  const disclosureClick = event => {
+    if (travel?.physicalReverse) cancelTravel();
+    if (!collapse) return;
+    if (collapse.click || !event.isTrusted || event.defaultPrevented || event.target !== pair || event.detail !== 0 ||
+        event.button !== 0 || !disclosure.open || !ownsCollapse(collapse)) return cancelCollapse();
+    collapse.click = event;
+  };
+  const disclosureToggled = event => {
+    if (event.target !== disclosure) return;
+    if (travel?.physicalReverse) cancelTravel();
+    if (!collapse) return;
+    if (collapse.toggled || !collapse.click || !event.isTrusted || disclosure.open || !ownsCollapse(collapse) ||
+        event.oldState && event.oldState !== 'open' || event.newState && event.newState !== 'closed') return cancelCollapse();
+    collapse.toggled = true;
+    readScroll();
+    scheduleCollapse();
+  };
+  const physicalRecovery = () => recoveryVisible() && warning.isConnected && !warning.closest('[hidden]') &&
+    consent.feedback.isConnected && !consent.feedback.closest('[hidden]') && consent.description().state === 'allowed' &&
+    pair.parentElement === disclosure && !disclosure?.open && available(pair) && available(read) && localTabTarget(pair, true) === read;
+  const validTarget = ticket => ticket.immediate ? available(ticket.target) &&
+    immediateTarget(ticket.from, ticket.target, ticket.event.shiftKey) && (!ticket.physicalReverse ||
+      physicalRecovery() && consent.description().id === ticket.grant && warning.textContent === ticket.warningText) :
+    travelTargetUsable(ticket.target);
+  const finishImmediate = ticket => {
+    if (travel !== ticket) return;
+    readScroll();
+    if (travel !== ticket || !acceptTravelScroll(ticket.position) || ticket.event.defaultPrevented ||
+        ticket.release?.defaultPrevented || ticket.shiftRelease?.defaultPrevented || doc.activeElement !== ticket.target ||
+        !doc.hasFocus?.() || doc.hidden || selectingText() || !validTarget(ticket)) return cancelTravel();
+    if (!ticket.release) {
+      // The first Read-to-Send focus can paint before the browser scrolls.
+      // Keep that one native adjustment eligible until the same Tab releases.
+      if (ticket.from !== read || ticket.target !== controls.send) ticket.closed = true;
+      return;
+    }
+    ticket.closed = true;
+    travel = null;
+    const target = ticket.target;
+    if (target === controls.send) {
+      revealBounds(doc, decisionBounds(target));
+      sendPositionOwned = true;
+      // Only a completed immediate travel owns this decision on later reflow.
+      current = {...snapshot(target), decision: true};
+    } else if (localDetailsTarget(target)) revealBounds(doc, focusBounds(doc, target));
+    else revealBounds(doc, recoveryBounds(target));
+    scrollTop = doc.scrollingElement?.scrollTop;
+    rememberPairVisibility();
+  };
   const keyDown = event => {
-    cancelTravel();
-    forgetTab();
-    if (event.key !== 'Tab' || !event.isTrusted || event.defaultPrevented || event.isComposing ||
-        event.altKey || event.ctrlKey || event.metaKey || !doc.hasFocus?.()) return;
-    tab = {event, from: doc.activeElement};
-    if (consent && !event.repeat && event.code === 'Tab' && event.target === tab.from && !doc.hidden && !selectingText()) {
-      const target = localTabTarget(tab.from, event.shiftKey);
-      if (travelTargetUsable(target)) travel = {event, from: tab.from, target, startScroll: doc.scrollingElement?.scrollTop};
+    // Any newer key retires the previous automatic position, even when its
+    // default action is prevented. A genuine Tab can start new travel below.
+    cancelCollapse();
+    if (current?.decision || recoveringReadPosition(current)) leaveAction();
+    else {
+      cancelTravel();
+      forgetTab();
+    }
+    if (!plainKey(event) || !doc.hasFocus?.()) return;
+    const from = doc.activeElement;
+    if (beginCollapse(event, from)) return;
+    const physicalReverse = event.key === 'Unidentified' && event.shiftKey && event.code === 'Tab' && event.location === 0 &&
+      !event.repeat && from === pair && event.target === from && doc.querySelectorAll && physicalRecovery();
+    if (event.key !== 'Tab' && !physicalReverse) return;
+    // An ambiguous press never enters the general native Tab marker.
+    if (!physicalReverse) tab = {event, from};
+    if (!event.repeat && event.code === 'Tab' && event.target === from && !doc.hidden && !selectingText() &&
+        doc.querySelectorAll && win.requestAnimationFrame) {
+      const target = localTabTarget(from, event.shiftKey);
+      const startScroll = doc.scrollingElement?.scrollTop;
+      if (available(target) && immediateTarget(from, target, event.shiftKey)) {
+        const nodes = travelNodes(target);
+        travel = {event, from, target, startScroll, position: startScroll, immediate: true,
+          nodes, geometry: geometry(nodes, startScroll), initial: focusBounds(doc, target), height: viewportHeight(doc)};
+        if (physicalReverse) Object.assign(travel, {physicalReverse: true, grant: consent.description().id, warningText: warning.textContent});
+      } else if (!physicalReverse && consent && travelTargetUsable(target)) travel = {event, from, target, startScroll};
     }
     // Native sequential focus can follow key dispatch, but a later task must
     // not use this key to explain an unrelated focus restoration.
-    tabExpiry = win.setTimeout(forgetTab, 0);
+    tabExpiry = win.setTimeout(expireTab, 0);
   };
   const focusDeparted = event => {
+    cancelCollapse();
     if (!travel) return;
     if (travel.departed || !event.isTrusted || event.target !== travel.from || event.relatedTarget !== travel.target ||
         !doc.hasFocus?.() || doc.hidden || selectingText() || travel.event.defaultPrevented) cancelTravel();
     else travel.departed = true;
   };
   const keyUp = event => {
+    releaseCollapse(event);
     if (travel) {
       if (event.key === 'Shift' && travel.event.shiftKey && !travel.shiftRelease && event.isTrusted &&
-          !event.defaultPrevented && event.target === doc.activeElement) {
+          !event.defaultPrevented && event.target === doc.activeElement && (!travel.physicalReverse ||
+            plainKey(event) && !event.repeat && (event.code === 'ShiftLeft' || event.code === 'ShiftRight') &&
+              travel.arrived && event.target === travel.target && validTarget(travel))) {
         // Reverse travel can release Shift before releasing Tab.
         travel.shiftRelease = event;
       } else if (event.key === 'Tab' && event.code === travel.event.code && event.location === travel.event.location &&
           event.isTrusted && !event.defaultPrevented && !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          (!travel.physicalReverse || !event.repeat) &&
           event.shiftKey === (travel.event.shiftKey && !travel.shiftRelease) && !travel.shiftRelease?.defaultPrevented && !travel.release && travel.arrived &&
           event.target === travel.target && doc.activeElement === travel.target && doc.hasFocus?.() && !doc.hidden &&
-          !selectingText() && !travel.event.defaultPrevented && travelTargetUsable(travel.target) && win.requestAnimationFrame) {
+          !selectingText() && !travel.event.defaultPrevented && validTarget(travel) && win.requestAnimationFrame) {
         const completed = travel;
         completed.release = event;
+        if (completed.immediate) {
+          readScroll();
+          if (travel === completed) {
+            completed.closed = true;
+            if (travelFrame === null) travelFrame = win.requestAnimationFrame(() => { travelFrame = null; finishImmediate(completed); });
+          }
+          forgetTab();
+          return;
+        }
         travelFrame = win.requestAnimationFrame(() => {
           travelFrame = null;
           if (travel !== completed) return;
@@ -619,27 +890,37 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     if (event.key === 'Tab') forgetTab();
   };
   const focusChanged = event => {
+    cancelCollapse();
     const target = doc.activeElement;
     const navigated = tab && !tab.event.defaultPrevented && event.isTrusted &&
       event.target === target && target !== tab.from && doc.hasFocus?.();
+    const immediateCandidate = travel?.immediate;
     if (travel) {
-      if (navigated || !travel.departed || travel.arrived || !event.isTrusted || event.target !== travel.target ||
+      // Firefox's later sequential arrival retains its existing button-only
+      // reveal. It never acquires the immediate decision's position ownership.
+      if (travel.immediate && !navigated && consent && travel.target === controls.send) travel.immediate = false;
+      if ((travel.immediate ? !navigated && !travel.physicalReverse : navigated) || !travel.departed || travel.arrived || !event.isTrusted || event.target !== travel.target ||
           event.relatedTarget !== travel.from || target !== travel.target || !doc.hasFocus?.() || doc.hidden ||
-          selectingText() || travel.event.defaultPrevented || !travelTargetUsable(target)) cancelTravel();
+          selectingText() || travel.event.defaultPrevented || !validTarget(travel)) cancelTravel();
       else {
         travel.arrived = true;
         // Native focus can scroll synchronously before focusin; its subsequent
         // scroll event does not represent a second reading gesture.
         travel.nativeScrollPending = travel.startScroll !== doc.scrollingElement?.scrollTop;
+        if (travel.immediate) {
+          const arrived = travel;
+          if (!acceptTravelScroll(doc.scrollingElement?.scrollTop)) cancelTravel();
+          else travelFrame = win.requestAnimationFrame(() => { travelFrame = null; finishImmediate(arrived); });
+        }
       }
     }
     forgetTab();
     interaction++;
     scrollTop = doc.scrollingElement?.scrollTop;
-    sendPositionOwned = target === controls.send;
+    sendPositionOwned = target === controls.send && !immediateCandidate;
     rememberPairVisibility();
     clear();
-    if (navigated && (actions.includes(target) || target === allow || target === pair)) {
+    if (navigated && !immediateCandidate && (actions.includes(target) || target === allow || target === pair)) {
       current = snapshot(target, target === pair ? null : target === allow ? consent.feedback : status);
       schedule(current);
     }
@@ -647,10 +928,18 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   const scrolled = () => {
     readScroll();
     if (!travel) return;
+    if (travel.immediate) {
+      if (travel.position !== travel.startScroll) {
+        if (travel.scrollNotified) cancelTravel();
+        else travel.scrollNotified = true;
+      }
+      return;
+    }
     if (travel.arrived && travel.nativeScrollPending) travel.nativeScrollPending = false;
     else cancelTravel();
   };
   const resize = () => {
+    if (collapse && viewportHeight(doc) !== collapse.height) cancelCollapse();
     readScroll();
     // A disclosure that fit before resize can need a reveal without a new Tab.
     if (pairWasVisible && doc.activeElement === pair) {
@@ -659,18 +948,17 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     }
     schedule(current);
   };
-  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; cancelTravel(); forgetTab(); clear(); };
+  const blur = () => { interaction++; pairWasVisible = false; sendPositionOwned = false; cancelTravel(); cancelCollapse(); forgetTab(); clear(); };
   const visibilityChanged = () => { if (doc.hidden) blur(); };
   doc.addEventListener?.('keydown', keyDown, true);
   doc.addEventListener?.('keyup', keyUp, true);
   doc.addEventListener?.('pointerdown', leaveAction, true);
   doc.addEventListener?.('selectionchange', selectionChanged);
   doc.addEventListener?.('focusin', focusChanged);
-  if (consent) {
-    doc.addEventListener?.('focusout', focusDeparted);
-    doc.addEventListener?.('wheel', cancelTravel, true);
-    doc.addEventListener?.('touchmove', cancelTravel, true);
-  }
+  doc.addEventListener?.('focusout', focusDeparted);
+  doc.addEventListener?.('click', disclosureClick, true);
+  doc.addEventListener?.('toggle', disclosureToggled, true);
+  for (const type of ['wheel', 'touchmove', 'dragstart']) doc.addEventListener?.(type, leaveAction, true);
   doc.addEventListener?.('visibilitychange', visibilityChanged);
   win.addEventListener('blur', blur);
   win.addEventListener('scroll', scrolled, {passive: true});
@@ -679,6 +967,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
   return {
     started(kind) {
       cancelTravel();
+      cancelCollapse();
       readScroll();
       const element = controls[kind];
       current = !doc.hidden && doc.activeElement === element && doc.hasFocus?.() !== false ? snapshot(element) : null;
@@ -688,6 +977,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     },
     beforeRender(transition, layoutChange, permissionFeedback, readAgain) {
       cancelTravel();
+      cancelCollapse();
       let focus = null;
       const target = doc.activeElement;
       if (layoutChange === 'document-change' && consent && (doc.hidden || selectingText())) {
@@ -727,7 +1017,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (doc.hasFocus?.() === false || (doc.activeElement !== target && doc.activeElement !== doc.body)) return;
       if (focus.permissionLoss) {
         if (focus.reveal) {
-          current = moveFocus(read, focus.feedback, true);
+          current = {...moveFocus(read, focus.feedback, true), permissionFallback: true};
           schedule(current);
         } else read.focus({preventScroll: true});
         return;
@@ -746,18 +1036,27 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       if (transition || focus.permission || next || changedReadPosition(focus) || layoutChange === 'earlier-delivery' || layoutChange === 'delivery-settlement' ||
           layoutChange && (target === allow || target === pair)) schedule(current);
     },
+    revealDecision() {
+      const focused = focusBounds(doc, destination);
+      const decision = decisionBounds(controls.send, consent?.feedback, destination);
+      revealBounds(doc, decision.top <= focused.top && decision.bottom >= focused.bottom ? decision : focused);
+      scrollTop = doc.scrollingElement?.scrollTop;
+      rememberPairVisibility();
+    },
     layoutScrollSettled() {
       scrollTop = doc.scrollingElement?.scrollTop;
       rememberPairVisibility();
     },
     permissionStarted(target) {
       cancelTravel();
+      cancelCollapse();
       readScroll();
       return doc.activeElement === target && doc.hasFocus?.() !== false ? snapshot(target) : null;
     },
     ownsPermission: owns,
     permissionPending(position, feedback) {
       cancelTravel();
+      cancelCollapse();
       if (!owns(position)) return;
       current = snapshot(position.element, feedback, true);
       schedule(current);
@@ -765,8 +1064,14 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     ownsFocused(target) { return current?.element === target && owns(current); },
     permissionReturned(target, feedback, reveal) {
       cancelTravel();
+      cancelCollapse();
       if (reveal) {
         current = moveFocus(target, feedback, true);
+        // The permission prompt can leave Send visible while the local inbox
+        // and upgrade warning are just above the viewport.
+        if (target === controls.send && available(target) && immediateTarget(read, target, false)) {
+          current.decision = true;
+        }
         schedule(current);
       } else {
         target.focus({preventScroll: true});
@@ -774,6 +1079,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
     },
     dispose() {
       cancelTravel();
+      cancelCollapse();
       forgetTab();
       clear();
       doc.removeEventListener?.('keydown', keyDown, true);
@@ -781,11 +1087,10 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
       doc.removeEventListener?.('pointerdown', leaveAction, true);
       doc.removeEventListener?.('selectionchange', selectionChanged);
       doc.removeEventListener?.('focusin', focusChanged);
-      if (consent) {
-        doc.removeEventListener?.('focusout', focusDeparted);
-        doc.removeEventListener?.('wheel', cancelTravel, true);
-        doc.removeEventListener?.('touchmove', cancelTravel, true);
-      }
+      doc.removeEventListener?.('focusout', focusDeparted);
+      doc.removeEventListener?.('click', disclosureClick, true);
+      doc.removeEventListener?.('toggle', disclosureToggled, true);
+      for (const type of ['wheel', 'touchmove', 'dragstart']) doc.removeEventListener?.(type, leaveAction, true);
       doc.removeEventListener?.('visibilitychange', visibilityChanged);
       win.removeEventListener?.('blur', blur);
       win.removeEventListener?.('scroll', scrolled);
@@ -797,6 +1102,7 @@ function mountDeliveryPresentation(doc, controls, status, read, readStatus, cons
 
 // The cue is only a reading aid. When a name needs shortening, keep the
 // unabridged value in the selectable details from the same observation.
+const roleCueLimit = 46;
 function mountObservation(doc, preview) {
   const panel = doc.getElementById('read-panel'), identity = doc.getElementById('identity');
   const fields = Object.fromEntries(['title', 'employer', 'source', 'url', 'time', 'excerpt'].map(key => [key, doc.getElementById(key)]));
@@ -808,13 +1114,18 @@ function mountObservation(doc, preview) {
   }
   return observation => {
     preview.hidden = !observation;
+    const lever = observation?.schemaVersion === 2;
+    const compatibility = doc.getElementById('inbox-compatibility');
+    if (compatibility) compatibility.hidden = !lever;
+    const limit = doc.getElementById('excerpt-limit');
+    if (limit) limit.hidden = lever;
     if (identity) {
       identity.hidden = !observation;
       panel.setAttribute('data-preview', String(!!observation));
       if (observation) {
-        name('role', 'title', observation.title, 46);
-        name('company', 'employer', observation.employer ?? 'Employer not identified', 28);
-        cue.origin.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+        name('role', 'title', observation.title, roleCueLimit);
+        name('company', 'employer', lever ? 'Employer not captured' : observation.employer ?? 'Employer not identified', 28);
+        cue.origin.textContent = lever ? 'Lever · jobs.lever.co' : `Odoo Recruitment · Job ${observation.source.listingId}`;
         cue['read-time'].setAttribute('datetime', observation.observedAt);
         cue['read-time'].textContent = `Read ${observation.observedAt.slice(11, 19)} UTC`;
       } else {
@@ -827,16 +1138,141 @@ function mountObservation(doc, preview) {
       return;
     }
     fields.title.textContent = observation.title;
-    fields.employer.textContent = observation.employer ?? 'Employer not identified on this listing.';
-    fields.source.textContent = `Odoo Recruitment · Job ${observation.source.listingId}`;
+    fields.employer.textContent = lever ? 'Employer not captured.' : observation.employer ?? 'Employer not identified on this listing.';
+    fields.source.textContent = `${lever ? 'Lever' : 'Odoo Recruitment'} · Job ${observation.source.listingId}`;
     fields.url.textContent = observation.source.originalUrl;
     fields.time.textContent = `${observation.observedAt} (UTC)`;
-    fields.excerpt.textContent = observation.excerpt ?? 'Excerpt unavailable.';
+    fields.excerpt.textContent = lever ? 'Description not captured. Return to the job page to read it.' : observation.excerpt ?? 'Excerpt unavailable.';
   };
 }
 
-function showFeedback(element, text, described, announcement = element) {
-  if (element.textContent === text) return;
+function mountJobDecision(doc, presentation, send, destination, consent) {
+  const get = id => doc.getElementById(id);
+  const review = get('review-job-details'), back = get('back-to-decision'), heading = get('details-heading');
+  const role = get('full-title'), source = get('source'), job = get('job-identity'), jobId = get('job-id');
+  const address = get('url'), time = get('time');
+  if (!review || !back || !heading || !destination || !job || !jobId) return null;
+  const win = doc.defaultView;
+  const actions = [review, back];
+  const keys = new Map();
+  const position = () => doc.scrollingElement?.scrollTop;
+  const selected = () => doc.getSelection?.()?.isCollapsed === false;
+  const visible = node => node.isConnected && !node.hidden && !node.closest?.('[hidden]');
+  let current = null, pointer = null, movement = 0;
+  const decisionAvailable = () => current && (!consent || consent.allowed()) && visible(send) &&
+    send.getAttribute('aria-disabled') !== 'true' && !(send.tabIndex < 0) &&
+    !doc.hidden && doc.hasFocus?.() !== false;
+  const available = () => decisionAvailable() && !selected();
+  const mark = target => ({capture: current, target, movement, position: position()});
+  const live = input => input?.movement === movement && !input.finished;
+  const owns = input => live(input) && input.capture === current && input.position === position();
+  const activation = event => event.key === 'Enter' || event.key === ' ';
+  const keyDown = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const origin = keys.get(event.key);
+    if (event.repeat) {
+      if (!origin) keys.set(event.key, {});
+      else origin.finished = true;
+      if (actions.includes(event.target) || event.target === send && actions.includes(origin?.target)) event.preventDefault();
+      return;
+    }
+    const valid = actions.includes(event.target) && doc.activeElement === event.target && available() &&
+      !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    keys.set(event.key, valid ? mark(event.target) : {target: event.target});
+  };
+  const keyUp = event => {
+    if (!event.isTrusted || !activation(event)) return;
+    const input = keys.get(event.key);
+    // Native Space activation follows keyup in the same task.
+    win.setTimeout(() => { if (keys.get(event.key) === input) keys.delete(event.key); }, 0);
+  };
+  const pointerDown = event => {
+    if (!event.isTrusted) return;
+    // Native pointer focus can collapse an existing selection after pointerdown.
+    // Any new selection during the gesture still interrupts local navigation.
+    pointer = event.isPrimary && event.button === 0 && actions.includes(event.target) && decisionAvailable()
+      ? {...mark(event.target), id: event.pointerId, released: false} : null;
+  };
+  const pointerUp = event => {
+    if (!event.isTrusted) return;
+    if (!pointer || !event.isPrimary || event.button !== 0 || event.target !== pointer.target ||
+        event.pointerId !== pointer.id || !owns(pointer) || !available()) pointer = null;
+    else pointer.released = true;
+  };
+  const interrupt = () => { pointer = null; movement++; };
+  const selectionChanged = () => { if (selected()) interrupt(); };
+  const inputMoved = changed => [pointer, ...keys.values()].some(input => live(input) && changed(input));
+  const focusChanged = event => { if (inputMoved(input => event.target !== input.target)) interrupt(); };
+  const scrolled = () => {
+    const top = position();
+    if (inputMoved(input => input.position !== top)) interrupt();
+  };
+  const activate = (event, control, target) => {
+    if (!event.isTrusted || !available() || !visible(control) || !visible(target)) return;
+    if (event.detail > 0) {
+      if (!pointer?.released || pointer.target !== control || !owns(pointer)) return;
+      pointer = null;
+    } else {
+      if (event.detail !== 0 || doc.activeElement !== control ||
+          [...keys.values()].some(input => input.target !== control || !owns(input))) return;
+    }
+    for (const input of keys.values()) input.finished = true;
+    const visit = mark(target);
+    target.focus({preventScroll: true});
+    if (doc.activeElement !== target || !owns(visit) || !available() || !visible(target)) return;
+    if (target === destination) presentation.revealDecision();
+    else {
+      const headingBounds = focusBounds(doc, heading);
+      const title = role.getBoundingClientRect();
+      const readingEnd = headingBounds.top + viewportHeight(doc);
+      // When the title exceeds the available room, start reading at the heading.
+      const bounds = title.bottom > title.top && title.bottom > readingEnd
+        ? {top: headingBounds.top, bottom: readingEnd}
+        : includeBounds(doc, headingBounds, [role, job, address, time, back]);
+      revealBounds(doc, bounds);
+      presentation.layoutScrollSettled();
+    }
+  };
+  const open = event => activate(event, review, heading);
+  const close = event => activate(event, back, destination);
+  const inputListeners = {keydown: keyDown, keyup: keyUp, pointerdown: pointerDown, pointerup: pointerUp,
+    pointercancel: interrupt, wheel: interrupt, touchmove: interrupt, dragstart: interrupt,
+    focusin: focusChanged, selectionchange: selectionChanged, visibilitychange: interrupt};
+  for (const [type, listener] of Object.entries(inputListeners)) doc.addEventListener(type, listener, true);
+  win.addEventListener('blur', interrupt);
+  win.addEventListener('scroll', scrolled);
+  review.addEventListener('click', open);
+  back.addEventListener('click', close);
+  const render = (observation, eligible) => {
+    const next = eligible ? observation : null;
+    if (next === current) return;
+    current = next;
+    interrupt();
+    review.hidden = back.hidden = job.hidden = !current;
+    for (const target of [heading, destination]) {
+      if (current) target.setAttribute('tabindex', '-1');
+      else target.removeAttribute('tabindex');
+    }
+    jobId.textContent = current?.source.listingId ?? '';
+    if (observation?.schemaVersion === 2) {
+      role.hidden = !current && Array.from(observation.title).length <= roleCueLimit;
+      source.textContent = current ? 'Lever' : `Lever · Job ${observation.source.listingId}`;
+    }
+  };
+  return {render, dispose() {
+    render(null, false);
+    for (const [type, listener] of Object.entries(inputListeners)) doc.removeEventListener(type, listener, true);
+    win.removeEventListener('blur', interrupt);
+    win.removeEventListener('scroll', scrolled);
+    review.removeEventListener('click', open);
+    back.removeEventListener('click', close);
+    keys.clear();
+  }};
+}
+
+function showFeedback(element, text, described, announcement = element, updateMode = false) {
+  const updating = element.textContent !== text;
+  if (!updating && !updateMode) return;
   // Firefox ignores a live paragraph in the toolbar even as a description.
   // Leave the visible text plain when focus itself will convey the update.
   if (described) {
@@ -846,7 +1282,7 @@ function showFeedback(element, text, described, announcement = element) {
     announcement.setAttribute?.('aria-live', 'polite');
     announcement.setAttribute?.('aria-atomic', 'true');
   }
-  element.textContent = text;
+  if (updating) element.textContent = text;
 }
 
 function setDescription(control, ids) {
@@ -936,8 +1372,12 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const progress = {send: 'Sending this listing to Kareero…', retry: 'Retrying this send…', check: 'Checking review status…'};
   const hasDeliveryControls = deliverySection && deliveryStatus && deliveryMessage && Object.values(deliveryButtons).every(Boolean);
   presentation = deliveryClient && hasDeliveryControls
-    ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent) : null;
-  let displayedObservation, readPosition, lastReadState, changedHandoff = false;
+    ? mountDeliveryPresentation(doc, deliveryButtons, deliveryStatus, button, status, consent, destination, changedWarning) : null;
+  const jobDecision = presentation && (api.runtime?.id !== 'listing-inbox@kareero.org' || consent)
+    ? mountJobDecision(doc, presentation, deliveryButtons.send, destination, consent) : null;
+  let displayedObservation, readPosition, lastReadState, changedHandoff = false, replacementIdentity = false;
+  let chromiumChangedHandoff = false;
+  let lastPermissionAllowed = consent?.allowed();
   const plainReadFeedback = consent && doc.createElement('span');
   if (plainReadFeedback) {
     plainReadFeedback.id = 'read-permission-context';
@@ -965,6 +1405,7 @@ export function mountPopup(doc, api, firefoxConsent = null) {
   const view = {deliveryStarted: presentation?.started, dispose() {
     readPosition?.cancel();
     stopWatchingRoom();
+    jobDecision?.dispose();
     consent?.dispose();
     presentation?.dispose();
     descriptions?.dispose();
@@ -979,15 +1420,27 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     // Starting a new action renders without a layout change. Any reply that
     // keeps this exact preview can leave its existing Read reveal alone.
     const sameRead = preservesPreview && !!layoutChange;
-    if (lastReadState !== state && state === 'reading') {
+    const startedRead = lastReadState !== state && state === 'reading';
+    const finishedRead = lastReadState === 'reading' && state !== 'reading' && state !== 'changed';
+    if (lastPermissionAllowed && !consent?.allowed()) readPosition?.cancel();
+    lastPermissionAllowed = consent?.allowed();
+    if (startedRead) {
       readPosition?.cancel();
-      readPosition = followRead(doc, button, status);
-    } else if (lastReadState === 'reading' && state !== 'reading' && state !== 'changed') {
-      readPosition?.settle(!!observation);
-    } else if (state !== 'reading' && !sameRead) {
+      readPosition = followRead(doc, button, status, replacementIdentity);
+    } else if (!finishedRead && state !== 'reading' && !sameRead) {
       readPosition?.cancel();
       readPosition = null;
     }
+    if (state !== 'changed') replacementIdentity = false;
+    // Measure both sides of the synchronous owned render. Native anchoring
+    // from publication belongs to this render; a position already displaced
+    // before entering it belongs to another reader or layout.
+    const ownsReadLayout = startedRead || finishedRead;
+    if (ownsReadLayout) readPosition?.beforeLayout();
+    const readLayoutComplete = () => {
+      if (ownsReadLayout) readPosition?.afterLayout();
+      if (finishedRead) readPosition?.settle(!!observation);
+    };
     lastReadState = state;
     const sectionHidden = !delivery.visible || !!consent && !consent.allowed();
     // Paired Firefox already has Pair after the result. A stale preview needs Read first.
@@ -1010,12 +1463,22 @@ export function mountPopup(doc, api, firefoxConsent = null) {
     permissionAnchor = null;
     button.setAttribute('aria-disabled', String(state === 'reading'));
     if (scope && state !== 'reading') scope.hidden = state !== 'initial';
-    const permission = consent?.description();
+    let permission = consent?.description();
     const sendCanDescribeGrant = !sectionHidden && observation && delivery.send && !delivery.sendDisabled && !delivery.busy;
     const changedSend = changedWarning && consent && firefoxFeedback && layoutChange === 'document-change' &&
       state === 'changed' && consent.allowed() && !delivery.visible && !delivery.earlierReceipt &&
       deliveryFocus?.element === deliveryButtons.send;
-    const updateReadFeedback = next => {
+    const chromiumWarningCurrent = state === 'changed' && !delivery.visible &&
+      !delivery.earlierReceipt && !delivery.received && !delivery.previous && !delivery.busy;
+    const chromiumChangedSend = enabled && !consent && !firefoxFeedback && !!deliveryFocus &&
+      layoutChange === 'document-change' && chromiumWarningCurrent &&
+      deliveryFocus.element === deliveryButtons.send && !deliveryButtons.send.hidden &&
+      deliveryButtons.send.getAttribute('aria-disabled') !== 'true';
+    const canDescribeChromiumChange = chromiumChangedSend && !doc.hidden &&
+      doc.getSelection?.()?.isCollapsed !== false;
+    const updateReadFeedback = (next, describeChromiumChange = chromiumChangedHandoff) => {
+      const wasChromiumChange = chromiumChangedHandoff;
+      chromiumChangedHandoff = chromiumWarningCurrent && describeChromiumChange;
       // Only the disappearing, owned Send without earlier delivery chooses
       // this presentation. The warning then stays before Read until a new Read.
       if (changedWarning && consent && firefoxFeedback) {
@@ -1026,7 +1489,10 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       }
       const readFeedback = changedHandoff || (state === 'stale' && !sectionHidden && !delivery.received) ? '' : message;
       const describeRead = changedHandoff || firefoxFeedback && doc.activeElement === button && doc.hasFocus?.() !== false && !!readFeedback;
-      if (changedHandoff) readContext = changedWarning.id;
+      if (chromiumChangedHandoff || wasChromiumChange) {
+        readContext = chromiumChangedHandoff ? 'status' : scope && !scope.hidden ? 'read-scope' : '';
+        setDescription(button, readContext);
+      } else if (changedHandoff) readContext = changedWarning.id;
       else if (scope && status.textContent !== readFeedback) {
         readContext = describeRead ? 'status' : scope.hidden ? '' : 'read-scope';
         if (!consent) setDescription(button, readContext);
@@ -1052,22 +1518,25 @@ export function mountPopup(doc, api, firefoxConsent = null) {
         describeReadAction();
         if (plainReadFeedback.textContent !== plain) plainReadFeedback.textContent = plain;
       }
-      showFeedback(status, readFeedback, describeRead);
+      showFeedback(status, readFeedback, describeRead || chromiumChangedHandoff, status,
+        chromiumChangedHandoff !== wasChromiumChange);
     };
-    if (!changedSend) updateReadFeedback();
+    if (!changedSend && !chromiumChangedSend) updateReadFeedback();
     if (observation !== displayedObservation) {
+      if (ownsReadLayout) { readPosition?.afterLayout(); readPosition?.beforeLayout(); }
       displayedObservation = observation;
       showObservation(observation);
+      if (ownsReadLayout) readPosition?.afterLayout();
     }
-    if (!hasDeliveryControls) return;
+    if (!hasDeliveryControls) { readLayoutComplete(); return; }
     deliverySection.hidden = sectionHidden;
     deliverySection.setAttribute('data-previous', String(delivery.previous && !sectionHidden));
     // Showing a sibling inside a live region can announce the receipt twice.
     // Keep this send and its next step in one update. An earlier receipt
     // cannot tell someone to review a newer, unsent listing.
     const openInbox = delivery.received && !delivery.busy && !(delivery.previous && observation);
-    const result = progress[delivery.busy] ?? (openInbox
-      ? delivery.result + '\nOpen Browser inbox in Kareero.' : delivery.result);
+    const result = progress[delivery.busy] ?? (openInbox && delivery.inboxNextStep
+      ? delivery.result + '\n' + delivery.inboxNextStep : delivery.result);
     deliveryStatus.hidden = !result;
     if (previous) previous.hidden = !delivery.previous;
     if (earlier) earlier.hidden = !delivery.earlierReceipt;
@@ -1089,8 +1558,34 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       // Earlier pending actions can stay visible while the newer preview is read.
       control.tabIndex = delivery.earlierActionPending ? -1 : 0;
     }
-    const next = presentation?.replacement(deliveryFocus, sectionHidden);
-    if (changedSend) updateReadFeedback(next);
+    jobDecision?.render(observation, state === 'preview' && observation?.schemaVersion === 2 &&
+      sendCanDescribeGrant && !delivery.earlierActionPending);
+    let next = presentation?.replacement(deliveryFocus, sectionHidden);
+    const ownsReadDestination = () =>
+      !doc.hidden && doc.hasFocus?.() !== false && doc.getSelection?.()?.isCollapsed !== false &&
+      (doc.activeElement === send || doc.body && doc.activeElement === doc.body) &&
+      button.isConnected && button.parentNode && !button.hidden && !button.disabled &&
+      !(button.tabIndex < 0) && button.getAttribute('aria-disabled') !== 'true' && !button.closest('[hidden]');
+    const ownsChangedRead = () => {
+      const grant = consent?.description();
+      return consent?.allowed() && grant?.state === 'allowed' && grant.id === permission?.id && ownsReadDestination();
+    };
+    if (changedSend) {
+      if (next === button && !ownsChangedRead()) next = null;
+      permission = consent.description();
+      if (!changedHandoff && next === button) {
+        // Finish the recovery before Firefox can queue a description event on
+        // the connected Read. Preserve the native object and its actual slot,
+        // including text nodes and the hidden permission context.
+        const parent = button.parentNode, sibling = button.nextSibling;
+        button.remove();
+        try {
+          updateReadFeedback(next);
+        } finally {
+          parent.insertBefore(button, sibling);
+        }
+      } else updateReadFeedback(next);
+    }
     const owner = next ?? (doc.hasFocus?.() !== false ? doc.activeElement : null);
     const history = delivery.previous ? 'previous-send delivery-message' : 'delivery-message';
     const cue = 'role company origin read-time destination';
@@ -1148,8 +1643,24 @@ export function mountPopup(doc, api, firefoxConsent = null) {
       button.hidden = state === 'stale' && showReadAgain;
     }
     if (anchor) restorePopupLayout(doc, preview, anchor);
+    if (chromiumChangedSend) {
+      if (next === button && (!canDescribeChromiumChange || !ownsReadDestination())) next = null;
+      updateReadFeedback(next, next === button);
+    }
     if (anchor || deliveryFocus) presentation?.layoutScrollSettled();
+    if (changedSend && next === button && !ownsChangedRead()) next = null;
+    if (chromiumChangedSend && next === button && !ownsReadDestination()) {
+      next = null;
+      updateReadFeedback(next, false);
+    }
     if (deliveryFocus) presentation.settle(transition, deliveryFocus, next, layoutChange, changedHandoff ? changedWarning : null);
+    // Both delivery popups can return from an unsent, replaced listing. The
+    // paired warning's placement and accessible description stay independent
+    // of whether the next explicit Read reveals its refreshed identity.
+    if (state === 'changed' && (changedHandoff || enabled && !consent && layoutChange === 'document-change' &&
+        !delivery.visible && !delivery.earlierReceipt && deliveryFocus?.element === send && next === button &&
+        doc.activeElement === button && !doc.hidden && doc.hasFocus?.() !== false)) replacementIdentity = true;
+    readLayoutComplete();
   }};
   controller = createController({api, view, delivery: deliveryClient});
   button.addEventListener('click', event => { if (event.isTrusted) return controller.read(); });

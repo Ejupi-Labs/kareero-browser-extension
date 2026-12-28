@@ -43,6 +43,16 @@ test('refuses to replace a prior stage or any pre-existing content', () => {
   assert.equal(readFileSync(path.join(staged, 'user-note.txt'), 'utf8'), 'preserve');
 });
 
+const leverId = '7b0c2f1e-4a5d-4c3b-9e2a-1f6d8c7b5a40';
+const leverUrl = 'https://jobs.lever.co/example/' + leverId;
+function observed(url, observedAt) {
+  return url === leverUrl
+    ? {schemaVersion: 2, title: 'Synthetic Lever job', employer: null, excerpt: null, observedAt,
+      source: {kind: 'lever-posting', origin: 'https://jobs.lever.co', listingId: leverId, originalUrl: url}}
+    : {schemaVersion: 1, title: 'Synthetic Safari listing', employer: null, excerpt: 'A controlled example.',
+      observedAt, source: {kind: 'odoo-recruitment', origin: 'http://127.0.0.1:18669', listingId: '1', originalUrl: url}};
+}
+
 function popup({ access = true, replaced = false, missingDocument = false, url = FIXTURE_URL } = {}) {
   const elements = new Map([...html.matchAll(/id="([\w-]+)"/g)].map(([, id]) =>
     [id, { textContent: '', hidden: false, attributes: new Map(), handlers: new Map(),
@@ -68,10 +78,7 @@ function popup({ access = true, replaced = false, missingDocument = false, url =
       }
       assert.deepEqual(target.documentIds, [id]);
       calls.push('extract');
-      return [{ frameId: 0, documentId: id, result: {kind: 'preview', observation: {
-        schemaVersion: 1, title: 'Synthetic Safari listing', employer: null, excerpt: 'A controlled example.',
-        observedAt: request.args[1], source: {kind: 'odoo-recruitment', origin: 'http://127.0.0.1:18669',
-        listingId: '1', originalUrl: url}}} }];
+      return [{ frameId: 0, documentId: id, result: {kind: 'preview', observation: observed(url, request.args[1])} }];
     } }
   };
   const controller = mountPopup(doc, api);
@@ -114,6 +121,19 @@ for (const [name, options, expectedState] of [
     p.controller.dispose();
   });
 }
+
+test('the staged page names both sources and shows the excerpt limit only for an excerpt', async () => {
+  assert.match(html, /id="read-scope"[^>]*>[^<]*public Lever job[^<]*Odoo example[^<]*browser/);
+  for (const [url, limitHidden] of [[leverUrl, true], [FIXTURE_URL, false]]) {
+    const p = popup({ url });
+    await p.click(true);
+    assert.equal(p.elements.get('preview').hidden, false);
+    assert.equal(p.elements.get('excerpt-limit').hidden, limitHidden);
+    assert.equal(p.elements.get('url').textContent, url);
+    assert.equal(p.native(), 0);
+    p.controller.dispose();
+  }
+});
 
 test('the preview-only toolbar shows the same identity before manual copy guidance', async () => {
   assert.match(html, /class="surface listing-preview"/);

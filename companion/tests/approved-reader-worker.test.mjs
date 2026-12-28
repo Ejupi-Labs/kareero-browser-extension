@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { registerApprovedReader } from '../src/approved-reader-worker.mjs';
 
 function fixture() {
-  let dispatch;
+  let dispatch, connect;
   let windowReads = 0;
   const unusedEvent = { addListener() {} };
   const extensionId = 'ecmebohahpppjkdmbelpjhgjajogncjk';
@@ -14,6 +14,7 @@ function fixture() {
       id: extensionId,
       getURL: path => extensionRoot + path,
       onMessage: { addListener: listener => { dispatch = listener; } },
+      onConnect: { addListener: listener => { connect = listener; } },
       connectNative: () => assert.fail('A browser without an eligible window cannot attach.'),
     },
     tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent },
@@ -22,7 +23,7 @@ function fixture() {
       getLastFocused: async () => { windowReads++; return null; },
     },
   });
-  return { dispatch, origin, windowReads: () => windowReads };
+  return { dispatch, connect, origin, windowReads: () => windowReads };
 }
 
 test('only the packaged toolbar page can request the approved-read lifecycle', async () => {
@@ -33,8 +34,10 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
     { ...origin, id: 'foreign-extension' },
   ]) {
     assert.equal(dispatch({ type: 'start_approved_read' }, sender, assert.fail), false);
+    assert.equal(dispatch({ type: 'approved_read_recovery' }, sender, assert.fail), false);
   }
   for (const message of [
+    { type: 'approved_read_recovery', readId: 'draft' },
     { type: 'attach' },
     { type: 'portal_attach' },
     { type: 'portal_submit' },
@@ -45,13 +48,14 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
   ]) {
     assert.equal(dispatch(message, origin, assert.fail), false);
   }
+  const recovery = [];
+  assert.equal(dispatch({ type: 'approved_read_recovery' }, origin, value => recovery.push(value)), false);
+  assert.deepEqual(recovery, [{ state: 'none' }]);
   assert.equal(windowReads(), 0);
 
-  const started = await new Promise(resolve => {
-    assert.equal(dispatch({ type: 'start_approved_read' }, origin, resolve), true);
-  });
-  assert.deepEqual(started, { state: 'unavailable' });
-  assert.equal(windowReads(), 1);
+  // Open now requires a live popup challenge on a single initiating port.
+  assert.equal(dispatch({ type: 'start_approved_read' }, origin, assert.fail), false);
+  assert.equal(windowReads(), 0);
   const unboundApproval = await new Promise(resolve => {
     assert.equal(dispatch({ type: 'approve_read_origin', readId: 'draft', granted: true }, origin, resolve), true);
   });
@@ -59,4 +63,17 @@ test('only the packaged toolbar page can request the approved-read lifecycle', a
   const reply = [];
   assert.equal(dispatch({ type: 'end' }, origin, value => reply.push(value)), false);
   assert.deepEqual(reply, [{ state: 'ended' }]);
+});
+
+test('decision ports refuse untrusted senders and have no work without a current offer', () => {
+  const { connect, origin, windowReads } = fixture();
+  for (const sender of [origin, { ...origin, id: 'foreign-extension' },
+    { ...origin, url: origin.url.replace('approved-reader', 'browser-session') },
+    { ...origin, tab: { id: 8 } }]) {
+    let closed = 0;
+    connect({ name: 'approved_read_decision', sender, disconnect: () => { closed++; },
+      onMessage: { addListener: assert.fail } });
+    assert.equal(closed, 1);
+  }
+  assert.equal(windowReads(), 0);
 });

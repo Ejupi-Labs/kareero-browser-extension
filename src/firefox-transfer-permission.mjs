@@ -59,6 +59,9 @@ export function mountFirefoxConsent(doc, api, changed, presentation = {}) {
   let state, answerVersion = 0;
   const setStatus = (next, text, live = false) => {
     state = next;
+    // Layout follows the displayed answer. Only the permission check grants delivery.
+    if (next === 'allowed') status.setAttribute('data-allowed', 'true');
+    else status.removeAttribute?.('data-allowed');
     if (live) {
       status.setAttribute('role', 'status');
       status.setAttribute('aria-live', 'polite');

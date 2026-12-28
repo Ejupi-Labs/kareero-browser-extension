@@ -1298,3 +1298,258 @@ test('Retry after contention separates grant use, occupied result and later rece
     assert.equal(/reached Kareero/.test(view().delivery.message), lost);
   });
 });
+
+const leverCapture = {
+  ...capture, observation: {
+    schemaVersion: 2, title: 'Technicienne de laboratoire – Genève', employer: null, excerpt: null,
+    observedAt: '2026-04-20T08:30:45.123Z',
+    source: { origin: 'https://jobs.lever.co', kind: 'lever-posting', listingId: '46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d',
+      originalUrl: 'https://jobs.lever.co/linden-lab/46c6285e-c15b-4bdb-b7eb-9cf1f990bd9d' },
+  },
+};
+const supportFor = sent => ({ version: 1, kind: 'LISTING_SUPPORT_RESULT', exchangeId: sent.exchangeId,
+  schemaVersion: 2, sourceKind: 'lever-posting' });
+
+function pairedFirefoxLever({ pauseAt = null, retry = false } = {}) {
+  const addon = 'listing-inbox@kareero.org', popup = 'moz-extension://' + id(87) + '/popup.html';
+  const previous = {
+    version: 1, operationId, attemptExchangeId: attempt, approvedAt: Date.now(), initialRefused: false,
+    payloadSha256: retry ? 'a3c5a45b90dd31379afe92b2d99553819cb9e5965fcef23638c7f30b6d6708a0' : digest,
+    receipt: retry ? null : commit, priorReceipt: null, prepared: false,
+  };
+  let stored = structuredClone(previous), allowed = true, focused = true, activeId = capture.binding.tabId;
+  const paused = latch(), resume = latch(), sent = [], writes = [];
+  let listener, didPause = false;
+  async function pause(boundary) {
+    if (didPause || pauseAt !== boundary) return;
+    didPause = true;
+    paused.open();
+    await resume.wait;
+  }
+  const tabs = { onActivated: browserEvent(), onUpdated: browserEvent(), onRemoved: browserEvent(),
+    query: async () => [{ id: activeId, windowId: 3, active: true, url: leverCapture.observation.source.originalUrl }] };
+  const windows = { onFocusChanged: browserEvent(), get: async id => ({ id, focused }) };
+  const permissions = { onRemoved: browserEvent(), onAdded: browserEvent(),
+    getAll: async () => allowed ? { permissions: ['nativeMessaging'], data_collection: ['browsingActivity', 'websiteContent'] } : {} };
+  const runtime = {
+    id: addon, getURL: () => popup, onMessage: { addListener: fn => { listener = fn; } },
+    sendMessage: request => listener(request, { id: addon, url: popup }),
+    async sendNativeMessage(host, request) {
+      assert.equal(host, HOST_NAME);
+      sent.push(request);
+      if (request.kind === 'STATUS') return retry
+        ? answer(request, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: freshEmpty(), retryExchangeId: id(62) })
+        : answer(request, 'RECORDED_FOR_THIS_SEND', { ...commit, currentSlot: freshEmpty() });
+      if (request.kind === 'LISTING_SUPPORT') {
+        await pause('support');
+        return supportFor(request);
+      }
+      return answer(request, 'COMMITTED', { commitReceiptId: id(91), committedExchangeId: request.exchangeId });
+    },
+  };
+  const api = {
+    runtime, tabs, windows, permissions,
+    storage: { local: {
+      get: async () => stored ? { listingDelivery: structuredClone(stored) } : {},
+      set: async value => {
+        stored = structuredClone(value.listingDelivery);
+        writes.push(structuredClone(stored));
+        if (stored.operationId !== previous.operationId || retry) await pause(stored.prepared ? 'prepare' : 'promote');
+      },
+      remove: async () => { stored = null; writes.push(null); },
+    } },
+    scripting: { executeScript: async () => [{ frameId: 0, documentId: capture.binding.documentId,
+      result: { kind: 'preview', observation: leverCapture.observation } }] },
+  };
+  installDelivery(api, hasFirefoxTransfer);
+  const client = createDeliveryClient(api, true);
+  return {
+    client, sent, writes, previous, stored: () => stored, paused, resume,
+    listeners: () => [tabs.onActivated, tabs.onUpdated, tabs.onRemoved, windows.onFocusChanged, permissions.onRemoved]
+      .reduce((sum, event) => sum + event.size, 0),
+    async start() {
+      const checked = await client.check(operationId);
+      assert.equal(retry ? checked.canRetry : checked.canSend, true);
+      return { result: retry ? client.retry(leverCapture, checked.retryToken) : client.send(leverCapture, id(10)) };
+    },
+    switchTabAndReturn() {
+      activeId = 8;
+      tabs.onActivated.emit({ tabId: activeId, windowId: 3 });
+      activeId = capture.binding.tabId;
+      tabs.onActivated.emit({ tabId: activeId, windowId: 3 });
+    },
+    removeAndRestorePermission() {
+      allowed = false;
+      permissions.onRemoved.emit({ permissions: ['nativeMessaging'] });
+      allowed = true;
+      permissions.onAdded.emit({ permissions: ['nativeMessaging'] });
+    },
+    loseAndRestoreWindowFocus() {
+      focused = false;
+      windows.onFocusChanged.emit(-1);
+      focused = true;
+      windows.onFocusChanged.emit(3);
+    },
+    reloadSameAddress() {
+      tabs.onUpdated.emit(activeId, { status: 'loading' });
+      tabs.onUpdated.emit(activeId, { status: 'complete' });
+    },
+  };
+}
+
+for (const [label, change] of [
+  ['tab switches away and back', h => h.switchTabAndReturn()],
+  ['permission is removed and restored', h => h.removeAndRestorePermission()],
+  ['window focus leaves and returns', h => h.loseAndRestoreWindowFocus()],
+  ['the same address reloads', h => h.reloadSameAddress()],
+]) test(`Firefox withholds the public posting when ${label} during support`, async () => {
+  const h = pairedFirefoxLever({ pauseAt: 'support' });
+  const { result } = await h.start();
+  await h.paused.wait;
+  change(h);
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+for (const boundary of ['prepare', 'promote']) test(`Firefox restores the previous receipt when approval changes during ${boundary} write`, async () => {
+  const h = pairedFirefoxLever({ pauseAt: boundary });
+  const { result } = await h.start();
+  await h.paused.wait;
+  h.removeAndRestorePermission();
+  h.switchTabAndReturn();
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+test('Firefox preserves the original granted Lever retry when permission is restored during support', async () => {
+  const h = pairedFirefoxLever({ pauseAt: 'support', retry: true });
+  const { result } = await h.start();
+  await h.paused.wait;
+  h.removeAndRestorePermission();
+  h.resume.open();
+  assert.equal((await result).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT']);
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(h.stored(), h.previous);
+  assert.equal(h.listeners(), 0);
+});
+
+test('Firefox completes a still-current public posting and releases its attempt listeners', async () => {
+  const h = pairedFirefoxLever();
+  const { result } = await h.start();
+  assert.equal((await result).outcome, 'COMMITTED');
+  assert.deepEqual(h.sent.map(request => request.kind), ['STATUS', 'LISTING_SUPPORT', 'SUBMIT']);
+  assert.deepEqual(h.stored().receipt, { commitReceiptId: id(91), committedExchangeId: h.sent.at(-1).exchangeId });
+  assert.equal(h.listeners(), 0);
+});
+
+test('asks the paired receiver without content, then recovers one lost Lever receipt on Check', async () => {
+  const h = harness();
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : null);
+  await h.broker(message('load'));
+  assert.equal(h.outbound.length, 0);
+  const lost = await h.broker(message('send', leverCapture));
+  assert.equal(lost.outcome, 'UNCONFIRMED');
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT']);
+  const [probe, submit] = h.outbound;
+  assert.deepEqual(probe, { kind: 'LISTING_SUPPORT', version: 1, exchangeId: probe.exchangeId });
+  assert.equal(new Set([probe.exchangeId, submit.exchangeId, submit.operationId]).size, 3);
+  assert.equal(submit.payloadSha256, 'a3c5a45b90dd31379afe92b2d99553819cb9e5965fcef23638c7f30b6d6708a0');
+  assert.deepEqual(submit.payload, leverCapture.observation);
+  assert.doesNotMatch(JSON.stringify(h.dataWrites), /Technicienne|jobs\.lever|linden-lab/);
+  const reopened = h.create();
+  h.host(sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { commitReceiptId: receiptId,
+    committedExchangeId: submit.exchangeId, currentSlot: { state: 'MATCHING_CURRENT', checkedAt: observedCheck } }));
+  assert.equal((await reopened(message('check'))).received, true);
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT', 'STATUS']);
+  assert.equal(h.outbound[2].operationId, submit.operationId);
+  assert.equal(h.outbound[2].payloadSha256, submit.payloadSha256);
+});
+
+test('missing or contradictory support never replaces a previous receipt or sends a public job', async () => {
+  for (const respond of [() => null, () => { throw new Error('Older host'); },
+    () => new Promise(() => {}), sent => ({ ...supportFor(sent), exchangeId: id(87) }),
+    sent => ({ ...supportFor(sent), schemaVersion: 1 }), sent => ({ ...supportFor(sent), version: 2 }),
+    sent => ({ ...supportFor(sent), kind: 'STATUS_RESULT' }), sent => ({ ...supportFor(sent), sourceKind: 'other' }),
+    sent => ({ ...supportFor(sent), received: true })]) {
+    const h = harness();
+    h.host(sent => answer(sent, 'COMMITTED', commit));
+    assert.equal((await h.broker(message('send', capture))).received, true);
+    h.host(sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { ...commit, currentSlot: empty }));
+    assert.equal((await h.broker(message('check'))).canSend, true);
+    const previous = structuredClone(h.share()), writes = h.dataWrites.length;
+    h.host(respond);
+    const withheld = await h.broker(message('send', leverCapture, null, id(10)));
+    assert.equal(withheld.outcome, 'SUPPORT_UNAVAILABLE');
+    assert.equal(withheld.operationToken, previous.operationId);
+    assert.equal(withheld.received, true);
+    assert.equal(withheld.canCheck, true);
+    assert.equal(h.dataWrites.length, writes);
+    assert.deepEqual(h.share(), previous);
+    assert.deepEqual(h.outbound.map(item => item.kind), ['SUBMIT', 'STATUS', 'LISTING_SUPPORT']);
+  }
+});
+
+test('checks the exact page on each side of the capability wait without reserving the send', async () => {
+  const h = harness();
+  h.current(false);
+  assert.equal((await h.broker(message('send', leverCapture))).outcome, 'STALE_PREVIEW');
+  assert.equal(h.outbound.length, 0);
+  h.current(true);
+  h.host(sent => { h.current(false); return supportFor(sent); });
+  assert.equal((await h.broker(message('send', leverCapture))).outcome, 'STALE_PREVIEW');
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT']);
+  assert.deepEqual(h.dataWrites, []);
+});
+
+test('a later deliberate Lever retry rechecks support and preserves the exact granted operation', async () => {
+  const h = harness();
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : null);
+  await h.broker(message('send', leverCapture));
+  h.host(sent => answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: empty, retryExchangeId: id(62) }));
+  const status = await h.broker(message('check'));
+  assert.equal(status.canRetry, true);
+  const saved = structuredClone(h.share());
+  h.host(() => null);
+  assert.equal((await h.broker(message('retry', leverCapture, status.retryToken))).outcome, 'SUPPORT_UNAVAILABLE');
+  assert.deepEqual(h.share(), saved);
+  h.host(sent => sent.kind === 'LISTING_SUPPORT' ? supportFor(sent) : answer(sent, 'COMMITTED', {
+    commitReceiptId: receiptId, committedExchangeId: sent.exchangeId }));
+  const confirmed = await h.broker(message('retry', leverCapture, status.retryToken));
+  assert.equal(confirmed.received, true);
+  assert.deepEqual(h.outbound.map(item => item.kind), ['LISTING_SUPPORT', 'SUBMIT', 'STATUS', 'LISTING_SUPPORT', 'LISTING_SUPPORT', 'SUBMIT']);
+  assert.equal(h.outbound.at(-1).operationId, operationId);
+  assert.equal(h.outbound.at(-1).exchangeId, status.retryToken);
+});
+
+test('rechecks the actual Lever address and visible content in the reviewed document and top frame', async () => {
+  const { binding, observation: job } = leverCapture;
+  const approved = { ...canonicalListing(job), binding };
+  const page = { id: 7, windowId: 3, active: true, url: job.source.originalUrl };
+  const reads = [];
+  let top = job;
+  const api = {
+    tabs: { query: async () => [page], onActivated: browserEvent() },
+    windows: { onFocusChanged: browserEvent(), get: async id => ({ id, focused: true }) },
+    scripting: { executeScript: async ({ target, args }) => {
+      reads.push(args);
+      return [{ frameId: 0, documentId: binding.documentId,
+        result: { kind: 'preview', observation: target.documentIds ? job : top } }];
+    } },
+  };
+  assert.equal(await captureIsCurrent(api, approved), true);
+  assert.deepEqual(reads, Array(2).fill([page.url, job.observedAt, true]));
+  top = { ...job, title: 'Other position' };
+  assert.equal(await captureIsCurrent(api, approved), false);
+  page.url += '/apply';
+  const before = reads.length;
+  assert.equal(await captureIsCurrent(api, approved), false);
+  assert.equal(reads.length, before);
+});
