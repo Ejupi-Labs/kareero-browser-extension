@@ -8,14 +8,22 @@
   <script type="module" src="browser-session-popup.mjs"></script>
 </head>
 <body>
-  <main class="surface">
-    <h1>Kareero Companion</h1>
-    <button id="attachment" type="button">Attach this tab</button>
-    <button id="attachment-with-receipt" type="button" class="secondary">Attach and verify a Lever receipt</button>
-    <button id="approved-read" type="button">Open approved page</button>
-    <button id="allow-origin" type="button" class="secondary" hidden>Allow access to this site</button>
+  <main class="surface site-session">
+    <header>
+      <img src="icons/kareero-32.png" width="32" height="32" alt="">
+      <h1>Kareero Companion</h1>
+    </header>
+    <p class="prompt">Open the page you approved in Kareero.</p>
+    <button id="approved-read" type="button" aria-disabled="true">Open approved page</button>
+    <p id="status" role="status" aria-live="polite" aria-atomic="true"></p>
+    <p id="requested-site" dir="ltr" hidden></p>
+    <button id="allow-origin" type="button" aria-describedby="requested-site" hidden>Allow access to this site</button>
     <button id="stop" type="button" class="secondary">End session</button>
-    <p id="status" role="status" aria-live="polite"></p>
+    <section aria-labelledby="attach-title">
+      <h2 id="attach-title">Use the current tab</h2>
+      <button id="attachment" type="button" class="secondary" aria-disabled="true">Attach this tab</button>
+      <button id="attachment-with-receipt" type="button" class="secondary" aria-disabled="true">Attach and verify a Lever receipt</button>
+    </section>
   </main>
 </body>
 </html>

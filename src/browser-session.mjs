@@ -356,22 +356,35 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
   const api = globalThis.chrome;
   const session = browserSession(api);
   const automatic = automaticReader(api);
+  const popup = api.runtime.getURL('browser-session.html');
+  api.runtime.onConnect.addListener(port => {
+    if (port.name === 'approved_read_open') {
+      automatic.observeOpen(port, popup, () => session.isOpen());
+      return;
+    }
+    if (port.name !== 'approved_read_decision') return;
+    const { sender } = port;
+    if (sender?.id !== api.runtime.id || sender.url !== popup || sender.tab) {
+      port.disconnect();
+      return;
+    }
+    automatic.observeDecision(port);
+  });
   api.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id === api.runtime.id && message?.type === 'hosted_application_navigation') {
       respond(session.markNavigation(message, sender));
       return false;
     }
-    if (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL('browser-session.html') || sender.tab) return false;
+    if (sender.id !== api.runtime.id || sender.url !== popup || sender.tab) return false;
+    if (exactKeys(message, ['type']) && message.type === 'approved_read_recovery') {
+      respond(automatic.recovery());
+      return false;
+    }
     if (exactKeys(message, ['type']) && message.type === 'end') {
       session.end();
       automatic.end();
       respond({ state: 'ended' });
       return false;
-    }
-    if (exactKeys(message, ['type']) && message.type === 'start_approved_read') {
-      if (session.isOpen()) { respond({ state: 'unavailable' }); return false; }
-      automatic.start().then(respond);
-      return true;
     }
     if (exactKeys(message, ['type', 'readId', 'granted']) && message.type === 'approve_read_origin'
         && typeof message.granted === 'boolean') {

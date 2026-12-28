@@ -74,3 +74,7 @@ Start with the paired read and recovery proof, then a public read-only source an
 [Chrome Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) · [Temporary tab access](https://developer.chrome.com/docs/extensions/develop/concepts/activeTab) · [Optional permissions](https://developer.chrome.com/docs/extensions/reference/api/permissions) · [Document-targeted scripting](https://developer.chrome.com/docs/extensions/reference/api/scripting)
 
 The future fill uses the reviewed vault contract at Harness commit 0eaf53b280384117ac8f09cb5ff04bf4bebe8930. Evaluate the shared [secret-free qualification vectors](credential-vectors.json) in both repositories. Test password bytes must be generated in memory under controlled qualification and omitted from diagnostics.
+
+## Return after a site access decision
+
+Follow [the approved-site decision and recovery flow](recover-an-approved-site-decision.md). The local popup may ask whether an earlier access decision needs to be ended. Keep the original three approved-read messages to the native host and the existing packaged scope. Verify the trusted sender, explicit decision, keyboard path, refusal and late responses before a fresh start.

@@ -386,3 +386,43 @@ test('the distributable application wire rejects credential and registration fra
     assert.equal(portalCommand({ ...frame, action: { kind: 'form', route, command: { kind } } }, context, pageUrl, origin), null);
   }
 });
+
+test('only the Browser Session popup may ask for passive site decision recovery', async () => {
+  let dispatch, connect;
+  const unusedEvent = { addListener() {} };
+  const id = 'full-extension';
+  const getURL = path => `chrome-extension://${id}/${path}`;
+  const popup = { id, url: getURL('browser-session.html') };
+  const before = globalThis.chrome;
+  globalThis.chrome = {
+    runtime: { id, getURL, onMessage: { addListener: fn => { dispatch = fn; } },
+      onConnect: { addListener: fn => { connect = fn; } },
+      connectNative: () => assert.fail('Passive recovery connected to the native host.') },
+    tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent,
+      query: () => assert.fail('Passive recovery queried browser tabs.') },
+    windows: { onFocusChanged: unusedEvent,
+      getLastFocused: () => assert.fail('Passive recovery queried browser windows.') },
+    permissions: { contains: () => assert.fail('Passive recovery queried permissions.') },
+  };
+  try { await import('../src/browser-session.mjs?popup-recovery'); }
+  finally { globalThis.chrome = before; }
+  const message = { type: 'approved_read_recovery' };
+  for (const sender of [
+    { ...popup, id: 'foreign-extension' },
+    { ...popup, url: getURL('approved-reader.html') },
+    { ...popup, tab: { id: 8 } },
+  ]) assert.equal(dispatch(message, sender, assert.fail), false);
+  assert.equal(dispatch({ ...message, readId: 'untrusted' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'start_approved_read' }, popup, assert.fail), false);
+  const responses = [];
+  assert.equal(dispatch(message, popup, value => responses.push(value)), false);
+  assert.deepEqual(responses, [{ state: 'none' }]);
+
+  for (const sender of [popup, { ...popup, id: 'foreign-extension' },
+    { ...popup, url: getURL('approved-reader.html') }, { ...popup, tab: { id: 8 } }]) {
+    let closed = 0;
+    connect({ name: 'approved_read_decision', sender, disconnect: () => { closed++; },
+      onMessage: { addListener: assert.fail } });
+    assert.equal(closed, 1);
+  }
+});
