@@ -255,6 +255,26 @@ button.secondary:hover { filter: brightness(.92); }
 .site-session #requested-site { margin-top: .35rem; font-weight: 650; unicode-bidi: isolate; }
 .site-session section { border-top: 1px solid var(--border); margin-top: 1.15rem; padding-top: .9rem; }
 .site-session h2 { margin: 0; font-size: .94rem; line-height: 1.4; color: var(--muted); }
+.full-companion :is(.prompt, h2, button) { font-size: 1rem; line-height: 1.4; }
+.full-companion :is(.prompt, button) { margin-top: .8rem; }
+.full-companion button:focus-visible { outline-width: 4px; }
+.full-companion section { border-top: 2px solid var(--border); margin-top: 1.2rem; padding-top: .8rem; }
+.site-session #receipt-identity {
+  margin: 1rem 0 0;
+  padding-block: .75rem;
+  border-block: 1px solid var(--border);
+  line-height: 1.4;
+}
+.site-session #receipt-identity div + div { margin-block-start: .55rem; }
+.site-session #receipt-identity dt { font-size: .92rem; color: var(--muted); }
+.site-session #receipt-identity dd {
+  margin: .08rem 0 0;
+  font-weight: 600;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+  hyphens: none;
+}
+.site-session #receipt-posting { font-family: ui-monospace, monospace; font-size: .94rem; }
 @media (forced-colors: active) {
   .site-session button[aria-disabled="true"] { border-color: GrayText; color: GrayText; }
   .site-session button:focus-visible { outline-color: Highlight; }

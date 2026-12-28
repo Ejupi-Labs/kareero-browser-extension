@@ -53,7 +53,7 @@ async function toolbar([, worker, page]) {
     windows: { getLastFocused: async () => ({ ...host }), get: async () => ({ ...host }),
       onFocusChanged: event(), onRemoved: event() },
     tabs: { query: async () => [{ ...tab }], create: input => actions.push(input),
-      onUpdated: event(), onRemoved: event(), onActivated: event(), onReplaced: event() },
+      onUpdated: event(), onRemoved: event(), onActivated: event(), onReplaced: event(), onDetached: event() },
     permissions: { contains: async query => { permissions.push(query); return false; },
       request: query => actions.push(query) },
     scripting: { executeScript: input => actions.push(input) },
@@ -68,7 +68,7 @@ async function toolbar([, worker, page]) {
       else delete globalThis[key];
     }
   }
-  const watched = [api.tabs.onUpdated, api.tabs.onRemoved, api.tabs.onActivated, api.tabs.onReplaced,
+  const watched = [api.tabs.onUpdated, api.tabs.onRemoved, api.tabs.onActivated, api.tabs.onReplaced, api.tabs.onDetached,
     api.windows.onFocusChanged, api.windows.onRemoved];
   const counts = () => watched.map(item => item.count());
   const initial = counts();

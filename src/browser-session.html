@@ -8,7 +8,7 @@
   <script type="module" src="browser-session-popup.mjs"></script>
 </head>
 <body>
-  <main class="surface site-session">
+  <main class="surface site-session full-companion">
     <header>
       <img src="icons/kareero-32.png" width="32" height="32" alt="">
       <h1>Kareero Companion</h1>
@@ -23,6 +23,25 @@
       <h2 id="attach-title">Use the current tab</h2>
       <button id="attachment" type="button" class="secondary" aria-disabled="true">Attach this tab</button>
       <button id="attachment-with-receipt" type="button" class="secondary" aria-disabled="true">Attach and verify a Lever receipt</button>
+      <div id="receipt-details" hidden>
+        <dl id="receipt-identity">
+          <div>
+            <dt>Lever site</dt>
+            <dd id="receipt-origin" dir="ltr"></dd>
+          </div>
+          <div>
+            <dt>Employer in the address</dt>
+            <dd id="receipt-employer" dir="ltr"></dd>
+          </div>
+          <div>
+            <dt>Posting ID</dt>
+            <dd id="receipt-posting" dir="ltr"></dd>
+          </div>
+        </dl>
+        <p id="receipt-scope">Chrome gives the extension access to network requests. Kareero uses it to check a Lever receipt for this session only. Allowing access does not submit your application.</p>
+      </div>
+      <button id="allow-receipt" type="button" aria-describedby="receipt-identity receipt-scope" hidden>Allow receipt verification</button>
+      <button id="cancel-receipt" type="button" class="secondary" hidden>Cancel attachment</button>
     </section>
   </main>
 </body>
