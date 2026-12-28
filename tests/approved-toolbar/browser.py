@@ -68,7 +68,9 @@ STAGES = ('application-ready', 'toolbar-open', 'decision', 'cancel', 'returned',
           'refusal-unverified', 'recovery-unverified', 'offer-expired')
 
 
-FAILURE_STAGES = ('fixture-blank', 'fixture-fetch', 'fixture-loaded', 'fixture-identity', 'fixture-network',
+FAILURE_STAGES = ('fixture-blank', 'fixture-fetch', 'fixture-identity', 'fixture-network',
+                  'fixture-target', 'fixture-order', 'fixture-commit', 'fixture-loader', 'fixture-title',
+                  'fixture-completion', 'fixture-command', 'fixture-encoding', 'fixture-bytes',
                   'native-owner', 'native-toolbar', 'native-menu', 'native-action', 'native-key',
                   'popup-binding', 'popup-identity', 'popup-key', 'popup-edges', 'popup-focus',
                   'popup-visual', 'popup-decision', 'popup-cancel', 'popup-recovery', 'native-entry',

@@ -78,30 +78,123 @@ class ReceiptComparison(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 page.response(paused() | change, 'frame')
 
+    def navigate(self, fault=None):
+        # Exercise the real pipe dispatcher, event observer, polling and body
+        # comparison. Only pipe transport, elapsed time and later UI are inert.
+        targets = page.ApplicationTargets()
+        tab = dict(type='page', targetId='tab', browserContextId='context', url='about:blank')
+        worker = dict(type='service_worker', targetId='worker', url=targets.worker_url)
+        known = targets.verify([tab, worker], popup_allowed=False)
+        toolbar = Mock(targets=targets)
+        toolbar.live_targets.return_value = known
+        toolbar.attach.return_value = 'session'
+        pipe = toolbar.client = browser.Pipe.__new__(browser.Pipe)
+        pipe.deadline, pipe.number, pipe.targets = 10, 0, targets
+        pipe.observer = pipe.eval_phase = None
+        clock = [0.]
+        events, calls = [], []
+        self.calls = calls
+        self.proof = Mock()
+        frame = dict(id='frame', loaderId='after', url=page.ADDRESS, securityOrigin=page.ORIGIN)
+        if fault == 'document':
+            frame['url'] += '?changed'
+        commit = dict(sessionId='session', method='Page.frameNavigated', params=dict(frame=frame))
+        load = dict(sessionId='session', method='Page.loadEventFired', params=dict(timestamp=1))
+        if fault == 'foreign':
+            load['sessionId'] = 'another'
+        stop = dict(sessionId='session', method='Page.frameStoppedLoading', params=dict(frameId='frame'))
+        tab = tab | dict(url=page.ADDRESS, title=page.TITLE)
+
+        def send(method, params, session_id, deadline):
+            pipe.number += 1
+            calls.append(method)
+            answer = dict(id=pipe.number, result={})
+            if session_id is not None:
+                answer['sessionId'] = session_id
+            if method == 'Page.getFrameTree':
+                answer['result'] = dict(frameTree=dict(frame=dict(id='frame', loaderId='before', url='about:blank')))
+            elif method == 'Page.navigate':
+                self.assertEqual(params, dict(url=page.ADDRESS, frameId='frame'))
+                events.append(dict(sessionId='session', method='Fetch.requestPaused', params=paused()))
+                return pipe.number
+            elif method == 'Fetch.fulfillRequest':
+                self.assertEqual(params, page.response(paused(), 'frame'))
+                events.append(answer)
+                if fault == 'stale':
+                    events.append(load)
+                if fault != 'missing-commit':
+                    events.append(commit)
+                events.append(dict(sessionId='session', id=pipe.number-1,
+                                   result=dict(frameId='frame', loaderId='wrong' if fault == 'loader' else 'after')))
+                return pipe.number
+            elif method == 'Target.getTargets':
+                self.assertLessEqual(deadline, 3)
+                # The exact title is already available in the first poll.
+                if calls.count(method) == 2 and fault not in ('missing-commit', 'missing-load'):
+                    if fault == 'replacement':
+                        events.append(commit)
+                    events.append(load)
+                    if fault == 'duplicate':
+                        events.append(load)
+                    if fault != 'missing-stop':
+                        events.append(stop if fault != 'frame' else stop | dict(params=dict(frameId='other')))
+                answer['result'] = dict(targetInfos=[worker, tab if fault != 'title' else tab | dict(title='Other')])
+                if fault == 'targets':
+                    answer['result']['targetInfos'].append(tab)
+            elif method == 'Page.getResourceContent':
+                self.assertEqual((session_id, params), ('session', dict(frameId='frame', url=page.ADDRESS)))
+                self.assertEqual(calls.count('Target.getTargets'), 2)
+                self.assertLessEqual(deadline, 5)
+                answer['result'] = dict(base64Encoded=fault == 'encoding',
+                                        content='changed' if fault == 'bytes' else page.BODY.decode())
+                if fault == 'command':
+                    del answer['result']
+                    answer['error'] = dict(code=-1, message='private')
+                if fault == 'late-load':
+                    events.append(load)
+            else:
+                self.assertIn(method, ('Page.enable', 'Fetch.enable'))
+            events.append(answer)
+            return pipe.number
+
+        pipe.send = send
+        pipe.message = lambda deadline: events.pop(0)
+        with patch.object(time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(time, 'sleep', side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)):
+            document = page.Document(toolbar)
+            document.prove = self.proof
+            document.navigate()
+        return document
+
     def test_paused_navigation_is_answered_before_reply_and_never_continued(self):
-        document = page.Document.__new__(page.Document)
-        document.targets = page.ApplicationTargets()
-        document.session, document.frame, document.original = 'session', 'frame', 'before'
-        document.loader = document.committed = None
-        client = document.client = Mock(deadline=time.monotonic() + 10)
-        client.send.side_effect = [1, 2]
-        client.message.side_effect = [
-            dict(sessionId='session', method='Fetch.requestPaused', params=paused()),
-            dict(sessionId='session', id=2, result={}),
-            dict(sessionId='session', id=1, result=dict(frameId='frame', loaderId='after'))]
-        document.loaded = Mock(return_value=True)
-        document.prove = Mock()
-        document.call = Mock(side_effect=[{}, {}, dict(base64Encoded=False, content=page.BODY.decode())])
-        document.navigate()
-        self.assertEqual([item.args[0] for item in client.send.call_args_list],
-                         ['Page.navigate', 'Fetch.fulfillRequest'])
-        self.assertEqual([item.args[0] for item in document.call.call_args_list],
-                         ['Page.enable', 'Fetch.enable', 'Page.getResourceContent'])
+        document = self.navigate()
+        self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate',
+                                     'Fetch.fulfillRequest', 'Target.getTargets', 'Target.getTargets',
+                                     'Page.getResourceContent'])
+        self.proof.assert_called_once_with(access=False)
         for event in (dict(method='Fetch.requestPaused', params=paused()),
                       dict(method='Page.frameNavigated', params={'frame': {'id': 'changed'}}),
                       dict(method='Page.frameDetached')):
             with self.assertRaises(browser.BrowserFailure):
                 document.observe(dict(sessionId='session', **event))
+
+    def test_failed_load_never_replaces_the_document_or_repeats_readback(self):
+        for fault, label in (('stale', 'order'), ('duplicate', 'order'), ('frame', 'order'),
+                             ('document', 'order'), ('foreign', 'order'),
+                             ('replacement', 'order'), ('missing-commit', 'commit'), ('loader', 'loader'),
+                             ('missing-load', 'completion'), ('missing-stop', 'completion'), ('title', 'title'),
+                             ('targets', 'target'), ('bytes', 'bytes'), ('command', 'command'),
+                             ('encoding', 'encoding'), ('late-load', 'order')):
+            with self.subTest(fault=fault):
+                with self.assertRaises(browser.BrowserFailure) as refusal:
+                    self.navigate(fault)
+                self.assertEqual(str(refusal.exception), 'fixture-' + label)
+                self.assertIn(str(refusal.exception), browser.FAILURE_STAGES)
+                self.assertEqual(self.calls.count('Page.navigate'), 1)
+                self.assertEqual(self.calls.count('Fetch.fulfillRequest'), 1)
+                read = fault in ('bytes', 'encoding', 'command', 'late-load')
+                self.assertEqual(self.calls.count('Page.getResourceContent'), int(read))
+                self.proof.assert_not_called()
 
     def test_no_different_page_context_duplicate_or_return_to_blank(self):
         targets = page.ApplicationTargets()

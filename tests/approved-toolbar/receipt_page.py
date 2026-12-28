@@ -1,5 +1,6 @@
 """One fixed document fulfilled over the isolated browser pipe, without a network fallback."""
 import base64
+import math
 import time
 
 import browser
@@ -74,6 +75,8 @@ class Document:
         self.session = toolbar.attach(known['blank'])
         self.frame, self.original = self.tree('about:blank')
         self.loader = self.committed = None
+        self.completed = self.stopped = self.readback = False
+        self.missing = 'fixture-target'
         self.client.observer = self.observe
 
     def call(self, method, params=None):
@@ -92,18 +95,38 @@ class Document:
         if method.startswith('Fetch.'):
             # No request other than the one paused inside navigate may be answered.
             raise browser.BrowserFailure('fixture-network')
-        if method == 'Target.detachedFromTarget':
-            require(params.get('sessionId') != self.session)
-        if event.get('sessionId') != self.session:
-            return
-        if method == 'Page.frameNavigated':
-            frame = params['frame']
-            require(self.targets.intercepted and self.committed is None and frame['id'] == self.frame
-                    and frame['url'] == ADDRESS and not frame.get('parentId') and not frame.get('unreachableUrl')
-                    and not frame.get('urlFragment') and frame['securityOrigin'] == ORIGIN)
-            self.committed = frame['loaderId']
-        require(method not in ('Page.frameAttached', 'Page.frameDetached', 'Page.navigatedWithinDocument',
-                               'Page.javascriptDialogOpening', 'Inspector.detached', 'Inspector.targetCrashed'))
+        with browser.boundary('fixture-order'):
+            if method == 'Target.detachedFromTarget':
+                require(params.get('sessionId') != self.session)
+            if event.get('sessionId') != self.session:
+                require(self.readback or not method.startswith('Page.'))
+                return
+            if method == 'Page.frameNavigated':
+                frame = params['frame']
+                require(self.targets.intercepted and self.committed is None and frame['id'] == self.frame
+                        and frame['url'] == ADDRESS and not frame.get('parentId') and not frame.get('unreachableUrl')
+                        and not frame.get('urlFragment') and frame['securityOrigin'] == ORIGIN)
+                self.committed = self.check_loader(frame.get('loaderId'), self.loader)
+            elif method == 'Page.frameStartedLoading':
+                require(params['frameId'] == self.frame and self.committed is None)
+            elif method == 'Page.loadEventFired':
+                # This signal has no frame ID. Require the same page session,
+                # its sole commit and the matching top-level stop as well.
+                stamp = params.get('timestamp')
+                require(self.committed and not self.completed and type(stamp) in (float, int)
+                        and math.isfinite(stamp) and stamp > 0)
+                self.completed = True
+            elif method == 'Page.frameStoppedLoading':
+                require(self.completed and not self.stopped and params['frameId'] == self.frame)
+                self.stopped = True
+            require(method not in ('Page.frameAttached', 'Page.frameDetached', 'Page.navigatedWithinDocument',
+                                   'Page.javascriptDialogOpening', 'Inspector.detached', 'Inspector.targetCrashed'))
+
+    def check_loader(self, loader, expected):
+        with browser.boundary('fixture-loader'):
+            require(self.targets.valid_identity(loader) and loader != self.original
+                    and (expected is None or expected == loader))
+            return loader
 
     def navigate(self):
         require(not self.targets.intercepted and not self.loader)
@@ -121,10 +144,10 @@ class Document:
                 require(number in pending)
                 result = browser.read_reply(event, number, self.session)
                 if number == navigation:
-                    require(self.targets.intercepted and not result.get('errorText') and not result.get('isDownload')
-                            and result['frameId'] == self.frame and self.targets.valid_identity(result.get('loaderId'))
-                            and result['loaderId'] != self.original)
-                    self.loader = result['loaderId']
+                    with browser.boundary('fixture-order'):
+                        require(self.targets.intercepted and not result.get('errorText')
+                                and not result.get('isDownload') and result['frameId'] == self.frame)
+                    self.loader = self.check_loader(result.get('loaderId'), self.committed)
                 else:
                     require(result == {})
                 pending.remove(number)
@@ -135,19 +158,40 @@ class Document:
                 pending.add(client.send('Fetch.fulfillRequest', payload, self.session, end))
             else:
                 self.observe(event)
-                self.targets.event(event['method'], event.get('params', {}))
+                with browser.boundary('fixture-target'):
+                    self.targets.event(event['method'], event.get('params', {}))
         require(time.monotonic() < end and self.targets.intercepted and self.loader)
-        with browser.boundary('fixture-loaded'):
-            require(browser.wait_for(self.loaded, end, 3))
-            result = self.call('Page.getResourceContent', {'frameId': self.frame, 'url': ADDRESS})
-            require(result.get('base64Encoded') is False and result.get('content') == BODY.decode('ascii'))
-            self.prove(access=False)
+        poll_end = min(end, time.monotonic() + 3)
+        if not browser.wait_for(lambda: self.loaded(poll_end), poll_end, 3):
+            raise browser.BrowserFailure(self.missing)
+        with browser.boundary('fixture-command'):
+            require(time.monotonic() < end and not self.readback)
+            result = client.request('Page.getResourceContent', {'frameId': self.frame, 'url': ADDRESS},
+                                    session=self.session, absolute=end)
+            require(time.monotonic() < end)
+        with browser.boundary('fixture-encoding'):
+            require(result.get('base64Encoded') is False)
+        with browser.boundary('fixture-bytes'):
+            require(result.get('content') == BODY.decode('ascii'))
+        self.readback = True
+        self.prove(access=False)
 
-    def loaded(self):
-        infos = self.client.request('Target.getTargets')['targetInfos']
-        self.targets.verify(infos, popup_allowed=False)
-        return self.targets.application and self.committed == self.loader and any(
-            t['targetId'] == self.targets.blank and t.get('title') == TITLE for t in infos)
+    def loaded(self, deadline):
+        with browser.boundary('fixture-target'):
+            infos = self.client.request('Target.getTargets', absolute=deadline)['targetInfos']
+            self.targets.verify(infos, popup_allowed=False)
+            tab = next(t for t in infos if t['targetId'] == self.targets.blank)
+        if not self.targets.application:
+            self.missing = 'fixture-target'
+        elif self.committed is None:
+            self.missing = 'fixture-commit'
+        elif tab.get('title') != TITLE:
+            self.missing = 'fixture-title'
+        elif not self.stopped:
+            self.missing = 'fixture-completion'
+        else:
+            return True
+        return False
 
     def prove(self, *, access):
         with browser.boundary('fixture-identity'):
