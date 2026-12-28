@@ -1,6 +1,7 @@
 """Inert controls for the read-only evidence and the held synthetic greeting."""
 import base64
 import copy
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -41,19 +42,28 @@ def display(label, revision='changed'):
             'focus':frames.FOCUS[label],'controls':frames.controls(busy)}
 
 
-def report(revision='changed'):
-    keys = [['Tab','',OPEN],['Enter',OPEN,OPEN],['Escape',OPEN,'']]
-    if revision == 'original':
-        keys.extend([['Tab','',OPEN],['Tab',OPEN,STOP]])
-    else:
+def pair():
+    return {'before':'matched','after':'matched','position':'same','landmarks':{'before':None,'after':None}}
+
+
+def report(revision='changed', initial_tab=True, reopened_tab=True):
+    keys = []
+    if initial_tab:
+        keys.append(['Tab','',OPEN])
+    first = len(keys)
+    keys.extend([['Enter',OPEN,OPEN],['Escape',OPEN,'']])
+    if reopened_tab:
         keys.append(['Tab','',STOP])
     keys.extend([['Enter',STOP,STOP],['Reverse',STOP,OPEN]])
+    labels = ['initial']*(first+1) + ['checking'] + ['reopened']*(1+int(reopened_tab)) + ['ended','ended']
+    gates = [{'label':label,'focus':before,'keys':i,'us':i*100+20,'physical':pair(),'detached':key=='Escape'}
+             for i, (label, (key,before,_)) in enumerate(zip(labels,keys+[[None,OPEN,None]]))]
     records = {}
-    for name,count in zip(frames.FOCUS,(1,2,len(keys)-2,len(keys))):
-        records[name] = {'keys':count,'display':display(name,revision),'hash':'a'*64,'us':count*100+10}
-    return {'native':{'entries':1,'messages':1,'grants':0,'hello':204,
+    for name,count in zip(frames.FOCUS,(first,first+1,len(keys)-2,len(keys))):
+        records[name] = {'keys':count,'display':display(name,revision),'hash':'a'*64,'us':count*100+20}
+    return {'native':{'entries':1,'messages':1,'grants':0,'hello':(first+1)*100+4,
                       'live':(len(keys)-2)*100+30,'eof':(len(keys)-1)*100+7},
-            'stages':list(recovery.STAGES), 'revision':revision, 'appearance':'light',
+            'stages':list(recovery.STAGES), 'revision':revision, 'appearance':'light', 'gates':gates,
             'frames':records, 'keys':[[*key,i*100-20,i*100] for i,key in enumerate(keys,1)],
             'complete':True,'failure':None,'confirmedUs':(len(keys)-1)*100+15}
 
@@ -63,8 +73,10 @@ class EvidenceTests(unittest.TestCase):
         for revision in ('original','changed'):
             proof = report(revision)
             recovery.validate(proof,'light',revision)
-            other = 'changed' if revision == 'original' else 'original'
-            proof['frames']['reopened']['display'] = display('reopened',other)
+            for first in (True,False):
+                for second in (True,False):
+                    recovery.validate(report(revision,first,second),'light',revision)
+            proof['frames']['reopened']['display']['controls'] = frames.controls(False)
             with self.assertRaises(browser.BrowserFailure):
                 recovery.validate(proof,'light',revision)
 
@@ -92,7 +104,8 @@ class EvidenceTests(unittest.TestCase):
     def test_only_a_closed_failure_with_a_verified_prefix(self):
         proof = report()
         proof.update(native=None, stages=proof['stages'][:3], complete=False, failure='popup-dismissal',
-                     keys=proof['keys'][:2],confirmedUs=None)
+                     keys=proof['keys'][:2],gates=proof['gates'][:3],confirmedUs=None)
+        proof['gates'][-1]['detached'] = False
         del proof['frames']['reopened'],proof['frames']['ended']
         recovery.validate(proof,'light','changed')
         proof['failure']='private'
@@ -317,12 +330,13 @@ class EvidenceTests(unittest.TestCase):
         visit = object.__new__(recovery.Visit)
         visit.keys,visit.owner,visit.display = [],OPEN,Mock()
         visit.t, visit.client, visit.appearance = Mock(popup_session='action'), Mock(), 'light'
-        visit.guard, visit.state = Mock(), Mock(return_value=display('initial'))
+        visit.snapshot = Mock(return_value=(display('initial'),{}))
         visit.client.request.side_effect = ValueError()
-        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-view-capture$'):
-            visit.press('Enter',OPEN)
+        visit.epoch = 10
+        with patch.object(presentation,'embedded'), self.assertRaisesRegex(browser.BrowserFailure, '^popup-view-capture$'):
+            visit.sample(Mock(deadline=100),Mock())
         visit.client.request.assert_called_once_with('Page.captureScreenshot',
-            {'format':'png','fromSurface':False,'captureBeyondViewport':False},session='action')
+            {'format':'png','fromSurface':True,'captureBeyondViewport':False},session='action',absolute=100)
         visit.display.press.assert_not_called()
 
     def test_substituted_native_owner_stops_before_view_capture_or_input(self):
@@ -331,9 +345,10 @@ class EvidenceTests(unittest.TestCase):
         visit.t, visit.client = Mock(frame_id='same'), Mock()
         visit.t.frame.return_value = 'same'
         visit.guard, visit.inventory, visit.window = Mock(), Mock(), ('focused','client')
-        with patch.object(browser,'focused_window',return_value=('other','client')), \
+        visit.epoch = 10
+        with patch.object(recovery,'require_action_view'), patch.object(browser,'focused_window',return_value=('other','client')), \
                 self.assertRaisesRegex(browser.BrowserFailure, '^popup-binding$'):
-            visit.press('Enter',OPEN)
+            visit.sample(Mock(),Mock())
         visit.client.request.assert_not_called()
         visit.display.press.assert_not_called()
 
@@ -390,9 +405,10 @@ class EvidenceTests(unittest.TestCase):
     def test_disabled_or_missing_owner_stops_before_input(self):
         visit = object.__new__(recovery.Visit)
         visit.keys,visit.owner,visit.display = [],OPEN,Mock()
-        visit.foreground = Mock(side_effect=browser.BrowserFailure('popup-screen'))
-        with self.assertRaises(browser.BrowserFailure):
-            visit.press('Enter',OPEN)
+        visit.t, visit.label, visit.bind_popup = Mock(), 'initial', Mock()
+        visit.sample = Mock(side_effect=browser.BrowserFailure('popup-screen'))
+        with patch.object(paint,'observe'), self.assertRaises(browser.BrowserFailure):
+            visit.episode(Mock(), 'initial')
         visit.display.press.assert_not_called()
 
 
@@ -459,7 +475,7 @@ class InitialObservationTests(unittest.TestCase):
     def test_only_the_empty_refusal_can_leave_the_display(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            proof = {'native':None,'revision':'changed','appearance':'light','complete':False,
+            proof = {'native':None,'revision':'original','appearance':'dark','complete':False,
                      'stages':['browser-ready'],'frames':{},'keys':[],'confirmedUs':None,
                      'failure':'screen-initial-verified'}
             def read(item, limit):
@@ -469,7 +485,7 @@ class InitialObservationTests(unittest.TestCase):
             def output(value):
                 (folder/'visit.json').write_text(json.dumps(value))
                 (folder/'status').write_text((value['failure'] or 'retired')+'\n')
-                return recovery.visit_output(folder,'light','changed',read)
+                return recovery.visit_output(folder,'dark','original',read)
             self.assertEqual(output(proof),(proof,{}))
             for invalid in (report(), {**proof,'stages':[]}, {**proof,'failure':'native-live'},
                             {**proof,'native':{}}, {**proof,'failure':'unknown'},
@@ -776,11 +792,11 @@ class DocumentObservationTests(unittest.TestCase):
 
     def test_late_entry_or_expired_retirement_leaves_no_image(self):
         data,_,image = self.fixture(overrun=True)
-        reason,png = frames.document_pixels(self.encoded(image),data,'changed','dark')
+        reason,png = frames.document_pixels(self.encoded(image),data,'original','dark')
         with tempfile.TemporaryDirectory() as name, patch.object(browser,'markers') as markers, \
                 patch.object(recovery.time,'monotonic',return_value=10):
             folder = Path(name)
-            t = Mock(revision='changed')
+            t = Mock(revision='original')
             t.live_targets.return_value = {'worker':1,'blank':2}
             visit = recovery.Visit(t,'dark',folder)
             visit.stages = ['browser-ready']
@@ -798,8 +814,8 @@ class DocumentObservationTests(unittest.TestCase):
 
     def test_document_receipt_rechecks_paint_class_and_exact_bytes(self):
         data,_,image = self.fixture(overrun=True)
-        reason,png = frames.document_pixels(self.encoded(image),data,'changed','dark')
-        proof = {'native':None,'revision':'changed','appearance':'dark','complete':False,
+        reason,png = frames.document_pixels(self.encoded(image),data,'original','dark')
+        proof = {'native':None,'revision':'original','appearance':'dark','complete':False,
                  'stages':['browser-ready'],'frames':{'initial':{'display':data,'hash':sha256(png).hexdigest(),
                                                                'physical':self.pair}},
                  'keys':[],'confirmedUs':None,'failure':reason}
@@ -813,7 +829,7 @@ class DocumentObservationTests(unittest.TestCase):
                 (folder/'visit.json').write_text(json.dumps(value))
                 (folder/'status').write_text(value['failure']+'\n')
                 (folder/'initial.png').write_bytes(content)
-                return recovery.visit_output(folder,'dark','changed',read)
+                return recovery.visit_output(folder,'dark','original',read)
             self.assertEqual(output(proof),(proof,{'initial.png':png}))
             for pair in (dict(self.pair,position='moved'),dict(self.pair,before='pointer',position='unverified')):
                 observed = copy.deepcopy(proof)
@@ -830,10 +846,10 @@ class DocumentObservationTests(unittest.TestCase):
                 with self.assertRaises(browser.BrowserFailure):
                     output(altered)
             with self.assertRaises(browser.BrowserFailure):
-                recovery.validate(proof,'dark','changed')
+                recovery.validate(proof,'dark','original')
             for mutation in ({'complete':True},{'frames':{}},{'keys':[['Tab','',OPEN,1,2]]},
                              {'native':{}},{'failure':'popup-document-only'},{'failure':'popup-hit'},
-                             {'revision':'original'},{'appearance':'light'},{'extra':0}):
+                             {'revision':'changed'},{'appearance':'light'},{'extra':0}):
                 with self.assertRaises(browser.BrowserFailure):
                     output({**proof,**mutation})
             bad = copy.deepcopy(proof)
@@ -846,6 +862,205 @@ class DocumentObservationTests(unittest.TestCase):
             bad['frames']['initial']['hash'] = sha256(altered).hexdigest()
             with self.assertRaisesRegex(browser.BrowserFailure,'^popup-text-paint$'):
                 output(bad,altered)
+
+
+class RecoveryEpisodeTests(unittest.TestCase):
+    def test_retirement_requires_the_same_single_reader_and_the_outer_budget(self):
+        for failure, expected, actual, expired in (
+                (None,recovery.CLOSED,recovery.LIVE,False),
+                (None,recovery.CLOSED,recovery.CLOSED,True),
+                ('popup-recovery',recovery.HELD,set(),False),
+                ('popup-recovery',recovery.HELD,recovery.LIVE,False),
+                ('popup-screen',set(),recovery.HELD,False)):
+            with tempfile.TemporaryDirectory() as name, patch.object(browser,'markers',return_value=actual), \
+                    patch.object(recovery.time,'monotonic',return_value=86 if expired else 20):
+                t = Mock(revision='changed')
+                t.live_targets.return_value = {'worker':1,'blank':2}
+                t.client.deadline = 86
+                folder = Path(name)
+                visit = recovery.Visit(t,'light',folder)
+                visit.native,visit.opened = expected,bool(expected)
+                visit.records = dict.fromkeys(frames.FOCUS) if failure is None else {}
+                with self.assertRaisesRegex(browser.BrowserFailure,'^browser-retirement$'):
+                    recovery.retired_keyboard(visit,failure)
+                self.assertEqual(list(folder.iterdir()),[])
+
+    def test_physical_shift_and_tab_release_and_no_second_edge_after_deadline(self):
+        for expired in (False,True):
+            device = object.__new__(keyboard.Display)
+            device.x,device.test,device.display = Mock(),Mock(),42
+            device.x.XKeysymToKeycode.side_effect = [50,23]
+            verified,edges = [],[]
+            device.verify = lambda held,shift:verified.append((list(held),shift))
+            def send(display,code,down,delay):
+                edges.append((code,down))
+                return 1
+            device.test.XTestFakeKeyEvent.side_effect = send
+            with patch.object(keyboard.time,'monotonic',side_effect=[1,3] if expired else [1,1,1]):
+                if expired:
+                    with self.assertRaises(browser.BrowserFailure):
+                        device.press('Reverse',2)
+                    self.assertEqual(edges,[(50,1),(50,0)])
+                else:
+                    device.press('Reverse',2)
+                    self.assertEqual(edges,[(50,1),(23,1),(23,0),(50,0)])
+                    self.assertEqual(verified[1:5],[([50],True),([50,23],True),([50],True),([],False)])
+                self.assertEqual(verified[-1],([],False))
+
+    def test_only_the_original_dark_visit_is_input_free(self):
+        for revision in ('original','changed'):
+            for appearance in ('light','dark'):
+                proof = report(revision)
+                proof['appearance'] = appearance
+                if (revision,appearance) == ('original','dark'):
+                    with self.assertRaises(browser.BrowserFailure):
+                        recovery.validate_document(proof,appearance,revision)
+                    visit = object.__new__(recovery.Visit)
+                    visit.appearance,visit.revision = appearance,revision
+                    with patch.object(keyboard,'Display') as device, self.assertRaises(browser.BrowserFailure):
+                        visit.drive()
+                    device.assert_not_called()
+                else:
+                    recovery.validate_document(proof,appearance,revision)
+
+    def test_missed_fences_stale_or_extra_keys_and_contradictory_receipts(self):
+        for mutate in (
+                lambda p:p['keys'].append(['Tab','',OPEN,650,680]),
+                lambda p:p['gates'].pop(),
+                lambda p:p['gates'][0].update(label='reopened'),
+                lambda p:p['gates'][1].update(keys=True),
+                lambda p:p['gates'][1].update(us=90),
+                lambda p:p['gates'][2].update(detached=False),
+                lambda p:p['gates'][3]['physical'].update(position='moved'),
+                lambda p:p['gates'][4].update(focus=OPEN),
+                lambda p:p['gates'][5].update(us=510),
+                lambda p:p['gates'][6].update(detached=True),
+                lambda p:p['frames']['ended'].update(hash='not-a-hash'),
+                lambda p:p['frames']['checking']['display']['controls'][0].__setitem__(1,0),
+                lambda p:p['frames']['initial']['display']['viewport'].update(bottom=500),
+                lambda p:p['native'].update(messages=2),
+                lambda p:p['native'].update(hello=200),
+                lambda p:p['native'].update(eof=479),
+                lambda p:p['native'].update(live=480)):
+            proof = report()
+            mutate(proof)
+            with self.assertRaises(browser.BrowserFailure):
+                recovery.validate_document(proof,'light','changed')
+
+    def test_missed_deadline_even_with_consistent_relative_order(self):
+        for start, delay in ((1,2_000_000),(3,40_000_000),(3,85_000_000)):
+            proof = report()
+            for gate in proof['gates'][start:]:
+                gate['us'] += delay
+            for key in proof['keys'][start:]:
+                key[3] += delay
+                key[4] += delay
+            for record in proof['frames'].values():
+                if record['keys'] >= start:
+                    record['us'] += delay
+            for field in ('live','eof'):
+                proof['native'][field] += delay
+            proof['confirmedUs'] += delay
+            if start == 1:
+                proof['native']['hello'] += delay
+            with self.assertRaises(browser.BrowserFailure):
+                recovery.validate(proof,'light','changed')
+
+    def test_no_reused_frame_loader_or_epoch(self):
+        for identity in (('new',('old-frame','new-loader'),11), ('new',('new-frame','old-loader'),11),
+                         ('new',('new-frame','new-loader'),10), ('old',('new-frame','new-loader'),11)):
+            t = Mock(revision='changed',popup_id=identity[0],frame_id=identity[1])
+            t.live_targets.return_value = {'worker':1,'blank':2}
+            visit = recovery.Visit(t,'light',Mock())
+            visit.original = ('old',('old-frame','old-loader'),10)
+            visit.await_state,visit.inventory,visit.guard = Mock(),Mock(),Mock()
+            with patch.object(browser,'focused_window'), patch.object(keyboard,'attach'), \
+                    patch.object(browser,'evaluate',return_value={'active':'','epoch':identity[2]}), \
+                    self.assertRaises(browser.BrowserFailure):
+                visit.bind_popup('reopened',document=True)
+            visit.guard.assert_not_called()
+
+    def test_each_state_uses_a_fresh_subscription_and_the_same_verified_surface(self):
+        for cut, count in (('ok',6), ('stale',0), ('drift',1), ('detached',2), ('early-close',4)):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
+                self.episode(Path(name), cut, count)
+
+    def episode(self, folder, cut, count):
+        t = Mock(revision='changed',popup_session='session',popup_id='action')
+        t.client.deadline = 86
+        t.live_targets.return_value = {'worker':1,'blank':2}
+        t.targets.destroyed_popup = 'action'
+        visit = recovery.Visit(t,'light',folder)
+        visit.inventory = visit.guard = visit.state = Mock()
+        visit.origin = 1_000_000
+        ticks = iter(range(1_000_010,1_100_000,10))
+        deadlines, issued, observed = [], [], []
+        device, native = Mock(), Mock()
+        visit.window = 'focused'
+        def bind(label, *, document):
+            self.assertTrue(document)
+            self.assertEqual(len(deadlines),len(issued)+1)
+            visit.label, visit.owner, visit.history, visit.handle = label,'',[],label
+        def current():
+            return dict(display(visit.label),focus=visit.owner,ring=bool(visit.owner)), {'epoch':visit.handle}
+        def snapshot():
+            data, raw = current()
+            if cut=='drift' and visit.label=='initial' and visit.owner==OPEN:
+                raw['epoch'] = 'another'
+            return data,raw
+        @contextmanager
+        def observe(toolbar, client):
+            damage = Mock(deadline=3)
+            deadlines.append(damage)
+            if cut=='stale':
+                damage.confirm.side_effect = browser.BrowserFailure('paint-confirm')
+            yield damage
+        def sample(damage, prior):
+            self.assertIs(damage,deadlines[len(issued)])
+            observed.append((visit.label,visit.owner))
+            return (*current(),visit.label.encode(),pair(),(20,30,372,500),native)
+        def edge(key, deadline):
+            self.assertEqual(len(deadlines),len(issued)+(1 if key=='Escape' else 2))
+            self.assertGreaterEqual(deadlines[len(issued)].confirm.call_count,3)
+            self.assertEqual(len(observed),len(issued)+1)
+            issued.append(key)
+        visit.bind_popup,visit.sample,visit.snapshot = bind,sample,snapshot
+        visit.await_state = lambda label:setattr(visit,'label',label)
+        device.press.side_effect = edge
+        with patch.object(keyboard,'Display',return_value=device), patch.object(keyboard,'confirm'), \
+                patch.object(presentation,'baseline'), patch.object(presentation,'embedded',return_value=native), \
+                patch.object(paint,'observe',observe), patch.object(browser,'focused_window',return_value='focused'), \
+                patch.object(recovery,'clock',side_effect=lambda:next(ticks)), \
+                patch.object(recovery.time,'monotonic',return_value=1), \
+                patch.object(recovery.time,'monotonic_ns',return_value=1_100_000_000), \
+                patch.object(recovery,'witness'), patch.object(recovery,'live_probe') as probe, \
+                patch.object(browser,'STATE') as state, patch.object(frames,'detached') as detached:
+            state.__truediv__.return_value.stat.side_effect = lambda:Mock(st_mtime_ns=next(ticks)*1000)
+            if cut=='detached':
+                detached.side_effect = browser.BrowserFailure('screen-unverified')
+            if cut=='early-close':
+                probe.side_effect = browser.BrowserFailure('native-live')
+            if cut=='ok':
+                visit.drive()
+                self.assertEqual(issued,['Tab','Enter','Escape','Tab','Enter','Reverse'])
+                self.assertEqual(len(observed),7)
+                self.assertEqual(observed[-2:],[('ended',STOP),('ended',OPEN)])
+                probe.assert_called_once_with()
+                t.client.request.assert_called_once_with('Target.detachFromTarget',{'sessionId':'session'})
+                detached.assert_called_once_with(b'checking',(20,30,372,500),native)
+                with patch.object(browser,'markers',return_value=recovery.CLOSED):
+                    proof = recovery.retired_keyboard(visit,None)
+                self.assertTrue(proof['complete'])
+                self.assertEqual([g['detached'] for g in proof['gates']],[False,False,True,False,False,False,False])
+            else:
+                with self.assertRaises(browser.BrowserFailure) as failure:
+                    visit.drive()
+                with patch.object(browser,'markers',return_value=visit.native):
+                    proof = recovery.retired_keyboard(visit,str(failure.exception))
+                self.assertFalse(proof['complete'])
+                self.assertIsNone(proof['native'])
+            self.assertEqual(len(issued),count)
+            device.close.assert_called_once_with()
 
 
 class GreetingTests(unittest.TestCase):

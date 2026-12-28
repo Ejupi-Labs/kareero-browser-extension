@@ -113,6 +113,28 @@ class Intervals(unittest.TestCase):
             damage.before()
             damage.between()
 
+    def test_pre_key_confirmation_rejects_late_changes_without_another_callback(self):
+        for cause, reason in (('damage', 'confirm'), ('timeout', 'limit'), ('session', 'invalid')):
+            self.events.reset_mock()
+            self.pipe.request.reset_mock()
+            self.clock.return_value = 10
+            self.toolbar.popup_session = 'action'
+            self.pipe.request.side_effect = [frame(n) for n in range(5)]
+            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-'+reason+'$'), self.watch(
+                    [False, True]+[False]*9+[True]) as damage:
+                damage.activity(123)
+                damage.settle(123)
+                damage.before()
+                damage.between()
+                damage.unchanged()
+                damage.confirm()
+                if cause == 'timeout':
+                    self.clock.return_value = 12
+                elif cause == 'session':
+                    self.toolbar.popup_session = 'other'
+                damage.confirm()
+            self.assertEqual(self.pipe.request.call_count, 5)
+
     def test_stale_animation_frame_before_settling_or_between_samples(self):
         for stamps in ([1, 1], [1, 2, 3, 4, 5, 5]):
             self.events.reset_mock()

@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import browser
+import frames
 import packages
 import subjects
 import recovery
@@ -99,6 +100,46 @@ def failure_boundary(output, error):
     return fallback
 
 
+def review_artifacts(report, images, appearance, revision):
+    """Reconcile the retired visit's retained bytes with its exact keyboard observations."""
+    records = report['frames']
+    require(set(images) == {name + '.png' for name in records})
+    reference = (revision, appearance) == ('original', 'dark')
+    if reference:
+        require(not report['complete'] and not report['keys'] and not report.get('gates')
+                and list(records) in ([], ['initial']))
+    else:
+        gates = report['gates']
+        labels = list(frames.FOCUS)[:len(records)]
+        require(set(records) == set(labels))
+        require(len(gates) == len(report['keys']) + int(bool(records)))
+        require(not report['keys'] or records)
+        if records:
+            require(records[labels[-1]]['keys'] == len(report['keys']))
+        for index, gate in enumerate(gates):
+            require(gate['keys'] == index)
+            frames.require_keyboard_pair(gate['physical'])
+            if index < len(report['keys']):
+                key, before, _, down, _ = report['keys'][index]
+                require(gate['focus'] == before and gate['us'] < down and gate['detached'] is (key == 'Escape'))
+            else:
+                require(gate['detached'] is False)
+        if report['complete']:
+            require(set(records) == set(frames.FOCUS))
+    for label, record in records.items():
+        png = images[label + '.png']
+        data = record['display']
+        require(sha256(png).hexdigest() == record['hash'])
+        if reference:
+            frames.validate_display_pair(record['physical'], native=True)
+            require(frames.document_pixels(png, data, revision, appearance) == (report['failure'], png))
+        else:
+            gate = gates[record['keys']]
+            require((gate['label'], gate['focus'], gate['us']) == (label, frames.FOCUS[label], record['us']))
+            frames.layout(data, revision, appearance, label, gate['focus'], diagnostic=True)
+            require(frames.verify_pixels(png, data, appearance, diagnostic=True) == png)
+
+
 def run(repo, work, tools, package, revision, change):
     require(package in CASES and revision in subjects.revisions())
     proof = snapshot(repo, work, revision, package, change)
@@ -119,6 +160,7 @@ def run(repo, work, tools, package, revision, change):
     change("inventory")
     require((work / "root").is_dir() and not list((work / "root").iterdir()))
     report, verified = recovery.visit_output(output, package, revision, read)
+    review_artifacts(report, verified, package, revision)
     require(fingerprint(work / "extension") == original == fingerprint(work / "replica"))
     report.update(tree=subjects.TREES[subjects.revisions()[revision]], run=os.environ["GITHUB_RUN_ID"],
                       attempt=1, workflowSha=os.environ["GITHUB_WORKFLOW_SHA"], package="full",

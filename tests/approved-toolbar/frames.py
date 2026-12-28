@@ -81,8 +81,8 @@ READ = r"""(() => {
 
 
 def expected(revision, label):
-    status = {'initial': '', 'checking': CHECKING, 'reopened': BUSY if revision == 'changed' else '',
-              'ended': ENDED}[label]
+    require(revision in ('original', 'changed'))
+    status = {'initial': '', 'checking': CHECKING, 'reopened': BUSY, 'ended': ENDED}[label]
     rows = [('h1', '', 'Kareero Companion'), ('p', '', 'Open the page you approved in Kareero.'),
             ('button', OPEN, 'Open approved page'), ('p', 'status', status), ('button', STOP, 'End session'),
             ('h2', 'attach-title', 'Use the current tab'), ('button', CONTROLS[2], 'Attach this tab'),
@@ -180,14 +180,14 @@ def document_extent(data, scale):
 
 def layout(data, revision, appearance, label, owner, *, diagnostic=False, document=False):
     require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport'})
-    if document:
-        require(all(type(data[key]) is list for key in ('size','boxes','contrast')))
-        require(all(type(row) is list and len(row) == 2 for row in data['boxes']))
+    require(all(type(data[key]) is list for key in ('size','boxes','contrast')))
+    require(all(type(row) is list and len(row) == 2 for row in data['boxes']))
     width, height = data['size']
     check(type(width) is int and width == 352, 'popup-viewport-width')
     check(type(height) is int and 200 <= height <= 600, 'popup-viewport-height')
     expected_rows, busy = expected(revision, label)
-    require(data['focus'] == owner and owner in ('', *CONTROLS))
+    allowed = {'initial': ('', OPEN), 'checking': (OPEN,), 'reopened': ('', STOP), 'ended': (STOP, OPEN)}
+    require(data['focus'] == owner and owner in allowed[label])
     check_controls(data['controls'], busy)
     require(len(data['boxes']) == len(expected_rows) == len(data['contrast']))
     check(type(data['ring']) is bool and data['ring'] is bool(owner), 'popup-ring-visible')
@@ -237,7 +237,7 @@ def inspect(raw, revision, appearance, label, owner, *, diagnostic=False, docume
             check(value is True, reason)
         if diagnostic:
             checks = raw['viewportChecks']
-            require(label == 'initial' and type(checks) is list and len(checks) == len(VIEWPORT_CHECKS))
+            require(type(checks) is list and len(checks) == len(VIEWPORT_CHECKS))
             for value, reason in zip(checks, VIEWPORT_CHECKS):
                 check(value is True, reason)
     require(raw['ready'] is True)
@@ -535,6 +535,11 @@ def validate_display_pair(value, *, native=False):
                         for label in pair.values()))
 
 
+def require_keyboard_pair(value):
+    validate_display_pair(value, native=True)
+    check(value['position'] == 'same', 'screen-unverified')
+
+
 def _contains(client, bounds):
     left, top, right, bottom = client
     x, y, end, base = bounds
@@ -643,3 +648,35 @@ def compare_display_pair(png, data, appearance, before, after, *, client=None, v
         result['landmarks'] = {'before': first_marks, 'after': second_marks}
     validate_display_pair(result, native=client is not None)
     return result
+
+
+def keyboard_pair(png, data, appearance, before, after, *, client, visibility):
+    # Keep coordinates only inside this action, for the post-detach Escape check.
+    require(client is not None and type(visibility) is tuple and len(visibility) == 2
+            and all(callable(probe) for probe in visibility))
+    viewport_edge(data, SCALE[appearance], diagnostic=True)
+    placements = []
+
+    def retain(probe):
+        def verify(bounds):
+            probe(bounds)
+            placements.append(bounds)
+        return verify
+
+    result = compare_display_pair(png, data, appearance, before, after, client=client,
+                                  visibility=tuple(retain(probe) for probe in visibility))
+    require_keyboard_pair(result)
+    check(len(placements) == 2 and placements[0] == placements[1], 'screen-unverified')
+    return result, placements[0]
+
+
+def detached(png, bounds, native):
+    # Escape must still address this same foreground even without a popup session.
+    with Image.open(BytesIO(png)) as image, private_screen() as screen:
+        require(image.format == 'PNG' and image.mode == 'RGB')
+        check(screen.mode == 'RGB' and screen.size == (1920, 1350), 'screen-dimensions')
+        actual = foreground(image, screen)
+        check(actual == bounds, 'screen-unverified')
+        check(_contains(native.bounds, actual), 'screen-outside-client')
+        clear_center(actual)
+        native.require_clear(actual)

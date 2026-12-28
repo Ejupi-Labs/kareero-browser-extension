@@ -1,13 +1,15 @@
 """In-memory synthetic PNG controls."""
 import io
+from hashlib import sha256
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zlib
 from PIL import Image, PngImagePlugin
 import browser
 import frames
 import pixels
+import review
 
 
 def image(mode='RGB', blank=False, metadata=False):
@@ -120,6 +122,83 @@ class FirstViewTests(unittest.TestCase):
             frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 569), data, 'dark', diagnostic=True)
 
 
+def keyboard_view(label, owner):
+    status = {'initial': '', 'checking': frames.CHECKING, 'reopened': frames.BUSY, 'ended': frames.ENDED}[label]
+    raw = initial()
+    raw.update(dark=False, scale=1, active=owner, ring=[True]*4+['rgb(21, 78, 117)'],
+               controls=frames.controls(label in ('checking', 'reopened')))
+    raw['measured'][3][2] = status
+    y = 16
+    for row in raw['measured']:
+        height = 44 if row[0] == 'button' else 24 if row[2] else 0
+        row[3] = [18*64, y*64, 334*64, (y+height)*64]
+        row[4] = [[40*64, (y+4)*64, 230*64, (y+20)*64]] if row[2] else []
+        y += height + 12
+    raw['size'] = [352, y+6]
+    raw['viewport'].update(height=y+6, scrollHeight=y+6, bottom=y+6, controlBottom=y-12)
+    return raw
+
+
+class KeyboardViewTests(unittest.TestCase):
+    def test_exact_status_order_and_focus_for_both_products(self):
+        for revision in ('original', 'changed'):
+            for label, owner in (('initial', ''), ('initial', frames.OPEN), ('checking', frames.OPEN),
+                                 ('reopened', ''), ('reopened', frames.STOP), ('ended', frames.STOP),
+                                 ('ended', frames.OPEN)):
+                raw = keyboard_view(label, owner)
+                frames.inspect(raw, revision, 'light', label, owner, diagnostic=True)
+                raw['viewportChecks'][1] = False
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-visual-width$'):
+                    frames.inspect(raw, revision, 'light', label, owner, diagnostic=True)
+            for raw in (keyboard_view('initial', frames.STOP), keyboard_view('reopened', frames.OPEN),
+                        dict(keyboard_view('reopened', frames.STOP), controls=frames.controls(False))):
+                with self.assertRaises(browser.BrowserFailure):
+                    frames.inspect(raw, revision, 'light', 'reopened', raw['active'], diagnostic=True)
+
+    def painted_frame(self, label, blank=False):
+        raw = keyboard_view(label, frames.OPEN)
+        data = frames.inspect(raw, 'original', 'light', label, frames.OPEN, diagnostic=True)
+        image = Image.new('RGB', tuple(data['size']), 'white')
+        for _, lines in data['boxes']:
+            for x, y, _, _ in lines:
+                image.putpixel((x//64+2, y//64+2), (5, 5, 5))
+        _, top, _, bottom = data['boxes'][2][0]
+        for y in (top/64-3.5, bottom/64+3.5):
+            image.putpixel((176, round(y)), (21, 78, 117))
+
+        if blank:
+            image.paste('white', tuple(n//64 for n in data['boxes'][3][0]))
+        buf = io.BytesIO()
+        image.save(buf, 'PNG')
+        return data, pixels.sanitize(buf.getvalue(), *image.size)
+
+    def test_retired_prefix_requires_the_very_same_gate_and_painted_status(self):
+        pair = dict(before='matched', after='matched', position='same', landmarks=dict(before=None, after=None))
+        initial_data, opening = self.painted_frame('initial')
+        data, png = self.painted_frame('checking')
+        images = {'initial.png': opening, 'checking.png': png}
+        start = dict(display=initial_data, hash=sha256(opening).hexdigest(), keys=0, us=1)
+        record = dict(display=data, hash=sha256(png).hexdigest(), keys=1, us=7)
+        gate = dict(label='checking', focus=frames.OPEN, keys=1, us=7, physical=pair, detached=False)
+        first = dict(gate, label='initial', keys=0, us=1)
+        proof = dict(complete=False, frames={'initial':start, 'checking':record}, gates=[first, gate],
+                     keys=[['Enter', frames.OPEN, frames.OPEN, 3, 5]])
+        review.review_artifacts(proof, images, 'light', 'original')
+        with self.assertRaises(ValueError):
+            review.review_artifacts(dict(proof, gates=[first]), images, 'light', 'original')
+        for changed in (dict(gate, keys=0), dict(gate, focus=frames.STOP), dict(gate, us=6),
+                        dict(gate, detached=True), dict(gate, label='initial')):
+            with self.assertRaises(ValueError):
+                review.review_artifacts(dict(proof, gates=[first, changed]), images, 'light', 'original')
+        _, blank = self.painted_frame('checking', blank=True)
+        images['checking.png'] = blank
+        with self.assertRaises(ValueError):
+            review.review_artifacts(proof, images, 'light', 'original')
+        record.update(hash=sha256(blank).hexdigest())
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-text-paint$'):
+            review.review_artifacts(proof, images, 'light', 'original')
+
+
 class PatchTests(unittest.TestCase):
     def setUp(self):
         self.data = first_view(initial())
@@ -221,6 +300,32 @@ class PatchTests(unittest.TestCase):
                 self.compare(before, after, client=(True, 30, 548, 599))
             with self.assertRaises(browser.BrowserFailure):
                 frames.validate_display_pair(dict(pair, landmarks=dict(before={}, after=None)), native=True)
+
+    def test_only_exact_coincident_samples_allow_detached_readback(self):
+        encoded = io.BytesIO()
+        self.action.save(encoded, 'PNG')
+        png = encoded.getvalue()
+        native = Mock(bounds=(15, 20, 880, 820))
+        expected = (20, 30, 548, 599)
+        with self.display() as before, self.display() as after:
+            pair, bounds = frames.keyboard_pair(png, self.data, 'dark', before, after, client=native.bounds,
+                                                 visibility=(native.require_clear, native.require_clear))
+            self.assertEqual(native.require_clear.call_count, 2)
+            self.assertEqual(bounds, expected)
+            self.assertEqual(set(pair), {'before', 'after', 'position', 'landmarks'})
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
+                frames.require_keyboard_pair(dict(pair, before='duplicate', position='unverified'))
+            with self.display((30, 30)) as shifted, self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
+                frames.keyboard_pair(png, self.data, 'dark', before, shifted, client=native.bounds,
+                                     visibility=(native.require_clear, native.require_clear))
+        with patch.object(frames, 'private_screen', side_effect=self.display):
+            frames.detached(png, bounds, native)
+            native.require_clear.assert_called_with(expected)
+        with patch.object(frames, 'private_screen', return_value=self.display((21, 30))) as grab:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
+                frames.detached(png, bounds, native)
+            with self.assertRaises(ValueError):
+                grab.return_value.getpixel((0, 0))
 
     def test_each_exact_match_must_be_unobstructed_in_its_own_sample(self):
         client = (16, 20, 880, 820)

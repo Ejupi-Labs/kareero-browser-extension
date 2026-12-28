@@ -9,7 +9,7 @@ import browser
 
 FAILURES = ('paint-support', 'paint-invalid', 'paint-limit', 'paint-inactive',
             'paint-unstable', 'paint-changed', 'paint-close', 'paint-geometry',
-            'paint-before', 'paint-between', 'paint-after')
+            'paint-before', 'paint-between', 'paint-after', 'paint-confirm')
 MAX_EVENTS = 2048
 MAX_FRAMES = 60
 RAW_RECTANGLES = 0
@@ -223,6 +223,13 @@ class _Observation:
     def unchanged(self):
         self._begin('second')
         _check(not self.source.fence(self.deadline), 'paint-after')
+        self.phase = 'checked'
+
+    def confirm(self):
+        # A key may follow the completed pair only while that same client
+        # remains quiet, including the final inspection after detaching.
+        self._begin('checked')
+        _check(not self.source.fence(self.deadline), 'paint-confirm')
         self.phase = 'checked'
 
 
