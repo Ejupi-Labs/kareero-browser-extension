@@ -230,7 +230,7 @@ test('browser session package is opt-in and requests no persistent host or profi
     for (const key of ['host_permissions', 'content_scripts', 'externally_connectable']) {
       assert.equal(Object.hasOwn(manifest, key), false);
     }
-    const leaves = ['browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+    const leaves = ['browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs', 'browser-session-attachment.mjs',
       'browser-session-page.mjs', 'browser-session-wire.mjs', 'browser-session-portal.mjs',
       'browser-configured-reader.mjs', 'browser-reader-page.mjs', 'browser-automatic-reader.mjs', 'browser-application-form.mjs', 'browser-hosted-application.mjs', 'browser-lever-receipt.mjs', 'popup.css',
       'icons/kareero-16.png', 'icons/kareero-32.png', 'icons/kareero-48.png', 'icons/NOTICE.md'];

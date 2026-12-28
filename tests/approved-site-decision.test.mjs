@@ -22,7 +22,7 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     querySelector(selector) { return elements.get(selector) ?? null; },
     getElementById(id) { return elements.get('#' + id) ?? null; } };
   class Element {
-    constructor(id) { this.id = id; this.hidden = id === 'allow-origin' || id === 'requested-site'; this.disabled = false;
+    constructor(id) { this.id = id; this.hidden = ['allow-origin', 'requested-site', 'receipt-details', 'allow-receipt', 'cancel-receipt'].includes(id); this.disabled = false;
       this.tabIndex = 0; this.textContent = ''; this.isConnected = true; this.listeners = new Map(); this.attributes = new Map(); }
     addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); }
     removeEventListener(type, fn) { this.listeners.set(type, (this.listeners.get(type) ?? []).filter(item => item !== fn)); }
@@ -32,7 +32,7 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     hasAttribute(name) { return this.attributes.has(name); }
     focus() { document.activeElement = this; }
     dispatch(type, options = {}) {
-      const event = { type, target: this, currentTarget: this, isTrusted: true, defaultPrevented: false,
+      const event = { type, target: this, currentTarget: this, isTrusted: true, defaultPrevented: false, button: 0, detail: 0,
         preventDefault() { this.defaultPrevented = true; }, ...options };
       for (const fn of this.listeners.get(type) ?? []) fn.call(this, event);
       if (type === 'click' && this.onclick) this.onclick(event);
@@ -43,10 +43,11 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     closest() { return null; }
   }
   for (const id of ['approved-read', 'allow-origin', 'requested-site', 'status', 'stop',
-    ...(entry.attachment ? ['attachment', 'attachment-with-receipt'] : [])]) elements.set('#' + id, new Element(id));
+    ...(entry.attachment ? ['attachment', 'attachment-with-receipt', 'receipt-details', 'receipt-origin', 'allow-receipt', 'cancel-receipt'] : [])]) elements.set('#' + id, new Element(id));
   const window = { close() { closed++; }, addEventListener(type, fn) {
     if (!windowListeners.has(type)) windowListeners.set(type, new Set()); windowListeners.get(type).add(fn); },
     removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); }, getSelection: document.getSelection };
+  window.top = window;
   const fireWindow = type => { for (const fn of [...(windowListeners.get(type) ?? [])]) fn({ type }); };
   let now = 100000;
   const watchers = [], timers = new Map(), handshakes = [];
@@ -72,9 +73,26 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     };
   const serviceWorker = { ...listeners(), script: null, addEventListener(_type, fn) { this.addListener(fn); },
     removeEventListener(_type, fn) { this.removeListener(fn); } };
-  const events = { onActivated: listeners(), onRemoved: listeners(), onReplaced: listeners(), onUpdated: listeners(), onFocusChanged: listeners() };
+  const events = { onDetached: listeners(), onActivated: listeners(), onRemoved: listeners(), onReplaced: listeners(), onUpdated: listeners(), onFocusChanged: listeners() };
   let openPort;
   function connect(options) {
+    if (options.name === 'attach_chosen_tab') {
+      const port = { onMessage: listeners(), onDisconnect: listeners(), closed: false,
+        postMessage(message) {
+          handshakes.push(plain(message));
+          if (message.type === 'choose_tab' || message.type === 'receipt_granted') {
+            queueMicrotask(() => serviceWorker.fire({ source: { scriptURL: entry.worker },
+              data: { type: 'check_attachment_popup', sample: message.type === 'choose_tab'
+                ? offer.readId : '22222222-2222-4222-8222-222222222222', windowId: 7, tabId: 8 } }));
+          } else if (message.type === 'attachment_popup_checked') {
+            port.onMessage.fire(message.sample === offer.readId
+              ? { state: 'receipt_offer', origin: 'https://jobs.lever.co' } : { state: 'attached' });
+          }
+        },
+        disconnect() { if (!port.closed) { port.closed = true; port.onDisconnect.fire(); } },
+      };
+      openPort = port; return port;
+    }
     if (options.name === 'approved_read_open') {
       const port = { onMessage: listeners(), onDisconnect: listeners(), closed: false,
         postMessage(message) {
@@ -110,7 +128,7 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     return port;
   }
   const chrome = { extension: { getViews: () => [window] },
-    windows: { getCurrent: async () => ({ id: 7, type: 'normal', incognito: false }), onFocusChanged: events.onFocusChanged },
+    windows: { onRemoved: listeners(), getCurrent: async () => ({ id: 7, type: 'normal', incognito: false }), onFocusChanged: events.onFocusChanged },
     tabs: { ...events, query: async () => [{ id: 8, windowId: 7, active: true, incognito: false }] },
     runtime: { connect, getURL: name => name, async sendMessage(message) {
     messages.push(plain(message));
@@ -119,7 +137,6 @@ function mount(entry, { recovery = 'none', handler, permission, confirm = true, 
     if (message.type === 'start_approved_read') return offer;
     if (message.type === 'approve_read_origin') return { state: message.granted ? 'waiting_for_read' : 'unavailable' };
     if (message.type === 'end') return { state: 'ended' };
-    if (message.type === 'attach') return { state: 'attached' };
     throw new Error('Unexpected message');
   } }, permissions: { async request(request) { prompts.push(plain(request)); return permission ? permission(plain(request)) : false; } } };
   const source = readFileSync(fileURLToPath(new URL(entry.file, import.meta.url)), 'utf8');
@@ -246,8 +263,12 @@ for (const entry of entries) {
 test('only the full Companion offers and requests the optional receipt permission', async () => {
   const full = mount(entries[0], { permission: () => true }); await flush();
   full.at('attachment-with-receipt').click(); await flush();
+  assert.deepEqual(full.prompts, []);
+  full.at('allow-receipt').click(); await flush();
   assert.deepEqual(full.prompts, [{ permissions: ['webRequest'] }]);
-  assert.deepEqual(full.messages.at(-1), { type: 'attach', verifyReceipt: true });
+  assert.deepEqual(full.handshakes.map(message => message.type), ['choose_tab', 'attachment_popup_checked',
+    'request_receipt', 'receipt_granted', 'attachment_popup_checked']);
+  assert.equal(full.closed, 1);
   const readOnly = mount(entries[1]); await flush();
   assert.equal(readOnly.at('attachment'), undefined);
   assert.equal(readOnly.at('attachment-with-receipt'), undefined);
@@ -259,6 +280,8 @@ test('End retires the optional receipt prompt before it can attach another tab',
   const ui = mount(entries[0], { permission: () => grant.promise });
   await flush();
   ui.at('attachment-with-receipt').click();
+  await flush();
+  ui.at('allow-receipt').click();
   ui.at('attachment').click();
   ui.at('approved-read').click();
   ui.at('stop').click();
@@ -267,6 +290,8 @@ test('End retires the optional receipt prompt before it can attach another tab',
   await flush();
   assert.deepEqual(ui.prompts, [{ permissions: ['webRequest'] }]);
   assert.deepEqual(ui.messages, [{ type: 'approved_read_recovery' }, { type: 'end' }]);
+  assert.equal(ui.openPort.closed, true);
+  assert.equal(ui.handshakes.some(message => message.type === 'receipt_granted'), false);
   assert.equal(ui.closed, 0);
 });
 

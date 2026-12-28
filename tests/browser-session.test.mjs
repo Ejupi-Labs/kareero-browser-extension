@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { attachmentOwner } from '../src/browser-session-attachment.mjs';
 import { browserSession } from '../src/browser-session.mjs';
 import { helloAddress } from '../src/browser-configured-reader.mjs';
 import { checkedPortalReply, portalCommand } from '../src/browser-session-portal.mjs';
@@ -12,7 +13,11 @@ const [hello, attached, navigate, navResult, observe, observation] =
 
 function listeners() {
   const handlers = [];
-  return { addListener: fn => handlers.push(fn), fire: (...data) => handlers.forEach(fn => fn(...data)) };
+  return {
+    addListener: fn => handlers.push(fn),
+    removeListener: fn => { const index = handlers.indexOf(fn); if (index >= 0) handlers.splice(index, 1); },
+    fire: (...data) => [...handlers].forEach(fn => fn(...data)),
+  };
 }
 
 function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
@@ -30,7 +35,8 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
     postMessage: value => { posted.push(value); wake?.(value); wake = null; },
     disconnect: () => { disconnects++; port.onDisconnect.fire(); },
   };
-  const events = { onRemoved: listeners(), onActivated: listeners(), onUpdated: listeners() };
+  const events = { onRemoved: listeners(), onActivated: listeners(), onUpdated: listeners(),
+    onDetached: listeners(), onReplaced: listeners() };
   const land = url => {
     tab = { ...tab, url };
     doc = 'destination';
@@ -52,8 +58,8 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
           return [{ frameId: 0, documentId: doc }];
         }
         if (!args) {
-          if (func?.name !== 'portalPageFocused') identityReads.push(target);
-          return [{ frameId: 0, documentId: doc, result: func?.name === 'portalPageFocused' ? pageFocused : tab.url }];
+          if (func?.name !== 'applicationPageFocused') identityReads.push(target);
+          return [{ frameId: 0, documentId: doc, result: func?.name === 'applicationPageFocused' ? pageFocused : tab.url }];
         }
         if (func?.name === 'discardPortalState') {
           assert.equal(world, 'ISOLATED');
@@ -91,6 +97,122 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
     setWindowFocus: id => { windowFocused = id === 2; api.windows.onFocusChanged.fire(id); },
     setDelay: hook => { delayHook = hook; } };
 }
+
+// Drive the same popup owner and native handoff used by the full Companion.
+// No script can run between choosing a tab and a native authorization.
+function chooseTab(f) {
+  const { api } = f;
+  const popupUrl = 'chrome-extension://example/browser-session.html';
+  const client = {
+    id: 'popup', url: popupUrl, focused: true, visibilityState: 'visible', frameType: 'top-level',
+    postMessage: value => samples.push(value),
+  };
+  api.runtime.id = 'example';
+  api.windows.getLastFocused = async () => ({ id: 2, type: 'normal', incognito: false, focused: false });
+  api.windows.onRemoved = listeners();
+  const original = api.tabs.query;
+  api.tabs.query = async query => (await original(query)).map(tab => ({ ...tab, incognito: false }));
+  const clients = { matchAll: async () => [client] };
+  const owner = attachmentOwner(api, f.session, () => false, { windowClients: clients });
+  const samples = [], messages = [];
+  const port = {
+    name: 'attach_chosen_tab', sender: { id: 'example', url: popupUrl, frameId: 0 },
+    onMessage: listeners(), onDisconnect: listeners(),
+    postMessage: value => messages.push(value), disconnect: () => port.onDisconnect.fire(),
+  };
+  owner.observe(port, popupUrl);
+  port.onMessage.fire({ type: 'choose_tab', receipt: false, windowId: 2, tabId: 8,
+    expiresAt: Math.floor(performance.timeOrigin + performance.now()) + 5000 });
+  return { owner, messages, port, confirm: async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(samples.length, 1);
+    assert.deepEqual(f.posted, []);
+    port.onMessage.fire({ type: 'attachment_popup_checked', sample: samples[0].sample, focused: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.posted, [hello]);
+    assert.deepEqual(f.identityReads, []);
+  } };
+}
+
+test('a toolbar handoff queues one frame until the original document has normal focus', async () => {
+  const f = fixture();
+  f.setWindowFocus(-1);
+  let returnToBrowser;
+  f.setDelay(() => new Promise(resolve => { returnToBrowser = resolve; }));
+  const popup = chooseTab(f);
+  try {
+    await popup.confirm();
+    f.port.onMessage.fire(attached);
+    f.port.onMessage.fire(navigate);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(popup.messages, [{ state: 'attached' }]);
+    assert.equal(popup.owner.isOpen(), false);
+    assert.equal(f.identityReads.length, 1);
+    assert.equal(f.targets.length, 0);
+    popup.port.disconnect();
+    assert.equal(f.session.isOpen(), true);
+    const result = f.next();
+    f.setWindowFocus(2);
+    returnToBrowser();
+    assert.deepEqual(await result, navResult);
+    assert.deepEqual(f.targets, [{ tabId: 8, documentIds: ['original'] }]);
+  } finally { popup.owner.end(); f.session.end(); }
+});
+
+for (const stage of ['native hello', 'document witness', 'focus return']) {
+  test('End cannot release an early command during ' + stage, async () => {
+    const f = fixture();
+    f.setWindowFocus(-1);
+    let resolve;
+    const pending = new Promise(done => { resolve = done; });
+    const read = f.api.scripting.executeScript;
+    if (stage === 'document witness') f.api.scripting.executeScript = async input => {
+      const result = await read(input);
+      await pending;
+      return result;
+    };
+    f.setDelay(() => pending);
+    const popup = chooseTab(f);
+    try {
+      await popup.confirm();
+      if (stage !== 'native hello') {
+        f.port.onMessage.fire(attached);
+        f.port.onMessage.fire(navigate);
+        await new Promise(done => setImmediate(done));
+        assert.equal(f.identityReads.length, 1);
+      }
+      popup.owner.end(); f.session.end();
+      f.setWindowFocus(2);
+      resolve();
+      await new Promise(done => setImmediate(done));
+      assert.equal(f.session.isOpen(), false);
+      assert.equal(f.disconnects(), 1);
+      assert.deepEqual(f.targets, []);
+      assert.deepEqual(f.posted, [hello]);
+      assert.equal(popup.messages.some(reply => reply.state === 'attached'), stage === 'focus return');
+    } finally { resolve(); popup.owner.end(); f.session.end(); }
+  });
+}
+
+test('a stale owner calculation cannot end or release a fresh native connection', async () => {
+  const f = fixture();
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  try {
+    const first = f.session.attach(false, { valid: () => true, recheck: () => pending });
+    f.session.end();
+    assert.equal(f.session.isOpen(), false);
+    const second = f.session.attach();
+    resolve(false);
+    assert.equal(await first, 'unavailable');
+    await new Promise(done => setImmediate(done));
+    assert.deepEqual(f.posted, [hello]);
+    assert.equal(f.session.isOpen(), true);
+    f.port.onMessage.fire(attached);
+    assert.equal(await second, 'attached');
+    assert.equal(f.disconnects(), 0);
+  } finally { f.session.end(); }
+});
 
 test('one retained read binds the full address but publishes only the safe path and visible evidence', async () => {
   const url = hello.origin + '/jobs/details?utm_source=public#responsibilities';
@@ -334,7 +456,40 @@ test('the packaged page rule rejects offscreen, ambiguous and downloading links'
   assert.equal(response([link, makeLink()]), 'unsupported');
 });
 
-test('hosted portal can return from desktop focus only on the same Chrome tab and full address', async () => {
+for (const step of ['focus page', 'detach', 'replace']) {
+  test('window focus alone cannot release queued work before ' + step, async () => {
+    const f = fixture();
+    f.setPageFocus(false);
+    let resume;
+    f.setDelay(() => new Promise(resolve => { resume = resolve; }));
+    const popup = chooseTab(f);
+    try {
+      await popup.confirm();
+      f.port.onMessage.fire(attached);
+      f.port.onMessage.fire(navigate);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(popup.messages, [{ state: 'attached' }]);
+      assert.equal(typeof resume, 'function');
+      assert.deepEqual(f.targets, []);
+      if (step === 'detach') f.api.tabs.onDetached.fire(8, { oldWindowId: 2 });
+      if (step === 'replace') f.api.tabs.onReplaced.fire(12, 8);
+      f.setPageFocus(true);
+      const next = f.next();
+      resume();
+      if (step === 'focus page') {
+        assert.deepEqual(await next, navResult);
+        assert.equal(f.targets.length, 1);
+      } else {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(f.posted, [hello]);
+        assert.deepEqual(f.targets, []);
+        assert.equal(f.session.isOpen(), false);
+      }
+    } finally { popup.owner.end(); f.session.end(); }
+  });
+}
+
+function hostedInspection() {
   const base = 'https://jobs.lever.co/example/11111111-1111-4111-8111-111111111111/apply';
   const pageUrl = base + '?source=public#form';
   const sessionId = randomUUID();
@@ -345,6 +500,36 @@ test('hosted portal can return from desktop focus only on the same Chrome tab an
   const command = { version: 1, type: 'portal_command', sessionId, grantRevision: 1,
     seq: 1, actionId: randomUUID(), deadline: Date.now() + 10000,
     action: { kind: 'form', route, command: { kind: 'inspect_application' } } };
+  return { pageUrl, approval, command, sessionId, selectionDigest, route, base };
+}
+
+for (const kind of ['ordinary', 'portal']) {
+  test('a late ' + kind + ' command cannot retire the next session', async () => {
+    const hosted = kind === 'portal' ? hostedInspection() : null;
+    const f = fixture(undefined, { initialUrl: hosted?.pageUrl });
+    let failOldRead;
+    try {
+      await f.attach(hosted?.approval);
+      const query = f.api.tabs.query;
+      f.api.tabs.query = () => new Promise((_, reject) => { failOldRead = reject; });
+      f.port.onMessage.fire(hosted?.command ?? navigate);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(typeof failOldRead, 'function');
+      f.session.end();
+      f.api.tabs.query = query;
+      const successor = kind === 'portal' ? hostedInspection().approval : attached;
+      await f.attach(successor);
+      failOldRead(new Error('Previous tab closed'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.disconnects(), 1);
+      assert.equal(f.session.isOpen(), true);
+      assert.equal(f.posted.length, 2);
+    } finally { f.session.end(); }
+  });
+}
+
+test('hosted portal can return from desktop focus only on the same Chrome tab and full address', async () => {
+  const { pageUrl, approval, command, sessionId, selectionDigest, route, base } = hostedInspection();
   const f = fixture(() => ({ outcome: 'unsupported' }), { initialUrl: pageUrl });
   try {
     await f.attach(approval);
@@ -399,6 +584,7 @@ test('only the Browser Session popup may ask for passive site decision recovery'
       onConnect: { addListener: fn => { connect = fn; } },
       connectNative: () => assert.fail('Passive recovery connected to the native host.') },
     tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent,
+      onDetached: unusedEvent, onReplaced: unusedEvent,
       query: () => assert.fail('Passive recovery queried browser tabs.') },
     windows: { onFocusChanged: unusedEvent,
       getLastFocused: () => assert.fail('Passive recovery queried browser windows.') },
@@ -414,6 +600,8 @@ test('only the Browser Session popup may ask for passive site decision recovery'
   ]) assert.equal(dispatch(message, sender, assert.fail), false);
   assert.equal(dispatch({ ...message, readId: 'untrusted' }, popup, assert.fail), false);
   assert.equal(dispatch({ type: 'start_approved_read' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'attach' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'attach', verifyReceipt: true }, popup, assert.fail), false);
   const responses = [];
   assert.equal(dispatch(message, popup, value => responses.push(value)), false);
   assert.deepEqual(responses, [{ state: 'none' }]);

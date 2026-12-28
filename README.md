@@ -4,7 +4,11 @@
 
 The Companion connects a paired Windows installation of Kareero to the exact Chrome tab for an approved listing or application. In Kareero, open **Settings**, choose **Kareero Companion**, and pair the installed native host. In Chrome, use the Companion toolbar control to open an approved page or attach the reviewed application tab. Site access is requested for the chosen origin when necessary.
 
-From a saved packet, Kareero can inspect an official application form, review the data to place and request separately approved submission. The initial hosted adapter handles supported Lever forms. The optional **Attach and verify a Lever receipt** control requests Chrome permission to observe the specific submission response. If the provider receipt is unavailable, check the attempt in Kareero before taking another action.
+From a saved packet, Kareero can inspect an official application form, review the data to place and request separately approved submission. The initial hosted adapter handles supported Lever forms. If a submission has no confirmed receipt, check the attempt in Kareero before taking another action.
+
+To connect the current tab without asking for receipt access, choose **Attach this tab**. To verify a receipt on a supported Lever application, choose **Attach and verify a Lever receipt**, check the site shown in the popup and select **Allow receipt verification**. Chrome grants the permission to the extension. Kareero uses it for the separately reviewed submission in that session. Attaching a tab cannot submit an application.
+
+If you cancel or decline, the tab stays unattached. You can still choose **Attach this tab**. Keep the chosen page open through the decision. Switching tabs, replacing the page or reloading it ends the attempt. Return to the intended page and start again.
 
 Build the development-identity Companion ZIP with PowerShell 7 from a new output directory. The package uses the stable extension ID specified by the packager and is separate from the listing preview packages below.
 
