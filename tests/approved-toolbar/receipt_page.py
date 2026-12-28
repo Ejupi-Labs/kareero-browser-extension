@@ -10,7 +10,9 @@ from receipt_frames import ORIGIN
 ADDRESS = ORIGIN + '/kareero-fixture/00000000-0000-4000-8000-000000000042/apply'
 TITLE = 'Fictional application'
 BODY = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>' + TITLE +
-        '</title><link rel="icon" href="data:,"><body>Fictional position</body></html>').encode('ascii')
+        '</title><link rel="icon" href="data:image/png;base64,'
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        '"><body>Fictional position</body></html>').encode('ascii')
 POLICY = "default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 # Distinguish withheld access from disclosure of any other address. Never
@@ -136,9 +138,11 @@ class ApplicationTargets(browser.Targets):
 def response(params, frame):
     request = params.get('request')
     require(type(request) is dict and request.get('method') == 'GET' and request.get('url') == ADDRESS
-            and not request.get('hasPostData') and 'postData' not in request and 'urlFragment' not in request
+            and request.get('hasPostData', False) is False
+            and not {'postData', 'postDataEntries', 'urlFragment'}.intersection(request)
             and params.get('resourceType') == 'Document' and params.get('frameId') == frame
-            and not {'redirectedRequestId', 'responseStatusCode', 'responseErrorReason'}.intersection(params)
+            and not {'redirectedRequestId', 'responseStatusCode', 'responseErrorReason',
+                     'responseStatusText', 'responseHeaders'}.intersection(params)
             and browser.Targets.valid_identity(params.get('requestId')))
     return {'requestId': params['requestId'], 'responseCode': 200, 'responseHeaders': [
         {'name': 'Content-Type', 'value': 'text/html;charset=UTF-8'},
@@ -157,6 +161,7 @@ class Document:
         targets.original_context = targets.blank_context
         self.session = toolbar.attach(known['blank'])
         self.frame, self.original = self.tree('about:blank')
+        self.interception = None
         self.loader = self.committed = None
         self.completed = self.stopped = self.readback = False
         self.missing = 'fixture-unresolved'
@@ -173,11 +178,40 @@ class Document:
                 and all(browser.Targets.valid_identity(frame.get(key)) for key in ('id', 'loaderId')))
         return frame['id'], frame['loaderId']
 
+    def rejected_fetch(self, event):
+        # Diagnostics only. A second pause is never answered, even for an icon.
+        params = event.get('params')
+        if event.get('method') != 'Fetch.requestPaused' or type(params) is not dict:
+            return 'unknown'
+        session, frame = event.get('sessionId'), params.get('frameId')
+        if not all(browser.Targets.valid_identity(value) for value in (session, frame, params.get('requestId'))):
+            return 'unknown'
+        if session != self.session or frame != self.frame:
+            return 'owner'
+        if (self.interception is None or params['requestId'] == self.interception or
+                {'redirectedRequestId', 'responseStatusCode', 'responseErrorReason',
+                 'responseStatusText', 'responseHeaders'}.intersection(params)):
+            return 'order'
+        request, kind = params.get('request'), params.get('resourceType')
+        if type(request) is not dict or not all(type(request.get(k)) is str and request[k] for k in ('url', 'method')):
+            return 'unknown'
+        if kind == 'Document':
+            return 'document'
+        if kind not in ('Stylesheet', 'Image', 'Media', 'Font', 'Script', 'TextTrack', 'XHR', 'Fetch',
+                        'Prefetch', 'EventSource', 'WebSocket', 'Manifest', 'SignedExchange', 'Ping',
+                        'CSPViolationReport', 'Preflight', 'FedCM', 'Other'):
+            return 'unknown'
+        if (request['url'] == ORIGIN + '/favicon.ico' and request['method'] == 'GET'
+                and request.get('hasPostData', False) is False
+                and not {'postData', 'postDataEntries', 'urlFragment'}.intersection(request)):
+            return 'favicon'
+        return 'resource'
+
     def observe(self, event):
         method, params = event['method'], event.get('params', {})
         if method.startswith('Fetch.'):
             # No request other than the one paused inside navigate may be answered.
-            raise browser.BrowserFailure('fixture-network')
+            raise browser.BrowserFailure('fixture-fetch-' + self.rejected_fetch(event))
         with browser.boundary('fixture-order'):
             if method == 'Target.detachedFromTarget':
                 require(params.get('sessionId') != self.session)
@@ -249,8 +283,13 @@ class Document:
                 if not pending:
                     poll_end = min(end, time.monotonic() + 3)
             elif event['method'] == 'Fetch.requestPaused':
-                require(event.get('sessionId') == self.session and not self.targets.intercepted)
-                payload = response(event['params'], self.frame)
+                try:
+                    require(event.get('sessionId') == self.session and not self.targets.intercepted)
+                    require(type(event.get('params')) is dict)
+                    payload = response(event['params'], self.frame)
+                except browser.BrowserFailure:
+                    raise browser.BrowserFailure('fixture-fetch-' + self.rejected_fetch(event)) from None
+                self.interception = payload['requestId']
                 self.targets.intercepted = True
                 pending.add(client.send('Fetch.fulfillRequest', payload, self.session, end))
             else:

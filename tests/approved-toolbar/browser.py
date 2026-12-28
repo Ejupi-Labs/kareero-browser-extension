@@ -76,6 +76,8 @@ FIXTURE_TARGET_FAILURES = tuple(
 FAILURE_STAGES = (*FIXTURE_TARGET_FAILURES, 'fixture-target-command', 'fixture-target-transport',
                   'fixture-target-timeout', 'fixture-unresolved',
                   'fixture-blank', 'fixture-fetch', 'fixture-identity', 'fixture-network',
+                  'fixture-fetch-owner', 'fixture-fetch-order', 'fixture-fetch-unknown',
+                  'fixture-fetch-document', 'fixture-fetch-favicon', 'fixture-fetch-resource',
                   'fixture-target', 'fixture-order', 'fixture-commit', 'fixture-loader', 'fixture-title',
                   'fixture-completion', 'fixture-command', 'fixture-encoding', 'fixture-bytes',
                   'native-owner', 'native-toolbar', 'native-menu', 'native-action', 'native-key',

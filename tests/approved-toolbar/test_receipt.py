@@ -79,7 +79,25 @@ class ReceiptComparison(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 page.response(paused() | change, 'frame')
 
-    def navigate(self, fault=None):
+    def test_only_one_literal_png_icon_and_unchanged_policy(self):
+        answer = page.response(paused(), 'frame')
+        self.assertEqual(answer['responseHeaders'], [
+            {'name': 'Content-Type', 'value': 'text/html;charset=UTF-8'},
+            {'name': 'Content-Security-Policy', 'value':
+             "default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}])
+        body = base64.b64decode(answer['body'], validate=True)
+        prefix, icon = body.split(b'<link rel="icon" href="data:image/png;base64,')
+        encoded, suffix = icon.split(b'">')
+        self.assertEqual(prefix, b'<!doctype html><html lang="en"><meta charset="utf-8"><title>Fictional application</title>')
+        self.assertEqual(suffix, b'<body>Fictional position</body></html>')
+        raw = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(raw)) as image:
+            self.assertEqual((image.format, image.size), ('PNG', (1, 1)))
+            image.verify()
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+
+    def navigate(self, fault=None, *, rejected=None):
         # Exercise the real pipe dispatcher, event observer, polling and body
         # comparison. Only pipe transport, elapsed time and later UI are inert.
         targets = page.ApplicationTargets()
@@ -130,6 +148,8 @@ class ReceiptComparison(unittest.TestCase):
                 answer['result'] = dict(frameTree=dict(frame=dict(id='frame', loaderId='before', url='about:blank')))
             elif method == 'Page.navigate':
                 self.assertEqual(params, dict(url=page.ADDRESS, frameId='frame'))
+                if fault == 'fetch-first':
+                    events.append(rejected)
                 events.append(dict(sessionId='session', method='Fetch.requestPaused', params=paused()))
                 return pipe.number
             elif method == 'Fetch.fulfillRequest':
@@ -140,6 +160,8 @@ class ReceiptComparison(unittest.TestCase):
                     events.append(navigation)
                 elif fault != 'lost-fulfill':
                     events.append(answer)
+                if fault == 'fetch-navigation':
+                    events.append(rejected)
                 if fault == 'stale':
                     events.append(load)
                 if fault == 'early-empty':
@@ -166,6 +188,8 @@ class ReceiptComparison(unittest.TestCase):
             elif method == 'Target.getTargets':
                 self.assertFalse(events, 'requested inventory before completing navigation')
                 self.assertLessEqual(deadline, 3)
+                if fault == 'fetch-inventory':
+                    events.append(rejected)
                 if calls.count(method) == 1 and fault != 'unresolved':
                     if fault in ('event-lost', 'event-page-lost'):
                         lost = 'worker' if fault == 'event-lost' else 'tab'
@@ -245,6 +269,54 @@ class ReceiptComparison(unittest.TestCase):
                       dict(method='Page.frameDetached')):
             with self.assertRaises(browser.BrowserFailure):
                 document.observe(dict(sessionId='session', **event))
+
+    def test_no_response_for_a_body_or_response_metadata_in_the_first_pause(self):
+        for change in (dict(responseHeaders=[]), dict(responseStatusText='OK'),
+                       dict(request=paused()['request'] | dict(postDataEntries=[])),
+                       dict(request=paused()['request'] | dict(hasPostData=0))):
+            signal = dict(sessionId='session', method='Fetch.requestPaused', params=paused() | change)
+            with self.subTest(change=change):
+                with self.assertRaises(browser.BrowserFailure):
+                    self.navigate('fetch-first', rejected=signal)
+                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate'])
+                self.proof.assert_not_called()
+
+    def test_no_second_fetch_is_answered_or_followed_by_another_command(self):
+        icon = dict(method='GET', url=page.ORIGIN + '/favicon.ico')
+        pause = paused() | dict(requestId='second', resourceType='Other', request=icon)
+        event = dict(sessionId='session', method='Fetch.requestPaused', params=pause)
+        cases = [
+            ('favicon', event), ('owner', event | dict(sessionId='another')),
+            ('unknown', event | dict(method='Fetch.authRequired')),
+            ('order', event | dict(params=paused())),
+            ('document', event | dict(params=paused() | dict(requestId='second'))),
+        ]
+        for label, change in (
+                ('owner', dict(frameId='another')), ('order', dict(responseStatusCode=200)),
+                ('order', dict(redirectedRequestId='prior')), ('unknown', dict(requestId=None)),
+                ('unknown', dict(request=None)), ('unknown', dict(resourceType='private')),
+                ('unknown', dict(frameId='')), ('document', dict(resourceType='Document'))):
+            cases.append((label, event | dict(params=pause | change)))
+        for change in (dict(url=icon['url'] + '?extra'), dict(url='https://invalid.invalid/favicon.ico'),
+                       dict(url=page.ORIGIN + '/other/favicon.ico'), dict(urlFragment='#x'),
+                       dict(method='POST'), dict(hasPostData=True)):
+            cases.append(('resource', event | dict(params=pause | dict(request=icon | change))))
+        for phase in ('fetch-first', 'fetch-navigation', 'fetch-inventory'):
+            for index, (reason, signal) in enumerate(cases if phase != 'fetch-first' else [('order', event)]):
+                with self.subTest(phase=phase, index=index):
+                    with self.assertRaises(browser.BrowserFailure) as refusal:
+                        self.navigate(phase, rejected=signal)
+                    marker = 'fixture-fetch-' + reason
+                    self.assertEqual(str(refusal.exception), marker)
+                    self.assertIn(marker, browser.FAILURE_STAGES)
+                    self.assertIn(marker, review.CHECKPOINTS)
+                    expected = ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate']
+                    if phase != 'fetch-first':
+                        expected.append('Fetch.fulfillRequest')
+                    if phase == 'fetch-inventory':
+                        expected.append('Target.getTargets')
+                    self.assertEqual(self.calls, expected)
+                    self.proof.assert_not_called()
 
     def test_failed_load_never_replaces_the_document_or_repeats_readback(self):
         for fault, label in (('stale', 'order'), ('duplicate', 'order'), ('frame', 'order'),
