@@ -197,7 +197,7 @@ button.secondary:hover { filter: brightness(.92); }
 .site-session #requested-site { margin-top: .35rem; font-weight: 650; unicode-bidi: isolate; }
 .site-session section { border-top: 1px solid var(--border); margin-top: 1.15rem; padding-top: .9rem; }
 .site-session h2 { margin: 0; font-size: .94rem; line-height: 1.4; color: var(--muted); }
-.full-companion :is(.prompt, h2) { font-size: 1rem; line-height: 1.4; }
+.full-companion :is(.prompt, h2, button) { font-size: 1rem; line-height: 1.4; }
 .full-companion :is(.prompt, button) { margin-top: .8rem; }
 .full-companion section { border-top: 2px solid var(--border); margin-top: 1.2rem; padding-top: .8rem; }
 .site-session #receipt-identity {

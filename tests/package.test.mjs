@@ -366,7 +366,8 @@ test('only the full Companion separates approved page access from the tab action
   const css = readFileSync(new URL('popup.css', source), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   const rules = [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
   const block = selector => rules.find(([, selectors]) => selectors.trim() === selector)?.[2];
-  const text = block('.full-companion :is(.prompt, h2)');
+  assert.match(block(':root'), /font:\s*15px\/1\.5 system-ui, sans-serif;/);
+  const text = block('.full-companion :is(.prompt, h2, button)');
   assert.match(text, /font-size:\s*1rem;/);
   assert.match(text, /line-height:\s*1\.4;/);
   assert.match(block('.full-companion :is(.prompt, button)'), /margin-top:\s*\.8rem;/);
@@ -375,11 +376,16 @@ test('only the full Companion separates approved page access from the tab action
   assert.match(group, /margin-top:\s*1\.2rem;/);
   assert.match(group, /padding-top:\s*\.8rem;/);
   assert.match(block('.site-session'), /padding:\s*16px 18px 18px;/);
-  assert.match(block('.site-session button'), /min-height:\s*44px;/);
-  assert.match(block('.site-session button'), /overflow-wrap:\s*anywhere;/);
+  const button = block('.site-session button');
+  assert.match(button, /font:\s*inherit;\s*font-weight:\s*650;/);
+  assert.match(button, /min-height:\s*44px;/);
+  assert.match(button, /white-space:\s*normal;/);
+  assert.match(button, /overflow-wrap:\s*anywhere;/);
   for (const [, selector, declarations] of rules) {
-    if (selector.includes('.full-companion'))
+    if (selector.includes('.full-companion')) {
+      assert.doesNotMatch(declarations, /(?:^|;)\s*(?:font|font-family|font-weight|white-space)\s*:/);
       assert.doesNotMatch(declarations, /(?:^|;)\s*(?:height|max-height|block-size|max-block-size|overflow(?:-[xy])?)\s*:/);
+    }
   }
 });
 
