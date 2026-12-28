@@ -125,6 +125,84 @@ class OwnershipTests(unittest.TestCase):
                     p.present(toolbar, start, native)
 
 
+class EmbeddedTests(unittest.TestCase):
+    toolbar = SimpleNamespace(pid=PID, environment={}, client=SimpleNamespace(deadline=float('inf')))
+
+    def test_in_window_owner_at_both_boundaries_without_an_x_popup(self):
+        focus = [b'30\n', b'30\n', b'_NET_WM_PID(CARDINAL) = 700\n', b'30\n']
+        with patch.object(browser, 'desktop_command', side_effect=focus*3), patch.object(p, '_Reader') as reader:
+            reader.return_value.read.side_effect = [original(), original(), original()]
+            prior = p.baseline(self.toolbar)
+            self.assertEqual(prior.client, OWNER)
+            before = p.embedded(self.toolbar, prior)
+            after = p.embedded(self.toolbar, prior, before)
+            self.assertEqual(before.bounds, MAIN.bounds)
+            self.assertEqual(before, after)
+            for sample in before, after:
+                self.assertIsNone(sample.require_clear(AREA))
+            self.assertEqual([call.args for call in reader.return_value.read.call_args_list], [(OWNER, OWNER)]*3)
+
+    def test_competing_top_level_even_outside_the_action(self):
+        for prior in (original(), opened(replace(POPUP, visible=False))):
+            for popup in (POPUP, replace(POPUP, bounds=(5, 5, 10, 10), pid=0, transient=0)):
+                with patch.object(p, '_observe', return_value=opened(popup)), \
+                        self.assertRaisesRegex(browser.BrowserFailure, '^native-ambiguous$'):
+                    p.embedded(self.toolbar, prior)
+
+    def test_identity_ancestry_leader_and_stacking_cannot_change(self):
+        tree = original()
+        tree.nodes[55] = p._Node(OWNER, (300, 30, 301, 31), False, False)
+        prior = replace(tree, focused=55)
+        with patch.object(p, '_observe', return_value=prior):
+            before = p.embedded(self.toolbar, prior)
+        for key, change in ((OWNER, dict(pid=777)), (OWNER, dict(transient=LEADER)),
+                            (LEADER, dict(pid=888)), (OWNER, dict(bounds=(301, 30, 1260, 830))),
+                            (55, dict(parent=29)), (55, dict(pid=801)),
+                            (29, dict(visible=False)), (29, dict(bounds=AREA))):
+            altered = replace(prior, nodes={**prior.nodes, key: replace(prior.nodes[key], **change)})
+            with self.subTest(key=key, change=change), patch.object(p, '_observe', return_value=altered), \
+                    self.assertRaises(browser.BrowserFailure):
+                p.embedded(self.toolbar, prior, before)
+        for other in (replace(prior, root=99), replace(prior, focused=OWNER), replace(prior, client=55)):
+            with patch.object(p, '_observe', return_value=other), \
+                    self.assertRaisesRegex(browser.BrowserFailure, '^native-changed$'):
+                p.embedded(self.toolbar, prior, before)
+        prior = opened()
+        swapped = opened()
+        swapped.nodes[29] = swapped.nodes.pop(29)
+        with patch.object(p, '_observe', return_value=swapped), \
+                self.assertRaisesRegex(browser.BrowserFailure, '^native-changed$'):
+            p.embedded(self.toolbar, prior)
+
+    def test_obstruction_is_relative_to_the_matched_rectangle(self):
+        for parent in (ROOT, 29, OWNER):
+            for pid in (0, 999, PID):
+                tree = original()
+                tree.nodes[66] = p._Node(parent, (1180, 479, 1181, 481), True, False, pid, border=1)
+                with patch.object(p, '_observe', return_value=tree):
+                    sample = p.embedded(self.toolbar, tree)
+                sample.require_clear((800, 82, 1179, 480))
+                with self.assertRaisesRegex(browser.BrowserFailure, '^native-covered$'):
+                    sample.require_clear(AREA)
+        # A lower sibling is behind Chrome.
+        tree = opened()
+        tree.nodes[29] = tree.nodes.pop(29)
+        with patch.object(p, '_observe', return_value=tree):
+            p.embedded(self.toolbar, tree).require_clear(AREA)
+
+    def test_exact_bounds_and_previous_observation_required(self):
+        prior = original()
+        with patch.object(p, '_observe', return_value=prior):
+            sample = p.embedded(self.toolbar, prior)
+            with self.assertRaisesRegex(browser.BrowserFailure, '^native-changed$'):
+                p.embedded(self.toolbar, prior, replace(sample, root=99))
+        sample.require_clear(MAIN.bounds)
+        for bounds in (None, list(AREA), (300, 30, 300, 31), (299, 30, 310, 40),
+                       (800, 82, 1261, 480), (800, 82, 1180.0, 480)):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^native-bounds$'):
+                sample.require_clear(bounds)
+
+
 class WireTests(unittest.TestCase):
     def test_only_exact_cardinal_or_absence(self):
         reader = object.__new__(p._Reader)

@@ -616,8 +616,11 @@ def _display_sample(image, screen, data, appearance, client):
     return _missing_paint(image, screen, data, appearance, client)
 
 
-def compare_display_pair(png, data, appearance, before, after, *, client=None):
+def compare_display_pair(png, data, appearance, before, after, *, client=None, visibility=None):
     require(before is not after)
+    if visibility is not None:
+        require(client is not None and type(visibility) is tuple and len(visibility) == 2
+                and all(callable(probe) for probe in visibility))
     if client is not None:
         check(type(client) is tuple and len(client) == 4 and all(type(n) is int for n in client)
               and _contains((0, 0, 1920, 1350), client), 'screen-patch-geometry')
@@ -628,6 +631,10 @@ def compare_display_pair(png, data, appearance, before, after, *, client=None):
         check(image.height == document_extent(data, scale)[0], 'popup-capture-edge')
         first, start, first_marks = _display_sample(image, before, data, appearance, client)
         second, end, second_marks = _display_sample(image, after, data, appearance, client)
+    if visibility is not None:
+        for probe, bounds in zip(visibility, (start, end), strict=True):
+            if bounds is not None:
+                probe(bounds)
     position = 'unverified'
     if start is not None and end is not None:
         position = 'same' if start == end else 'moved'

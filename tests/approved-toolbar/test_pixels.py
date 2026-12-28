@@ -222,6 +222,25 @@ class PatchTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 frames.validate_display_pair(dict(pair, landmarks=dict(before={}, after=None)), native=True)
 
+    def test_each_exact_match_must_be_unobstructed_in_its_own_sample(self):
+        client = (16, 20, 880, 820)
+        observations = []
+        def check(bounds):
+            observations.append(bounds)
+
+        def covered(bounds):
+            raise browser.BrowserFailure('native-covered')
+
+        with self.display() as before, self.display((80, 55)) as after:
+            pair = self.compare(before, after, client=client, visibility=(check, check))
+            self.assertEqual(observations, [(20, 30, 548, 599), (80, 55, 608, 624)])
+            self.assertEqual(pair['position'], 'moved')
+            for probes in ((check, covered), (covered, check)):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^native-covered$'):
+                    self.compare(before, after, client=client, visibility=probes)
+            with self.assertRaises(browser.BrowserFailure):
+                self.compare(before, after, client=client, visibility=(check,))
+
     def test_missing_text_only_uses_landmarks_to_explain_the_refusal(self):
         client = (20, 30, 548, 599)
         self.action.paste('white', self.patches[0])

@@ -12,6 +12,7 @@ from browser import boundary, require
 import frames
 from frames import OPEN, STOP
 import keyboard
+import paint
 import presentation
 
 STAGES = ('browser-ready', 'initial', 'checking', 'dismissed', 'reopened', 'confirmed', 'ended', 'retired')
@@ -36,6 +37,17 @@ def live_probe():
         os.fchmod(request.fileno(),0o600)
         request.write(b'probe\n')
     witness(LIVE, True)
+
+
+def require_action_view(toolbar):
+    with boundary('popup-original-window'):
+        window = toolbar.tab[1]
+        require(type(window) is int and 0 <= window < 2**31)
+        matches = browser.evaluate(toolbar.client, toolbar.popup_session, f"""(() => {{
+          const views = chrome.extension.getViews({{type: 'popup', windowId: {window}}});
+          return views.length === 1 && views[0] === window;
+        }})()""")
+        require(matches is True)
 
 
 def clock():
@@ -97,8 +109,6 @@ class Visit:
 
     def bind_popup(self, label, *, document=False):
         self.inventory(False)
-        if document:
-            self.prior = presentation.baseline(self.t)
         self.t.open()
         self.t.first_diagnostic = False
         self.await_state(label)
@@ -152,6 +162,7 @@ class Visit:
 
     def document_state(self):
         self.guard()
+        require_action_view(self.t)
         with boundary('popup-binding'):
             require(self.label == 'initial' and self.owner in ('', OPEN))
             require((self.t.popup_id, self.t.frame(), self.epoch) == self.original)
@@ -173,11 +184,15 @@ class Visit:
         self.step('browser-ready')
         self.display = keyboard.Display()
         try:
-            with boundary('first-action-status'):
-                self.bind_popup('initial', document=True)
-            data, initial = self.document_state()
             with boundary('popup-screen'), ExitStack() as samples:
-                native = presentation.present(self.t, self.prior)
+                self.inventory(False)
+                prior = presentation.baseline(self.t)
+                damage = samples.enter_context(paint.observe(self.t, prior.client))
+                with boundary('first-action-status'):
+                    self.bind_popup('initial', document=True)
+                damage.settle(self.epoch)
+                data, initial = self.document_state()
+                native = presentation.embedded(self.t, prior)
                 before = samples.enter_context(closing(frames.private_screen()))
                 require(before.mode == 'RGB')
                 with boundary('popup-view-capture'):
@@ -185,7 +200,7 @@ class Visit:
                         {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
                 after = samples.enter_context(closing(frames.private_screen()))
                 require(after.mode == 'RGB')
-                presentation.present(self.t, self.prior, native)
+                final = presentation.embedded(self.t, prior, native)
                 with boundary('popup-view-capture'):
                     scale = frames.SCALE[self.appearance]
                     encoded = reply['data']
@@ -197,11 +212,13 @@ class Visit:
                     raw = browser.checked_screenshot(encoded, actual)
                 with boundary('popup-owner'):
                     require(self.document_state() == (data, initial))
+                damage.unchanged()
                 with boundary('screenshot'):
                     reason, png = frames.document_pixels(raw, data, self.revision, self.appearance)
                     require(0 < len(png) <= browser.PNG_LIMIT)
                 physical = frames.compare_display_pair(png, data, self.appearance, before, after,
-                                                       client=native.bounds)
+                                                       client=native.bounds,
+                                                       visibility=(native.require_clear, final.require_clear))
                 frames.validate_display_pair(physical, native=True)
             return reason, data, png, physical
         finally:

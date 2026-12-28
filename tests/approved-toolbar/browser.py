@@ -47,6 +47,8 @@ FAILURE_STAGES = ('native-owner', 'native-key', 'native-entry', 'native-live', '
                   'screen-missing', 'screen-duplicate', 'screen-search-limit', 'screen-outside-client',
                   'native-absent', 'native-unmapped', 'native-ambiguous', 'native-unowned', 'native-covered',
                   'native-changed', 'native-invalid', 'native-limit', 'native-bounds',
+                  'paint-support', 'paint-invalid', 'paint-limit', 'paint-inactive', 'paint-unstable',
+                  'paint-changed', 'paint-close', 'popup-original-window',
                   'admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
                   'focus', 'screenshot', 'protocol', 'browser-retirement',
                   'resource-browser', 'resource-helper', 'resource-packs', 'resource-locale',

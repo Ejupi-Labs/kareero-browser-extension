@@ -69,11 +69,65 @@ def _overlaps(a, b):
     return a[0] < b[2] and a[1] < b[3] and b[0] < a[2] and b[1] < a[3]
 
 
-def _unobscured(popup, other):
+def _clear(bounds, other):
     x, y, right, bottom = other.bounds
     border = other.border
     _check(not _overlaps((x-border, y-border, right+border, bottom+border),
-                         popup.bounds), 'native-covered')
+                         bounds), 'native-covered')
+
+
+def _unobscured(popup, other):
+    _clear(popup.bounds, other)
+
+
+@dataclass(frozen=True)
+class _Embedded:
+    root: int
+    bounds: tuple
+    focus: tuple
+    leader: object
+    stack: tuple
+    covers: tuple
+
+    def require_clear(self, bounds):
+        # Only the exact display matcher supplies the action's physical edges.
+        _check(type(bounds) is tuple and len(bounds) == 4
+               and all(type(value) is int for value in bounds)
+               and _contains(self.bounds, bounds), 'native-bounds')
+        for node in self.covers:
+            _clear(bounds, node)
+
+
+def _embedded_owner(tree, pid):
+    owner = tree.client
+    path = tree.branch(owner)
+    focus = tree.branch(tree.focused)
+    main = tree.nodes[owner]
+    _check(owner in focus and main.pid == pid > 0 and not main.transient, 'native-unowned')
+    _check(all(tree.nodes[key].visible for key in path), 'native-unmapped')
+    _check(_contains(SCREEN, main.bounds)
+           and all(_contains(tree.nodes[key].bounds, main.bounds) for key in path), 'native-bounds')
+    leader = tree.nodes.get(main.leader)
+    if main.leader:
+        _check(leader is not None and leader.pid in (0, pid), 'native-unowned')
+    for key in focus[len(path):]:
+        child = tree.nodes[key]
+        _check(child.pid in (0, pid) and not child.transient
+               and child.leader in (0, main.leader), 'native-unowned')
+
+    # Preserve sibling order, including the window manager's framing layers.
+    # Neither a matching PID nor a missing PID proves a child belongs to Aura.
+    stack = tuple((key, node) for key, node in tree.nodes.items() if node.visible)
+    covers = [node for key, node in stack if key != owner and owner in tree.branch(key)]
+    for member in path:
+        above = False
+        for key, node in stack:
+            if key == member:
+                above = True
+            elif above and node.parent == tree.nodes[member].parent:
+                covers.append(node)
+    return _Embedded(tree.root, main.bounds, tuple((key, tree.nodes[key]) for key in focus),
+                     leader, stack, tuple(covers))
 
 
 def _choose(prior, tree, pid):
@@ -265,7 +319,23 @@ def _observe(toolbar):
 
 
 def baseline(toolbar):
-    return _observe(toolbar)
+    tree = _observe(toolbar)
+    _embedded_owner(tree, toolbar.pid)
+    return tree
+
+
+def embedded(toolbar, prior, previous=None):
+    # This route is selected before opening. Never fall back from _choose.
+    tree = _observe(toolbar)
+    _check((tree.root, tree.client, tree.focused) == (prior.root, prior.client, prior.focused),
+           'native-changed')
+    _check(not any(node.parent == tree.root and node.visible
+                   and (key not in prior.nodes or not prior.nodes[key].visible)
+                   for key, node in tree.nodes.items()), 'native-ambiguous')
+    observed = _embedded_owner(tree, toolbar.pid)
+    _check(observed == _embedded_owner(prior, toolbar.pid)
+           and (previous is None or observed == previous), 'native-changed')
+    return observed
 
 
 def present(toolbar, prior, previous=None):

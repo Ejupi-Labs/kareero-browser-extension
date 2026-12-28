@@ -17,6 +17,7 @@ import browser
 import frames
 import held_reader
 import keyboard
+import paint
 import presentation
 import recovery
 
@@ -485,7 +486,7 @@ class DocumentObservationTests(unittest.TestCase):
             'landmarks':{'before':None,'after':None}}
 
     def test_native_observation_failures_have_closed_names(self):
-        for reason in (*presentation.FAILURES, 'screen-outside-client'):
+        for reason in (*presentation.FAILURES, *paint.FAILURES, 'popup-original-window', 'screen-outside-client'):
             self.assertEqual(browser.FAILURE_STAGES.count(reason), 1)
             with self.assertRaisesRegex(browser.BrowserFailure, '^' + reason + '$'):
                 with browser.boundary('popup-screen'):
@@ -608,13 +609,16 @@ class DocumentObservationTests(unittest.TestCase):
                 windows = ['window','window','changed' if cut=='window' else 'window']
                 samples = [Image.new('RGB',(2,2)) for _ in range(2)]
                 native = Mock(bounds=(100, 100, 628, 669))
+                t.tab = (4, 7)
+                original = Mock(client=17)
                 with patch.object(keyboard,'Display',return_value=keys), \
-                        patch.object(presentation,'baseline',return_value='original') as baseline, \
-                        patch.object(presentation,'present',return_value=native) as present, \
+                        patch.object(presentation,'baseline',return_value=original) as baseline, \
+                        patch.object(paint,'observe') as observe, \
+                        patch.object(presentation,'embedded',return_value=native) as present, \
                         patch.object(keyboard,'attach',return_value='listener') as attach, \
                         patch.object(keyboard,'confirm') as confirm, patch.object(recovery,'witness') as witness, \
                         patch.object(browser,'focused_window',side_effect=windows), \
-                        patch.object(browser,'evaluate',side_effect=[raw,raw,after]), \
+                        patch.object(browser,'evaluate',side_effect=[raw,True,raw,True,after]), \
                         patch.object(frames,'private_screen',side_effect=samples) as grab, \
                         patch.object(frames,'compare_display_pair',return_value=self.pair) as compare, \
                         patch.object(frames,'observe_screen') as screen:
@@ -629,9 +633,14 @@ class DocumentObservationTests(unittest.TestCase):
                         self.assertEqual(pair,self.pair)
                         baseline.assert_called_once_with(t)
                         self.assertEqual(present.call_count, 2)
-                        self.assertEqual(present.call_args_list[0].args, (t, 'original'))
-                        present.assert_called_with(t, 'original', native)
-                        compare.assert_called_once_with(png,observed,'dark',*samples,client=native.bounds)
+                        self.assertEqual(present.call_args_list[0].args, (t, original))
+                        present.assert_called_with(t, original, native)
+                        observe.assert_called_once_with(t, 17)
+                        monitor = observe.return_value.__enter__.return_value
+                        monitor.settle.assert_called_once_with(raw['epoch'])
+                        monitor.unchanged.assert_called_once_with()
+                        compare.assert_called_once_with(png,observed,'dark',*samples,client=native.bounds,
+                                                        visibility=(native.require_clear,native.require_clear))
                     else:
                         with self.assertRaises(browser.BrowserFailure):
                             visit.observe_document()
@@ -651,23 +660,44 @@ class DocumentObservationTests(unittest.TestCase):
                 visit.press.assert_not_called()
                 self.assertEqual((visit.records,visit.keys,visit.native),({},[],set()))
 
+    def test_current_action_must_be_the_sole_popup_in_the_owned_window(self):
+        t = Mock(tab=(4, 17), popup_session='session')
+        with patch.object(browser, 'evaluate', return_value=True) as evaluate:
+            recovery.require_action_view(t)
+            client, session, expression = evaluate.call_args.args
+            self.assertIs(client, t.client)
+            self.assertEqual(session, t.popup_session)
+            self.assertIn("getViews({type: 'popup', windowId: 17})", expression)
+            self.assertIn("views.length === 1 && views[0] === window", expression)
+            for refused in (False, None, 1, [], [True], 'true'):
+                evaluate.return_value = refused
+                with self.assertRaises(browser.BrowserFailure):
+                    recovery.require_action_view(t)
+            evaluate.reset_mock()
+            for bad in (False, -1, 2**31, '17'):
+                t.tab = (4, bad)
+                with self.assertRaises(browser.BrowserFailure):
+                    recovery.require_action_view(t)
+            evaluate.assert_not_called()
+
     def test_private_samples_bracket_one_capture_and_close_on_every_exit(self):
         data,raw,image = self.fixture(appearance='light')
         wire = self.encoded(image)
         reason,png = frames.document_pixels(wire,data,'changed','light')
-        for cut in ('mapped','before','capture','after','stable','pixels','compare','invalid','intact'):
+        for cut in ('settle','mapped','before','capture','after','stable','fence','pixels','compare','invalid','intact'):
             with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
                 t = Mock(revision='changed',popup_session='session')
                 t.live_targets.return_value = {'worker':1,'blank':2}
                 visit = recovery.Visit(t,'light',Path(name))
                 visit.bind_popup = Mock()
-                visit.prior = object()
+                visit.epoch = raw['epoch']
+                prior_window = Mock(client=42)
                 native = Mock(bounds=(20, 20, 372, 396))
                 events, samples = [], []
 
                 def present(toolbar, prior, previous=None):
                     self.assertIs(toolbar, t)
-                    self.assertIs(prior, visit.prior)
+                    self.assertIs(prior, prior_window)
                     self.assertIs(previous, native if samples else None)
                     step('stable' if previous is not None else 'mapped')
                     return native
@@ -694,7 +724,8 @@ class DocumentObservationTests(unittest.TestCase):
                     step('pixels')
                     return reason,png
 
-                def compare(clean,observed,appearance,before,after,*,client):
+                def compare(clean,observed,appearance,before,after,*,client,visibility):
+                    self.assertEqual(visibility, (native.require_clear, native.require_clear))
                     self.assertEqual(client, native.bounds)
                     step('compare')
                     self.assertIs(clean,png)
@@ -707,8 +738,12 @@ class DocumentObservationTests(unittest.TestCase):
                 visit.document_state = state
                 t.client.request.side_effect = capture
                 with patch.object(keyboard,'Display') as display, patch.object(frames,'private_screen',grab), \
-                        patch.object(presentation,'present',present), patch.object(frames,'document_pixels',pixels), \
-                        patch.object(frames,'compare_display_pair',compare):
+                        patch.object(presentation,'baseline',return_value=prior_window), \
+                        patch.object(presentation,'embedded',present), patch.object(paint,'observe') as observe, \
+                        patch.object(frames,'document_pixels',pixels), patch.object(frames,'compare_display_pair',compare):
+                    monitor = observe.return_value.__enter__.return_value
+                    monitor.settle.side_effect = lambda epoch: step('settle')
+                    monitor.unchanged.side_effect = lambda: step('fence')
                     if cut=='intact':
                         self.assertEqual(visit.observe_document(),('popup-document-only',data,png,self.pair))
                     else:
@@ -716,7 +751,8 @@ class DocumentObservationTests(unittest.TestCase):
                             visit.observe_document()
                     display.return_value.close.assert_called_once_with()
                     display.return_value.press.assert_not_called()
-                order = ['owner','mapped','before','capture','after','stable','owner','pixels','compare']
+                    observe.return_value.__exit__.assert_called_once()
+                order = ['settle','owner','mapped','before','capture','after','stable','owner','fence','pixels','compare']
                 self.assertEqual(events,order[:order.index(cut)+1] if cut in order else order)
                 for sample in samples:
                     with self.assertRaises(ValueError):
