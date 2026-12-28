@@ -111,6 +111,9 @@ FAILURE_STAGES += tuple('native-initial-alert-' + reason for reason in
                         ('focused', 'modal', 'focusable', 'match', 'empty', 'different', 'read-failed'))
 FAILURE_STAGES += tuple('native-initial-infobar-' + reason for reason in
                         ('testing', 'automation', 'missing', 'text', 'control', 'ownership', 'bounds', 'unreadable'))
+FAILURE_STAGES += tuple('native-initial-infobar-control-' + reason for reason in
+                        ('alert', 'image', 'link', 'other', 'active', 'focusable', 'label-children',
+                         'button-children', 'duplicate-close', 'different-close'))
 
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',

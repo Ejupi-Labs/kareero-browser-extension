@@ -173,9 +173,11 @@ class Native:
                         kind = 'group'
                     elif role in (roles.LABEL, roles.STATIC):
                         kind = 'label'
-                    else:
-                        checked(role == roles.PUSH_BUTTON, 'control')
+                    elif role == roles.PUSH_BUTTON:
                         kind = 'close'
+                    else:
+                        return {roles.ALERT: 'control-alert', roles.IMAGE: 'control-image',
+                                roles.LINK: 'control-link'}.get(role, 'control-other')
                     flags = bus.accessible(node, 'GetState', '(au)', reason='state-read')
                     checked(type(flags) is list and len(flags) == 2 and
                             all(type(word) is int and 0 <= word < 2**32 for word in flags), 'structure')
@@ -187,15 +189,18 @@ class Native:
 
                 checked(has(states.SHOWING) and has(states.VISIBLE) and not any(has(flag) for flag in
                         (states.INVALID, states.DEFUNCT, states.BUSY, states.STALE, states.TRUNCATED)), 'structure')
-                checked(not any(has(flag) for flag in (states.MODAL, states.FOCUSED, states.EDITABLE,
-                            states.ACTIVE, states.PRESSED, states.CHECKED, states.EXPANDED, states.SELECTED,
-                            states.HAS_POPUP, states.ARMED))
-                        and (kind == 'close' or not has(states.FOCUSABLE)), 'control')
+                if any(has(flag) for flag in (states.MODAL, states.FOCUSED, states.EDITABLE,
+                       states.ACTIVE, states.PRESSED, states.CHECKED, states.EXPANDED, states.SELECTED,
+                       states.HAS_POPUP, states.ARMED)):
+                    return 'control-active'
+                if kind != 'close' and has(states.FOCUSABLE):
+                    return 'control-focusable'
                 checked(prop(node, 'Parent', '(so)') == owner, 'parent')
                 room = min(12, 480 - len(seen)) - len(known)
                 children = bus.children(node, room, app=self.app)
                 checked(len(children) <= room and (not children or (level < 4 and len(path) + level <= 24)), 'tree-limit')
-                checked(kind == 'group' or not children, 'control')
+                if kind != 'group' and children:
+                    return 'control-label-children' if kind == 'label' else 'control-button-children'
                 for child in children:
                     browser.require_native_child(child, self.app)
                     checked(child not in known and child not in seen, 'parent')
@@ -208,7 +213,10 @@ class Native:
                 if kind == 'group':
                     checked(not name or name in INFOBARS, 'text')
                 elif kind == 'close':
-                    checked(not close and name == 'Close', 'control')
+                    if close:
+                        return 'control-duplicate-close'
+                    if name != 'Close':
+                        return 'control-different-close'
                     close = True
                 else:
                     checked(message is None and name in (TESTING_NOTICE, AUTOMATION_NOTICE), 'text')

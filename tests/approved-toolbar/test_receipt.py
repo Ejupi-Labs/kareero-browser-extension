@@ -735,7 +735,7 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
         self.assertNotIn('native-initial-alert-private', review.CHECKPOINTS)
 
     def test_exact_native_infobar_is_evidence_only_and_never_admits_input(self):
-        roles = IntEnum('Role', 'FRAME ALERT PANEL GROUPING FILLER LABEL STATIC PUSH_BUTTON DOCUMENT_WEB MENU ENTRY')
+        roles = IntEnum('Role', 'FRAME ALERT PANEL GROUPING FILLER LABEL STATIC PUSH_BUTTON DOCUMENT_WEB MENU ENTRY IMAGE LINK')
         states = IntEnum('State', 'SHOWING VISIBLE FOCUSED FOCUSABLE MODAL DEFUNCT ACTIVE EDITABLE PRESSED CHECKED '
                          'EXPANDED SELECTED INVALID BUSY HAS_POPUP STALE TRUNCATED ARMED')
         app, frame, alert, group, label, close, extra = [
@@ -746,15 +746,17 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
         for case, reason in (
                 ('testing', 'testing'), ('automation', 'automation'), ('empty', 'missing'),
                 ('mixed', 'text'), ('duplicate', 'text'), ('truncated', 'text'), ('suffix', 'text'),
-                ('named-group', 'text'), ('missing', 'missing'), ('wrong-close', 'control'),
-                ('two-close', 'control'), ('focused', 'control'), ('pressed', 'control'),
-                ('focusable-label', 'control'), ('editable', 'control'), ('modal', 'control'),
-                ('popup', 'control'), ('busy', 'unreadable'), ('clipped', 'unreadable'),
+                ('named-group', 'text'), ('missing', 'missing'), ('wrong-close', 'control-different-close'),
+                ('two-close', 'control-duplicate-close'), ('focused', 'control-active'), ('pressed', 'control-active'),
+                ('focusable-label', 'control-focusable'), ('editable', 'control-active'), ('modal', 'control-active'),
+                ('popup', 'control-active'), ('busy', 'unreadable'), ('clipped', 'unreadable'),
+                ('label-child', 'control-label-children'), ('button-child', 'control-button-children'),
                 ('foreign', 'ownership'), ('repeat', 'ownership'), ('detached', 'ownership'),
                 ('reparented', 'ownership'), ('owner', 'ownership'), ('window', 'ownership'),
                 ('hidden', 'unreadable'), ('defunct', 'unreadable'), ('bad-state', 'unreadable'),
                 ('name-failure', 'unreadable'), ('depth', 'bounds'), ('width', 'bounds'),
-                ('DOCUMENT_WEB', 'control'), ('ALERT', 'control'), ('MENU', 'control'), ('ENTRY', 'control'),
+                ('DOCUMENT_WEB', 'control-other'), ('ALERT', 'control-alert'), ('MENU', 'control-other'),
+                ('ENTRY', 'control-other'), ('LINK', 'control-link'), ('IMAGE', 'control-image'),
                 ('timeout', 'deadline'), ('late-window', 'deadline'), ('confirm', 'confirm'), ('other', 'other')):
             reader = object.__new__(native.Native)
             reader.atspi = Mock(Role=roles, StateType=states)
@@ -773,8 +775,10 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     names[extra] = exact
                 if case == 'two-close':
                     names[extra], kinds[extra] = 'Close', roles.PUSH_BUTTON
-            if case in ('DOCUMENT_WEB', 'ALERT', 'MENU', 'ENTRY'):
+            if case in ('DOCUMENT_WEB', 'ALERT', 'MENU', 'ENTRY', 'LINK', 'IMAGE'):
                 kinds[label] = roles[case]
+            if case in ('label-child', 'button-child'):
+                tree[label if case == 'label-child' else close] = [extra]
             if case == 'empty':
                 tree[alert] = []
             if case == 'missing':
@@ -852,6 +856,28 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             if case in ('testing', 'automation'):
                 self.assertEqual(reader.owners.call_count, 2)
                 self.assertEqual(focus.call_count, 2)
+            if reason.startswith('control-'):
+                # The first failing observation must be the final read.
+                refused = (extra if case == 'two-close' else
+                           close if case in ('focused', 'pressed', 'wrong-close', 'button-child') else label)
+                reads = []
+                for method, args, _ in reader.bus.method_calls:
+                    if args[0] != refused:
+                        continue
+                    if method == 'accessible':
+                        method = args[3][1][1] if args[1] == 'Get' else args[1]
+                    reads.append(method)
+                expected = ['GetRole']
+                if reason in ('control-active', 'control-focusable') or reason.endswith(('-children', '-close')):
+                    expected.append('GetState')
+                if reason.endswith(('-children', '-close')):
+                    expected.extend(['Parent', 'children'])
+                if reason.endswith('-close'):
+                    expected.append('Name')
+                self.assertEqual(reads, expected)
+                self.assertEqual(reader.bus.method_calls[-1].args[0], refused)
+                self.assertEqual(reader.owners.call_count, 1)
+                self.assertEqual(focus.call_count, 1)
             if case in ('other', 'confirm', 'detached'):
                 self.assertNotIn(alert, [call.args[0] for call in reader.bus.children.call_args_list])
             if case in ('DOCUMENT_WEB', 'ALERT', 'MENU', 'ENTRY', 'hidden', 'editable', 'modal', 'defunct'):
