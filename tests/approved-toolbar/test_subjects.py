@@ -90,8 +90,8 @@ class SubjectTests(unittest.TestCase):
 
     def test_pins_are_distinct_and_exact(self):
         self.assertEqual(subjects.revisions(), {
-            'original': '69eecf9499fcdcc47e139f7ce43066d0e678b8cc',
-            'changed': '1b63cc2aea1009c315226ae910db552a700a544c'})
+            'original': '1b63cc2aea1009c315226ae910db552a700a544c',
+            'changed': 'c14834dc63c3f4903ed924992fec2ee83b03a6d6'})
         self.assertEqual(subjects.CHROME_SIZE, 209036698)
         self.assertEqual(subjects.CHROME_SHA256, '6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb')
 

@@ -29,6 +29,14 @@ READ = r"""(() => {
     return el.hidden && !visible(el) && [...el.querySelectorAll('*')].every(e=>!visible(e));
   }) && ['requested-site','receipt-origin','receipt-employer','receipt-posting'].every(id=>!d.getElementById(id).textContent);
   const rect = r => [r.left,r.top,r.right,r.bottom].map(n=>Math.round(n*64));
+  const px = value => value.endsWith('px') ? Number(value.slice(0,-2)) : null;
+  const fonts = [nodes[1], ...controls].map((el, index) => {
+    const style = getComputedStyle(el);
+    if (index && (style.fontWeight!=='650' || style.whiteSpace!=='normal' ||
+                  style.overflowWrap!=='anywhere' || style.minHeight!=='44px')) return null;
+    const basis = getComputedStyle(index ? el.parentElement : root);
+    return [px(basis.fontSize), px(style.fontSize), px(style.lineHeight)];
+  });
   const measured = nodes.map(el => {
     const box = el.getBoundingClientRect(), style = getComputedStyle(el);
     const range = d.createRange();
@@ -75,8 +83,8 @@ READ = r"""(() => {
     d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
       nodes.map(el=>el.textContent).filter(Boolean).join('\n');
   return {ready,focused,fits,viewport,viewportChecks,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
-    size:[innerWidth,innerHeight],measured,ring:[a.matches(':focus-visible'),s.outlineStyle==='solid',
-      s.outlineWidth==='3px',s.outlineOffset==='2px',s.outlineColor],
+    size:[innerWidth,innerHeight],measured,fonts,ring:[a.matches(':focus-visible'),s.outlineStyle==='solid',
+      px(s.outlineWidth),s.outlineOffset==='2px',s.outlineColor],
     controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
 })()"""
 
@@ -159,28 +167,34 @@ def viewport_edge(data, scale, *, diagnostic=False):
     return edge
 
 
-DOCUMENT_STOPS = ('popup-document-only', 'popup-document-padding-overrun')
+DOCUMENT_STOPS = ('popup-document-only',)
+OUTLINE = {'original': 3, 'changed': 4}
 
 
 def document_extent(data, scale):
-    # A document observation never authorizes input. Only the physical edge
-    # predicate can distinguish an otherwise intact frame with clipped padding.
-    view = data['viewport']
-    try:
-        edge = viewport_edge(data, scale, diagnostic=True)
-    except browser.BrowserFailure as failure:
-        if str(failure) != 'popup-content-edge':
-            raise
-        edge = math.floor(view['height']*scale+.5)
-        check(math.floor(view['bottom']+.5) == view['scrollHeight'] and
-              view['bottom'] > view['height'] and math.floor(view['bottom']*scale+.5) > edge,
-              'popup-content-edge')
-        return edge, DOCUMENT_STOPS[1]
-    return edge, DOCUMENT_STOPS[0]
+    return viewport_edge(data, scale, diagnostic=True), DOCUMENT_STOPS[0]
+
+
+def typography(fonts, revision):
+    # Prompt against the root, then four buttons against their own parents.
+    # Compare computed CSS pixels before any device-scale rounding.
+    reason = 'popup-command-font'
+    check(type(fonts) is list and len(fonts) == 1 + len(CONTROLS), reason)
+    for index, row in enumerate(fonts):
+        check(type(row) is list and len(row) == 3 and
+              all(type(n) in (int, float) and 0 < n <= 32 for n in row), reason)
+        basis, size, line = row
+        if not index:
+            check(basis == size == 15 and line == 21, reason)
+        elif revision == 'original':
+            check(size == basis and line == size * 27 / 20, reason)
+        else:
+            check(size == 15 and line == 21, reason)
 
 
 def layout(data, revision, appearance, label, owner, *, diagnostic=False, document=False):
-    require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport'})
+    require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport',
+                                                'fonts','outline'})
     require(all(type(data[key]) is list for key in ('size','boxes','contrast')))
     require(all(type(row) is list and len(row) == 2 for row in data['boxes']))
     width, height = data['size']
@@ -192,12 +206,15 @@ def layout(data, revision, appearance, label, owner, *, diagnostic=False, docume
     check_controls(data['controls'], busy)
     require(len(data['boxes']) == len(expected_rows) == len(data['contrast']))
     check(type(data['ring']) is bool and data['ring'] is bool(owner), 'popup-ring-visible')
+    check(type(data['outline']) is int and data['outline'] == (OUTLINE[revision] if owner else 0),
+          'popup-ring-width')
+    typography(data['fonts'], revision)
     previous_top = previous = 0
     for (tag, key, text), (box, lines), ratio in zip(expected_rows, data['boxes'], data['contrast']):
         require(type(ratio) is int and 450 <= ratio <= 2100 and type(lines) is list)
         require(type(box) is list and all(type(n) is int for n in box))
         left, top, right, bottom = box
-        margin = 5 * 64 if key == owner and owner else 0
+        margin = (data['outline'] + 2) * 64 if key == owner and owner else 0
         check(8*64 <= left-margin < right+margin <= (width-8)*64 and
               8*64 <= top-margin <= bottom+margin <= (height-8)*64, 'popup-box-bounds')
         if not text:
@@ -250,7 +267,10 @@ def inspect(raw, revision, appearance, label, owner, *, diagnostic=False, docume
         if owner:
             require(type(raw['ring']) is list and len(raw['ring']) == len(browser.FOCUS_RING)+1)
             for value, reason in zip(raw['ring'], browser.FOCUS_RING):
-                check(value is True, reason)
+                if reason == 'popup-ring-width':
+                    check(type(value) is int and value == OUTLINE[revision], reason)
+                else:
+                    check(value is True, reason)
             check(raw['ring'][-1] == ring, 'popup-ring-color')
     with browser.boundary('popup-hit'):
         require(all(row[5] is True for row in raw['measured']))
@@ -261,6 +281,7 @@ def inspect(raw, revision, appearance, label, owner, *, diagnostic=False, docume
         require(all(450 <= ratio <= 2100 for ratio in ratios))
     result = {'size': raw['size'], 'boxes': [row[3:5] for row in raw['measured']],
               'contrast': ratios,
+              'fonts': raw.get('fonts'), 'outline': raw['ring'][2] if owner else 0,
               'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner), 'viewport': raw['viewport']}
     with browser.boundary('popup-geometry'):
         layout(result, revision, appearance, label, owner, diagnostic=diagnostic, document=document)
@@ -289,15 +310,7 @@ def document_pixels(png, data, revision, appearance):
     width, height = struct.unpack_from('>II', png, 16)
     capture_size((width, height), data['size'], SCALE[appearance])
     check(height == edge, 'popup-capture-edge')
-    safe = painted(png, data, appearance, width, height)
-    if reason == DOCUMENT_STOPS[1]:
-        # Every complete pixel row below the last control must be bare surface.
-        start = math.ceil(data['viewport']['controlBottom']*SCALE[appearance])
-        surface = (43,33,28) if appearance == 'dark' else (255,253,249)
-        with Image.open(BytesIO(safe)) as image:
-            check(start < height and image.crop((0,start,width,height)).getextrema() ==
-                  tuple((channel,channel) for channel in surface), 'popup-padding')
-    return reason, safe
+    return reason, painted(png, data, appearance, width, height)
 
 
 def painted(png, data, appearance, width, height):
@@ -311,8 +324,16 @@ def painted(png, data, appearance, width, height):
             if data['focus'] and index in (2,4,6,7) and CONTROLS[(2,4,6,7).index(index)] == data['focus']:
                 color = (137,200,242) if appearance == 'dark' else (21,78,117)
                 left, top, right, bottom = [n*scale/64 for n in box]
-                for y, reason in ((top-3.5*scale,'popup-ring-top'),(bottom+3.5*scale,'popup-ring-bottom')):
-                    check(image.getpixel((round((left+right)/2),round(y))) == color, reason)
+                offset = (2 + data['outline']/2) * scale
+                x, y = (left+right)/2, (top+bottom)/2
+                for side, px, py in (('top', x, top-offset), ('bottom', x, bottom+offset),
+                                     ('left', left-offset, y), ('right', right+offset, y)):
+                    check(image.getpixel((round(px),round(py))) == color, 'popup-ring-'+side)
+        # All complete pixel rows after the last command are empty in every state.
+        start = math.ceil(data['viewport']['controlBottom'] * scale)
+        surface = (43,33,28) if appearance == 'dark' else (255,253,249)
+        check(start < height and image.crop((0,start,width,height)).getextrema() ==
+              tuple((channel,channel) for channel in surface), 'popup-padding')
     return safe
 
 

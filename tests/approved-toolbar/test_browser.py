@@ -10,6 +10,67 @@ import browser
 
 
 class BrowserTests(unittest.TestCase):
+    def test_exact_reopened_worker_read_and_distinct_grant_refusals(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock, patch
+
+        owners = {'blank':'blank','worker':'worker','popup':'new'}
+        valid = [False, [[4,7]], []]
+        for value, reason in (
+                (valid, None), ('tab-shape','reopen-tab-shape'),
+                ([False,[],[]],'reopen-tab-shape'), ([False,[[4,7],[6,7]],[]],'reopen-tab-shape'),
+                ([False,[[True,7]],[]],'reopen-tab-shape'), ([False,[[4,-1]],[]],'reopen-tab-shape'),
+                ([False,[[4,8]],[]],'reopen-tab-identity'), ([True,[[5,7]],[]],'reopen-tab-identity'),
+                (False,'reopen-permission-shape'), ([None,[[4,7]],None],'reopen-permission-shape'),
+                ([0,[[4,7]],[]],'reopen-permission-shape'), ([1,[[4,7]],[]],'reopen-permission-shape'),
+                ([False,[[4,7]],[None]],'reopen-permission-shape'),
+                ([False,[[4,7]],{}],'reopen-permission-shape'),
+                ([True,[[4,7]],[]],'reopen-web-request'),
+                ([True,[[4,7]],['present']],'reopen-web-request'),
+                ([False,[[4,7]],['present']],'reopen-origin'),
+                ('permissions-get-all','worker-eval-permissions-get-all')):
+            t = browser.Toolbar(Mock(),None,'full','changed',{},1)
+            t.tab, t.popup_id, t.first_diagnostic = (4,7), 'new', False
+            with self.subTest(reason=reason), patch.object(t,'live_targets',return_value=owners) as targets, \
+                    patch.object(t,'worker',return_value=nullcontext('session')) as worker, \
+                    patch.object(browser,'evaluate',return_value=value) as read:
+                if reason:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'):
+                        t.guard_no_grant(reopened=owners)
+                    targets.assert_not_called()
+                else:
+                    t.guard_no_grant(reopened=owners)
+                    targets.assert_called_once_with()
+                worker.assert_called_once_with(expected='worker')
+                read.assert_called_once()
+                expression = read.call_args.args[2]
+                for operation in ('chrome.tabs.query(', 'chrome.permissions.contains(', 'chrome.permissions.getAll('):
+                    self.assertEqual(expression.count(operation),1)
+                self.assertIn("grant || permissions.permissions.includes('webRequest')",expression)
+                self.assertNotIn('permissions.request',expression)
+                self.assertEqual(t.tab,(4,7))
+
+    def test_worker_must_keep_the_existing_tab_and_inventory_on_reopening(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock, patch
+
+        owners = {'blank':'blank','worker':'worker','popup':'new'}
+        t = browser.Toolbar(Mock(),None,'full','original',{},1)
+        t.popup_id, t.first_diagnostic = 'new',False
+        with patch.object(t,'live_targets',return_value=dict(owners,worker='replacement')), \
+                patch.object(t,'worker',return_value=nullcontext('session')), \
+                patch.object(browser,'evaluate',return_value=[False,[[4,7]],[]]) as read:
+            with self.assertRaisesRegex(browser.BrowserFailure,'^reopen-inventory-before$'):
+                t.guard_no_grant(reopened=dict(owners,popup='old'))
+            read.assert_not_called()
+            with self.assertRaisesRegex(browser.BrowserFailure,'^reopen-tab-identity$'):
+                t.guard_no_grant(reopened=owners)
+            t.tab = (4,7)
+            with self.assertRaisesRegex(browser.BrowserFailure,'^reopen-inventory-after$'):
+                t.guard_no_grant(reopened=owners)
+        for reason in browser.REOPEN_FAILURES:
+            self.assertEqual(browser.FAILURE_STAGES.count(reason),1)
+
     def test_pipe_rejects_bad_json_and_stray_replies(self):
         for raw in (b'', b'[]', b'{"id":1,"id":2}', b'{"id":NaN}'):
             with self.subTest(raw=raw), self.assertRaises(browser.BrowserFailure):

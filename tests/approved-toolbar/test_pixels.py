@@ -66,7 +66,7 @@ class PixelTests(unittest.TestCase):
                 pixels.sanitize(data, 180, 80)
 
 
-def initial():
+def initial(revision='changed'):
     rows, busy = frames.expected('changed', 'initial')
     measured = []
     for (tag, key, text), top in zip(rows, (12, 46, 80, 134, 144, 200, 239, 317.5)):
@@ -75,6 +75,8 @@ def initial():
         lines = [[int(n*64) for n in (40, top+4, 176, top+20)]] if text else []
         measured.append([tag, key, text, box, lines, True, 'rgb(0, 0, 0)', 'rgb(255, 255, 255)', True, True])
     return {'ready': True, 'focused': True, 'hover': False, 'active': '', 'epoch': 1,
+            'fonts': [[15, 15, 21]] + [[11.25, 11.25, 15.1875] if revision == 'original'
+                                       else [11.25, 15, 21] for _ in frames.CONTROLS],
             'fits': [True]*6, 'scale': 1.5, 'dark': True, 'size': [352, 379],
             'viewportChecks': [True]*6, 'controls': frames.controls(busy), 'measured': measured,
             'viewport': {'height': 569/1.5, 'scrollHeight': 380, 'bottom': 379.5, 'controlBottom': 361.5,
@@ -122,10 +124,11 @@ class FirstViewTests(unittest.TestCase):
             frames.verify_pixels(bytes(16)+struct.pack('>II', 528, 569), data, 'dark', diagnostic=True)
 
 
-def keyboard_view(label, owner):
+def keyboard_view(label, owner, revision='original'):
     status = {'initial': '', 'checking': frames.CHECKING, 'reopened': frames.BUSY, 'ended': frames.ENDED}[label]
-    raw = initial()
-    raw.update(dark=False, scale=1, active=owner, ring=[True]*4+['rgb(21, 78, 117)'],
+    raw = initial(revision)
+    outline = 3 if revision == 'original' else 4
+    raw.update(dark=False, scale=1, active=owner, ring=[True,True,outline,True,'rgb(21, 78, 117)'],
                controls=frames.controls(label in ('checking', 'reopened')))
     raw['measured'][3][2] = status
     y = 16
@@ -140,18 +143,63 @@ def keyboard_view(label, owner):
 
 
 class KeyboardViewTests(unittest.TestCase):
+    def test_command_sizes_and_ring_match_only_the_measured_revision(self):
+        for revision in ('original', 'changed'):
+            def view():
+                return keyboard_view('reopened', frames.STOP, revision)
+
+            def inspect(raw):
+                return frames.inspect(raw, revision, 'light', 'reopened', frames.STOP)
+
+            for index in range(5):
+                for field in (1, 2):
+                    raw = view()
+                    data = inspect(view())
+                    raw['fonts'][index][field] += 1
+                    data['fonts'][index][field] += 1
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^popup-command-font$'):
+                        inspect(raw)
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^popup-command-font$'):
+                        frames.layout(data, revision, 'light', 'reopened', frames.STOP)
+            for width in (2.66667, True, 4 if revision == 'original' else 3):
+                raw = view()
+                raw['ring'][2] = width
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-ring-width$'):
+                    inspect(raw)
+                data = inspect(view())
+                data['outline'] = width
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-ring-width$'):
+                    frames.layout(data, revision, 'light', 'reopened', frames.STOP)
+        raw = keyboard_view('initial', frames.OPEN)
+        raw['fonts'][4][0] = 12
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-command-font$'):
+            frames.inspect(raw, 'original', 'light', 'initial', frames.OPEN)
+
+    def test_busy_status_and_the_full_six_pixel_ring_must_fit_together(self):
+        raw = keyboard_view('reopened', frames.STOP, 'changed')
+        status = raw['measured'][3]
+        status[3][3] += 6*64
+        data = frames.inspect(raw, 'changed', 'light', 'reopened', frames.STOP)
+        status[3][3] += 1
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-box-overlap$'):
+            frames.inspect(raw, 'changed', 'light', 'reopened', frames.STOP)
+        status[3][3] -= 1
+        status[4][0][3] = status[3][3] + 1
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-line-bounds$'):
+            frames.layout(data, 'changed', 'light', 'reopened', frames.STOP)
+
     def test_exact_status_order_and_focus_for_both_products(self):
         for revision in ('original', 'changed'):
             for label, owner in (('initial', ''), ('initial', frames.OPEN), ('checking', frames.OPEN),
                                  ('reopened', ''), ('reopened', frames.STOP), ('ended', frames.STOP),
                                  ('ended', frames.OPEN)):
-                raw = keyboard_view(label, owner)
+                raw = keyboard_view(label, owner, revision)
                 frames.inspect(raw, revision, 'light', label, owner, diagnostic=True)
                 raw['viewportChecks'][1] = False
                 with self.assertRaisesRegex(browser.BrowserFailure, '^popup-visual-width$'):
                     frames.inspect(raw, revision, 'light', label, owner, diagnostic=True)
-            for raw in (keyboard_view('initial', frames.STOP), keyboard_view('reopened', frames.OPEN),
-                        dict(keyboard_view('reopened', frames.STOP), controls=frames.controls(False))):
+            for raw in (keyboard_view('initial', frames.STOP, revision), keyboard_view('reopened', frames.OPEN, revision),
+                        dict(keyboard_view('reopened', frames.STOP, revision), controls=frames.controls(False))):
                 with self.assertRaises(browser.BrowserFailure):
                     frames.inspect(raw, revision, 'light', 'reopened', raw['active'], diagnostic=True)
 
@@ -159,12 +207,15 @@ class KeyboardViewTests(unittest.TestCase):
         raw = keyboard_view(label, frames.OPEN)
         data = frames.inspect(raw, 'original', 'light', label, frames.OPEN, diagnostic=True)
         image = Image.new('RGB', tuple(data['size']), 'white')
+        image.paste((255, 253, 249), (0, image.height-18, image.width, image.height))
         for _, lines in data['boxes']:
             for x, y, _, _ in lines:
                 image.putpixel((x//64+2, y//64+2), (5, 5, 5))
         _, top, _, bottom = data['boxes'][2][0]
         for y in (top/64-3.5, bottom/64+3.5):
             image.putpixel((176, round(y)), (21, 78, 117))
+        for x in (18-3.5, 334+3.5):
+            image.putpixel((round(x), (top+bottom)//128), (21, 78, 117))
 
         if blank:
             image.paste('white', tuple(n//64 for n in data['boxes'][3][0]))
@@ -220,7 +271,7 @@ class PatchTests(unittest.TestCase):
             frames._refuse_missing_row(self.action, self.desktop, self.data, 'dark')
 
     def test_light_scale_uses_the_same_three_owners(self):
-        raw = initial()
+        raw = initial('original')
         raw.update(scale=1, dark=False, size=[352, 380])
         raw['viewport']['height'] = 380
         data = frames.inspect(raw, 'original', 'light', 'initial', '', diagnostic=True)
@@ -389,7 +440,7 @@ class PatchTests(unittest.TestCase):
                     frames.validate_display_pair(dict(pair, landmarks=dict(before=bad, after=bad)), native=True)
 
     def test_light_landmarks_share_the_search_limit_and_require_contrast(self):
-        raw = initial()
+        raw = initial('original')
         raw.update(scale=1, dark=False, size=[352, 380])
         raw['viewport']['height'] = 380
         data = frames.inspect(raw, 'original', 'light', 'initial', '', diagnostic=True)

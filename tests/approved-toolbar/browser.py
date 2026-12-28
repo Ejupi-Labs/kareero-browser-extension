@@ -57,7 +57,12 @@ FAILURE_STAGES = ('native-owner', 'native-key', 'native-entry', 'native-live', '
                   'resource-libraries', 'resource-visit', 'namespace-denied', 'namespace-unavailable',
                   'namespace-probe', 'pipe-setup', 'process-spawn', 'process-exit', 'first-response',
                   'browser-version', 'target-discovery', 'initial-inventory')
-FAILURE_STAGES += ROOT_FIT + FOCUS_RING + CONTROL_FIELDS + (
+REOPEN_FAILURES = (
+    'reopen-inventory-before', 'reopen-inventory-after', 'reopen-tab-shape', 'reopen-tab-identity',
+    'reopen-permission-shape', 'reopen-web-request', 'reopen-origin',
+    'reopen-reader-markers', 'reopen-reader-refused', 'reopen-reader-state')
+FAILURE_STAGES += REOPEN_FAILURES + ROOT_FIT + FOCUS_RING + CONTROL_FIELDS + (
+    'popup-ring-left', 'popup-ring-right', 'popup-command-font',
     'popup-viewport-width', 'popup-viewport-height', 'popup-ring-color', 'popup-ring-top', 'popup-ring-bottom',
     'popup-box-bounds', 'popup-box-size', 'popup-box-order', 'popup-box-overlap', 'popup-empty-status',
     'popup-line-count', 'popup-line-bounds', 'popup-line-order', 'popup-box-hit', 'popup-line-hit',
@@ -1133,10 +1138,15 @@ class Toolbar:
         require(type(session) is str and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', session))
         return session
 
-    def guard_no_grant(self):
+    def guard_no_grant(self, *, reopened=None):
         require(type(self.revision) is str and self.revision in REVISION)
+        if reopened is not None:
+            with boundary('reopen-inventory-before'):
+                require(type(reopened) is dict and set(reopened) == {'worker','popup','blank'}
+                        and all(Targets.valid_identity(value) for value in reopened.values())
+                        and len(set(reopened.values())) == 3 and reopened['popup'] == self.popup_id)
         listeners = ('onMessage', 'onConnect')
-        with self.worker() as session:
+        with self.worker(expected=reopened['worker'] if reopened is not None else None) as session:
             with boundary('first-worker-read') if self.first_diagnostic else nullcontext():
                 query = ("""let api, query, pending;
               try { api = chrome.tabs; } catch { return 'tabs-accessor'; }
@@ -1214,24 +1224,43 @@ class Toolbar:
               try {{ grant = await chrome.permissions.contains({{permissions:['webRequest']}}); }}
               catch {{ return 'permissions-contains'; }}
               try {{ permissions = await chrome.permissions.getAll(); }} catch {{ return 'permissions-get-all'; }}
-              if (tabs.length !== 1 || tabs[0].active !== true || tabs[0].incognito !== false ||
-                  !Array.isArray(permissions.permissions) || permissions.permissions.includes('webRequest') ||
-                  !Array.isArray(permissions.origins)) return false;
-              return [grant, tabs.map(t => [t.id, t.windowId]), permissions.origins];
+              if (!Array.isArray(tabs) || tabs.length !== 1 || tabs[0]?.active !== true ||
+                  tabs[0].incognito !== false || !Number.isSafeInteger(tabs[0].id) ||
+                  !Number.isSafeInteger(tabs[0].windowId) || tabs[0].id < 0 || tabs[0].windowId < 0)
+                return 'tab-shape';
+              const identity = [[tabs[0].id, tabs[0].windowId]];
+              const strings = items => Array.isArray(items) &&
+                Array.from(items).every(item => typeof item === 'string' && item.length > 0);
+              if (typeof grant !== 'boolean' || !strings(permissions?.permissions) ||
+                  !strings(permissions?.origins)) return [null,identity,null];
+              return [grant || permissions.permissions.includes('webRequest'), identity,
+                permissions.origins.length ? ['present'] : []];
             }})()""", phase='worker-eval' if self.first_diagnostic else None)
                 if type(evidence) is str and (evidence in WORKER_OPERATIONS
                         or self.first_diagnostic and evidence in FIRST_WORKER_OPERATIONS):
                     raise BrowserFailure('worker-eval-' + evidence)
         with boundary('first-worker-validation') if self.first_diagnostic else nullcontext():
-            require(type(evidence) is list and len(evidence) == 3 and evidence[0] is False and evidence[2] == []
-                    and type(evidence[1]) is list and len(evidence[1]) == 1
-                    and type(evidence[1][0]) is list and len(evidence[1][0]) == 2
-                    and all(type(value) is int and value >= 0 for value in evidence[1][0]))
-            tab = tuple(evidence[1][0])
-            require(self.tab is None or tab == self.tab)
+            def check(condition, reason):
+                if not condition and reopened is not None:
+                    raise BrowserFailure('reopen-' + reason)
+                require(condition)
+
+            check(evidence != 'tab-shape', 'tab-shape')
+            check(type(evidence) is list and len(evidence) == 3, 'permission-shape')
+            grant, tabs, origins = evidence
+            check(type(tabs) is list and len(tabs) == 1 and type(tabs[0]) is list and len(tabs[0]) == 2
+                  and all(type(value) is int and 0 <= value < 2**53 for value in tabs[0]), 'tab-shape')
+            tab = tuple(tabs[0])
+            check(tab == self.tab or (self.tab is None and reopened is None), 'tab-identity')
+            check(type(grant) is bool and type(origins) is list
+                  and all(type(item) is str and item for item in origins), 'permission-shape')
+            check(grant is False, 'web-request')
+            check(not origins, 'origin')
             self.tab = tab
-        with boundary('first-worker-inventory') if self.first_diagnostic else nullcontext():
-            self.live_targets()
+        with boundary('first-worker-inventory') if self.first_diagnostic else (
+                boundary('reopen-inventory-after') if reopened is not None else nullcontext()):
+            targets = self.live_targets()
+            require(reopened is None or targets == reopened)
 
     def open(self):
         with boundary('action-target'):

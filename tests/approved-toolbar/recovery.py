@@ -74,6 +74,7 @@ class Visit:
         self.gates, self.images = [], {}
         self.native = set()
         self.observed = {}
+        self.label = None
         self.owner = None
         self.targets = toolbar.live_targets(popup_allowed=False)
         require(set(self.targets) == {'worker','blank'})
@@ -92,10 +93,24 @@ class Visit:
 
     def guard(self):
         with boundary('popup-grant'):
-            self.inventory()
-            self.t.guard_no_grant()
-            self.inventory()
-            witness(self.native)
+            if self.label != 'reopened':
+                self.inventory()
+                self.t.guard_no_grant()
+                self.inventory()
+                witness(self.native)
+                return
+            with boundary('reopen-inventory-before'):
+                self.inventory()
+            self.t.guard_no_grant(reopened={**self.targets, 'popup': self.t.popup_id})
+            with boundary('reopen-inventory-after'):
+                self.inventory()
+            with boundary('reopen-reader-markers'):
+                actual = browser.markers(include_entry=True)
+            if 'refused' in actual:
+                raise browser.BrowserFailure('reopen-reader-refused')
+            expected = LIVE if 'live' in self.observed else HELD
+            if actual != expected or self.native != expected:
+                raise browser.BrowserFailure('reopen-reader-state')
 
     def await_state(self, label):
         rows, busy = frames.expected(self.revision,label)
@@ -255,7 +270,7 @@ class Visit:
             if document:
                 physical = frames.compare_display_pair(png, data, self.appearance, before, after,
                                                        client=native.bounds, visibility=visibility)
-                frames.validate_display_pair(physical, native=True)
+                frames.require_keyboard_pair(physical)
                 return reason, data, png, physical
             physical, bounds = frames.keyboard_pair(png, data, self.appearance, before, after,
                                                     client=native.bounds, visibility=visibility)
@@ -561,6 +576,8 @@ def validate(report,appearance,revision):
         require(number(down) and number(up) and previous < down < up < down+2_000_000)
         previous = up
     seen = [label for label in frames.FOCUS if label in stages]
+    if report['failure'] in browser.REOPEN_FAILURES:
+        require(seen and seen[-1] in ('checking', 'reopened'))
     require(type(report['frames']) is dict and set(report['frames'])==set(seen))
     gates = report['gates']
     require(type(gates) is list and len(gates) == (len(keys)+1 if seen else 0))
@@ -628,7 +645,7 @@ def validate_probe(report, appearance, revision):
             and report['failure'] in browser.FAILURE_STAGES and report['stages'] == ['browser-ready']
             and report['frames'] == {} and report['keys'] == [] and report['native'] is None
             and report['confirmedUs'] is None and report['complete'] is False)
-    require(report['failure'] not in ('native-key', 'native-entry', 'native-live', 'native-eof',
+    require(report['failure'] not in (*browser.REOPEN_FAILURES, 'native-key', 'native-entry', 'native-live', 'native-eof',
                                       'popup-dismissal', 'popup-recovery', 'popup-ended'))
 
 
@@ -647,7 +664,7 @@ def validate_document(report, appearance, revision):
     require(type(report['frames']) is dict and set(report['frames']) == {'initial'})
     record = report['frames']['initial']
     require(type(record) is dict and set(record) == {'display','hash','physical'})
-    frames.validate_display_pair(record['physical'], native=True)
+    frames.require_keyboard_pair(record['physical'])
     digest = record['hash']
     require(type(digest) is str and len(digest) == 64 and all(n in '0123456789abcdef' for n in digest))
     data = record['display']

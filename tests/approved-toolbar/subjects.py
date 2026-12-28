@@ -9,13 +9,13 @@ import stat
 import subprocess
 import zipfile
 
-ORIGINAL = '69eecf9499fcdcc47e139f7ce43066d0e678b8cc'
-CHANGED = '1b63cc2aea1009c315226ae910db552a700a544c'
-TREES = {ORIGINAL: '829d81d4d41233d2a53af87dd7c0bce08561793d',
-         CHANGED: '963feac7d5ebbfed438e748207f86f1e4d904b6f'}
+ORIGINAL = '1b63cc2aea1009c315226ae910db552a700a544c'
+CHANGED = 'c14834dc63c3f4903ed924992fec2ee83b03a6d6'
+TREES = {ORIGINAL: '963feac7d5ebbfed438e748207f86f1e4d904b6f',
+         CHANGED: '00538d71fda888cc78cdaab730b1a16dea584366'}
 REPO = 'Ejupi-Labs/kareero-browser-extension'
 REF = 'refs/heads/check-the-reopened-session-from-the-installed-action'
-SPEC = 'ba54b5ffa99c2448ba53d14d83028fc537dca696'
+SPEC = '13f75d05c5716eb6ea36a9a5fc25c5515de5264d'
 WORKFLOW = '.github/workflows/checks.yml'
 CHROME_SIZE = 209036698
 CHROME_SHA256 = '6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb'

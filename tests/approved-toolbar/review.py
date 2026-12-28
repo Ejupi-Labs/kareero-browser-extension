@@ -131,7 +131,7 @@ def review_artifacts(report, images, appearance, revision):
         data = record['display']
         require(sha256(png).hexdigest() == record['hash'])
         if reference:
-            frames.validate_display_pair(record['physical'], native=True)
+            frames.require_keyboard_pair(record['physical'])
             require(frames.document_pixels(png, data, revision, appearance) == (report['failure'], png))
         else:
             gate = gates[record['keys']]

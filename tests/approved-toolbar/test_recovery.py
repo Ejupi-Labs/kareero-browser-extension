@@ -37,6 +37,8 @@ def display(label, revision='changed'):
         top += height+14
     bottom = top+4
     return {'size':[352,bottom], 'boxes':boxes,'contrast':[520]*8,'ring':True,
+            'outline':3 if revision == 'original' else 4,
+            'fonts':[[15,15,21]] + [[11,11,14.85] if revision == 'original' else [11,15,21] for _ in range(4)],
             'viewport':{'height':bottom,'scrollHeight':bottom,'bottom':bottom,'controlBottom':bottom-18,
                         'padding':'18px','empty':True,'clear':True},
             'focus':frames.FOCUS[label],'controls':frames.controls(busy)}
@@ -69,6 +71,61 @@ def report(revision='changed', initial_tab=True, reopened_tab=True):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_reopened_guard_preserves_read_order_and_first_refusal(self):
+        bound = {'worker': 'worker', 'blank': 'blank', 'popup': 'new'}
+        for cut, reason in (
+                ('before','reopen-inventory-before'), ('after','reopen-inventory-after'),
+                ('worker','worker-eval-tabs-query'), ('read','reopen-reader-markers'),
+                ('early','reopen-reader-refused'), ('missing','reopen-reader-state'),
+                ('unexpected','reopen-reader-state'), ('lost','reopen-reader-state'),
+                ('held',None), ('live',None)):
+            with self.subTest(cut=cut):
+                t = Mock(revision='changed', popup_id='new')
+                t.live_targets.return_value = {'worker':'worker', 'blank':'blank'}
+                visit = recovery.Visit(t, 'light', Mock())
+                visit.label, visit.native = 'reopened', recovery.HELD
+                if cut in ('live', 'lost'):
+                    visit.native, visit.observed = recovery.LIVE, {'live':1}
+                wrong = dict(bound, worker='replacement')
+                t.live_targets.side_effect = [wrong if cut=='before' else bound, wrong if cut=='after' else bound]
+                if cut=='worker':
+                    t.guard_no_grant.side_effect = browser.BrowserFailure(reason)
+                markers = {'early':recovery.HELD | {'refused'}, 'missing':{'entered'},
+                           'unexpected':recovery.LIVE, 'lost':recovery.HELD}.get(cut,visit.native)
+                with patch.object(browser,'markers',return_value=markers) as read:
+                    if cut=='read':
+                        read.side_effect = OSError('private marker')
+                    if reason:
+                        with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'):
+                            visit.guard()
+                    else:
+                        visit.guard()
+                    if cut=='before':
+                        t.guard_no_grant.assert_not_called()
+                    else:
+                        t.guard_no_grant.assert_called_once_with(reopened=bound)
+                    if cut in ('before','worker','after'):
+                        read.assert_not_called()
+                    else:
+                        read.assert_called_once_with(include_entry=True)
+
+    def test_reopened_refusal_requires_the_corresponding_verified_prefix(self):
+        for name in frames.FOCUS:
+            proof = report()
+            count = proof['frames'][name]['keys']
+            proof['stages'] = proof['stages'][:proof['stages'].index(name)+1]
+            proof['frames'] = {key:value for key,value in proof['frames'].items() if key in proof['stages']}
+            proof['keys'],proof['gates'] = proof['keys'][:count],proof['gates'][:count+1]
+            proof['gates'][-1]['detached'] = False
+            proof.update(complete=False, failure='reopen-reader-refused', native=None)
+            if name!='ended':
+                proof['confirmedUs'] = None
+            if name in ('checking','reopened'):
+                recovery.validate(proof,'light','changed')
+            else:
+                with self.assertRaises(browser.BrowserFailure):
+                    recovery.validate(proof,'light','changed')
+
     def test_exact_recovery_including_the_disabled_start_and_busy_tab_order(self):
         for revision in ('original','changed'):
             proof = report(revision)
@@ -226,11 +283,11 @@ class EvidenceTests(unittest.TestCase):
         rows,_ = frames.expected('changed','reopened')
         raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,
                'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],'viewport':data['viewport'],
-               'controls':data['controls'],'ring':[True]*4+['rgb(21, 78, 117)'],
+               'controls':data['controls'],'fonts':data['fonts'],'ring':[True,True,4,True,'rgb(21, 78, 117)'],
                'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
                            for row,box in zip(rows,data['boxes'])]}
         frames.inspect(raw,'changed','light','reopened',STOP)
-        frames.inspect({**raw,'scale':1.5,'dark':True,'ring':[True]*4+['rgb(137, 200, 242)']},
+        frames.inspect({**raw,'scale':1.5,'dark':True,'ring':[True,True,4,True,'rgb(137, 200, 242)']},
                        'changed','dark','reopened',STOP)
         for name, reasons in (('fits', browser.ROOT_FIT), ('ring', browser.FOCUS_RING)):
             for index, reason in enumerate(reasons):
@@ -246,7 +303,7 @@ class EvidenceTests(unittest.TestCase):
         for change, reason in (({'ready':False}, 'popup-content'), ({'scale':1.5}, 'popup-scale'),
                                ({'dark':True}, 'popup-theme'), ({'active':OPEN}, 'popup-focus'),
                                ({'ring':''}, 'popup-focus'), ({'focused':False}, 'popup-focus'),
-                               ({'ring':[True]*4+['']}, 'popup-ring-color'),
+                               ({'ring':[True,True,4,True,'']}, 'popup-ring-color'),
                                ({'hover':True}, 'popup-hover'), ({'fits':False}, 'popup-geometry')):
             with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'), browser.boundary('popup-content'):
                 frames.inspect({**raw,**change},'changed','light','reopened',STOP)
@@ -285,7 +342,8 @@ class EvidenceTests(unittest.TestCase):
         rows,_ = frames.expected('changed','initial')
         raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,
                'scale':1.5,'dark':True,'active':OPEN,'epoch':10,'size':data['size'],
-               'viewport':data['viewport'],'controls':data['controls'],'ring':[True]*4+['rgb(137, 200, 242)'],
+               'viewport':data['viewport'],'controls':data['controls'],'fonts':data['fonts'],
+               'ring':[True,True,4,True,'rgb(137, 200, 242)'],
                'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
                            for row,box in zip(rows,data['boxes'])]}
         live = frames.inspect(raw,'changed','dark','initial',OPEN)
@@ -352,7 +410,7 @@ class EvidenceTests(unittest.TestCase):
         visit.client.request.assert_not_called()
         visit.display.press.assert_not_called()
 
-    def test_exact_painted_lines_and_both_ring_edges_use_physical_pixels(self):
+    def test_exact_painted_lines_and_four_ring_edges_use_physical_pixels(self):
         data = display('initial')
         for appearance, scale in frames.SCALE.items():
             width, height = (round(n*scale) for n in data['size'])
@@ -360,6 +418,8 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(browser.BrowserFailure, '^popup-capture-'+reason+'$'):
                     frames.capture_size(size,data['size'],scale)
             image = Image.new('RGB',(width,height),'white')
+            surface = (43,33,28) if appearance == 'dark' else (255,253,249)
+            image.paste(surface, (0,height-round(18*scale),width,height))
 
             def verify():
                 buffer = BytesIO()
@@ -373,12 +433,17 @@ class EvidenceTests(unittest.TestCase):
                 for x,y,_,_ in lines:
                     image.putpixel((round(x*scale/64)+1,round(y*scale/64)+1),(0,0,0))
             left, top, right, bottom = [n*scale/64 for n in data['boxes'][2][0]]
-            for edge,y in (('top',top-3.5*scale),('bottom',bottom+3.5*scale)):
+            mid_x,mid_y = (left+right)/2,(top+bottom)/2
+            for edge,x,y in (('top',mid_x,top-4*scale),('bottom',mid_x,bottom+4*scale),
+                             ('left',left-4*scale,mid_y),('right',right+4*scale,mid_y)):
                 with self.assertRaisesRegex(browser.BrowserFailure, '^popup-ring-'+edge+'$'):
                     verify()
                 color = (137,200,242) if appearance == 'dark' else (21,78,117)
-                image.putpixel((round((left+right)/2),round(y)),color)
+                image.putpixel((round(x),round(y)),color)
             self.assertTrue(verify())
+            image.putpixel((width//2,height-1),(0,0,0))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^popup-padding$'):
+                verify()
 
     def test_previous_owner_cannot_be_substituted_or_reactivated(self):
         self.assertEqual(len(keyboard.expected('Reverse',STOP,OPEN)),5)
@@ -422,7 +487,7 @@ class InitialObservationTests(unittest.TestCase):
         visit.capture, visit.press = Mock(), Mock()
         toolbar.frame.return_value = 'frame'
         data = display('initial',revision)
-        data.update(focus=owner,ring=bool(owner))
+        data.update(focus=owner,ring=bool(owner),outline=data['outline'] if owner else 0)
         raw = {'epoch':1,'active':owner}
         scale = frames.SCALE[appearance]
         dimensions = tuple(round(n*scale) for n in data['size'])
@@ -508,32 +573,36 @@ class DocumentObservationTests(unittest.TestCase):
                 with browser.boundary('popup-screen'):
                     raise browser.BrowserFailure(reason)
 
-    def fixture(self, appearance='dark', owner='', *, overrun=False):
+    def fixture(self, appearance='dark', owner='', *, revision='changed', overrun=False):
         scale = frames.SCALE[appearance]
-        data = display('initial')
-        data.update(focus=owner, ring=bool(owner))
-        if overrun:
+        data = display('initial', revision)
+        data.update(focus=owner, ring=bool(owner), outline=data['outline'] if owner else 0)
+        if appearance == 'dark':
+            edge = 362 if overrun else 361.5
             data['size'][1] = 379
-            data['viewport'].update(height=569/1.5,scrollHeight=380,bottom=380,controlBottom=362)
-            data['boxes'][-1][0][3] = 362*64
-        rows,_ = frames.expected('changed','initial')
+            data['viewport'].update(height=569/1.5,scrollHeight=380,bottom=edge+18,controlBottom=edge)
+            data['boxes'][-1][0][3] = int(edge*64)
+        rows,_ = frames.expected(revision,'initial')
         ring = 'rgb(137, 200, 242)' if appearance == 'dark' else 'rgb(21, 78, 117)'
         raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,'viewportChecks':[True]*6,
                'scale':scale,'dark':appearance=='dark','active':owner,'epoch':10,'size':data['size'],
-               'viewport':data['viewport'],'controls':data['controls'],'ring':[True]*4+[ring],
+               'viewport':data['viewport'],'controls':data['controls'],'fonts':data['fonts'],
+               'ring':[True,True,data['outline'],True,ring],
                'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
                            for row,box in zip(rows,data['boxes'])]}
         size = (int(352*scale),round(data['viewport']['height']*scale))
         image = Image.new('RGB',size,'white')
-        if overrun:
-            image.paste((43,33,28),(0,543,size[0],size[1]))
+        surface = (43,33,28) if appearance == 'dark' else (255,253,249)
+        image.paste(surface,(0,size[1]-round(18*scale),*size))
         for _, lines in data['boxes']:
             for x,y,_,_ in lines:
                 image.putpixel((round(x*scale/64)+1,round(y*scale/64)+1),(0,0,0))
         if owner:
             left, top, right, bottom = [n*scale/64 for n in data['boxes'][2][0]]
-            for y in (top-3.5*scale,bottom+3.5*scale):
-                image.putpixel((round((left+right)/2),round(y)),frames.rgb(ring))
+            shift = (3.5 if revision == 'original' else 4)*scale
+            x,y = (left+right)/2,(top+bottom)/2
+            for a,b in ((x,top-shift),(x,bottom+shift),(left-shift,y),(right+shift,y)):
+                image.putpixel((round(a),round(b)),frames.rgb(ring))
         return data, raw, image
 
     @staticmethod
@@ -546,22 +615,26 @@ class DocumentObservationTests(unittest.TestCase):
         for revision in ('original','changed'):
             for appearance in frames.SCALE:
                 for owner in ('',OPEN):
-                    data, raw, image = self.fixture(appearance,owner)
+                    data, raw, image = self.fixture(appearance,owner,revision=revision)
                     initial = frames.inspect(raw,revision,appearance,'initial',owner,diagnostic=True,document=True)
                     reason, png = frames.document_pixels(self.encoded(image),initial,revision,appearance)
                     self.assertEqual(reason,'popup-document-only')
                     self.assertEqual(initial['boxes'],data['boxes'])
                     self.assertEqual(frames.document_pixels(png,initial,revision,appearance),(reason,png))
 
-    def test_only_the_empty_tail_is_a_reportable_overrun(self):
+    def test_document_and_keyboard_both_require_clear_padding(self):
         data,raw,image = self.fixture(overrun=True)
         png = self.encoded(image)
-        initial = frames.inspect(raw,'changed','dark','initial','',diagnostic=True,document=True)
-        self.assertEqual(frames.document_pixels(png,initial,'changed','dark')[0],'popup-document-padding-overrun')
+        with self.assertRaisesRegex(browser.BrowserFailure,'^popup-content-edge$'):
+            frames.inspect(raw,'changed','dark','initial','',diagnostic=True,document=True)
+        with self.assertRaisesRegex(browser.BrowserFailure,'^popup-content-edge$'):
+            frames.document_pixels(png,data,'changed','dark')
         with self.assertRaisesRegex(browser.BrowserFailure,'^popup-content-edge$'):
             frames.inspect(raw,'changed','dark','initial','',diagnostic=True)
         with self.assertRaisesRegex(browser.BrowserFailure,'^popup-overflow$'):
-            frames.verify_pixels(png,initial,'dark')
+            frames.verify_pixels(png,data,'dark')
+        data,raw,image = self.fixture()
+        png = self.encoded(image)
         image.putpixel((300,568),(43,33,29))
         with self.assertRaisesRegex(browser.BrowserFailure,'^popup-padding$'):
             frames.document_pixels(self.encoded(image),data,'changed','dark')
@@ -575,16 +648,16 @@ class DocumentObservationTests(unittest.TestCase):
             frames.document_pixels(png,data,'changed','dark')
 
     def test_raw_edge_and_rounded_control_must_both_confirm_the_final_padding(self):
-        data,raw,image = self.fixture(overrun=True)
+        data,raw,image = self.fixture()
         png = self.encoded(image)
         # A true 18 CSS pixel tail can start between two 1/64 grid points.
-        edge = 362 + 1/256
+        edge = 361.5 + 1/256
         raw['viewport'].update(controlBottom=edge, bottom=edge+18)
         live = frames.inspect(raw,'changed','dark','initial','',diagnostic=True,document=True)
         self.assertEqual(live['viewport']['controlBottom'], edge)
         self.assertEqual(frames.document_pixels(png,live,'changed','dark')[0],
-                         'popup-document-padding-overrun')
-        for change in ({'controlBottom':362}, {'controlBottom':True},
+                         'popup-document-only')
+        for change in ({'controlBottom':361.5}, {'controlBottom':True},
                        {'controlBottom':edge+1/64, 'bottom':edge+18+1/64}):
             bad = copy.deepcopy(raw)
             bad['viewport'].update(change)
@@ -594,10 +667,10 @@ class DocumentObservationTests(unittest.TestCase):
                 frames.document_pixels(png,dict(live,viewport=bad['viewport']),'changed','dark')
 
     def test_document_probe_stops_on_loss_of_ownership_grants_or_input(self):
-        data,raw,image = self.fixture(overrun=True)
+        data,raw,image = self.fixture(revision='original')
         for cut in ('intact','window','frame','epoch','focus','pointer','grant','native','event','layout','size'):
             with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
-                t = Mock(revision='changed',popup_id='action',popup_session='session',frame_id=('frame','loader'))
+                t = Mock(revision='original',popup_id='action',popup_session='session',frame_id=('frame','loader'))
                 t.live_targets.return_value = {'worker':1,'blank':2}
                 folder = Path(name)
                 visit = recovery.Visit(t,'dark',folder)
@@ -644,7 +717,7 @@ class DocumentObservationTests(unittest.TestCase):
                         witness.side_effect = [None] * 7 + [browser.BrowserFailure('native-entry')]
                     if cut=='intact':
                         reason, observed, png, pair = visit.observe_document()
-                        self.assertEqual(reason,'popup-document-padding-overrun')
+                        self.assertEqual(reason,'popup-document-only')
                         self.assertEqual(observed['boxes'],data['boxes'])
                         self.assertEqual(pair,self.pair)
                         baseline.assert_called_once_with(t)
@@ -791,7 +864,7 @@ class DocumentObservationTests(unittest.TestCase):
                 self.assertEqual(list(visit.folder.iterdir()),[visit.folder/'status'])
 
     def test_late_entry_or_expired_retirement_leaves_no_image(self):
-        data,_,image = self.fixture(overrun=True)
+        data,_,image = self.fixture(revision='original')
         reason,png = frames.document_pixels(self.encoded(image),data,'original','dark')
         with tempfile.TemporaryDirectory() as name, patch.object(browser,'markers') as markers, \
                 patch.object(recovery.time,'monotonic',return_value=10):
@@ -813,7 +886,7 @@ class DocumentObservationTests(unittest.TestCase):
             self.assertEqual((folder/'initial.png').read_bytes(),png)
 
     def test_document_receipt_rechecks_paint_class_and_exact_bytes(self):
-        data,_,image = self.fixture(overrun=True)
+        data,_,image = self.fixture(revision='original')
         reason,png = frames.document_pixels(self.encoded(image),data,'original','dark')
         proof = {'native':None,'revision':'original','appearance':'dark','complete':False,
                  'stages':['browser-ready'],'frames':{'initial':{'display':data,'hash':sha256(png).hexdigest(),
@@ -834,7 +907,8 @@ class DocumentObservationTests(unittest.TestCase):
             for pair in (dict(self.pair,position='moved'),dict(self.pair,before='pointer',position='unverified')):
                 observed = copy.deepcopy(proof)
                 observed['frames']['initial']['physical'] = pair
-                self.assertEqual(output(observed),(observed,{'initial.png':png}))
+                with self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
+                    output(observed)
             for pair in (None, {}, dict(self.pair,position='unverified'),dict(self.pair,after='duplicate'),
                          {key:value for key,value in self.pair.items() if key != 'landmarks'},
                          dict(self.pair,before='unknown',position='unverified'),dict(self.pair,x=3)):
@@ -848,7 +922,7 @@ class DocumentObservationTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 recovery.validate(proof,'dark','original')
             for mutation in ({'complete':True},{'frames':{}},{'keys':[['Tab','',OPEN,1,2]]},
-                             {'native':{}},{'failure':'popup-document-only'},{'failure':'popup-hit'},
+                             {'native':{}},{'failure':'popup-document-padding-overrun'},{'failure':'popup-hit'},
                              {'revision':'changed'},{'appearance':'light'},{'extra':0}):
                 with self.assertRaises(browser.BrowserFailure):
                     output({**proof,**mutation})
@@ -1002,7 +1076,8 @@ class RecoveryEpisodeTests(unittest.TestCase):
             self.assertEqual(len(deadlines),len(issued)+1)
             visit.label, visit.owner, visit.history, visit.handle = label,'',[],label
         def current():
-            return dict(display(visit.label),focus=visit.owner,ring=bool(visit.owner)), {'epoch':visit.handle}
+            return dict(display(visit.label),focus=visit.owner,ring=bool(visit.owner),
+                        outline=4 if visit.owner else 0), {'epoch':visit.handle}
         def snapshot():
             data, raw = current()
             if cut=='drift' and visit.label=='initial' and visit.owner==OPEN:
