@@ -1,4 +1,4 @@
-import { FIXTURE_URL } from './listing.mjs';
+import { FIXTURE_URL, isLeverObservation } from './listing.mjs';
 
 export const HOST_NAME = 'com.ejupilabs.kareero.listing';
 export const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -21,19 +21,21 @@ function isNormalized(value, maximum) {
     !/[\u0000-\u001f\u007f-\u009f]|\p{Cs}|[^\S ]/u.test(value);
 }
 
-// The closed payload uses only these ASCII keys, strings, null, and version 1.
+// The closed payload uses only these ASCII keys, strings, null, and an integer version.
 // Inserting the keys in RFC 8785 order produces the same bytes as JCS.
 export function canonicalListing(value) {
   if (!exactObject(value, ['employer', 'excerpt', 'observedAt', 'schemaVersion', 'source', 'title']) ||
-      value.schemaVersion !== 1 || !isUtc(value.observedAt) || !isNormalized(value.title, 200) ||
+      ![1, 2].includes(value.schemaVersion) || !isUtc(value.observedAt) || !isNormalized(value.title, 200) ||
       (value.employer !== null && !isNormalized(value.employer, 200)) ||
       (value.excerpt !== null && !isNormalized(value.excerpt, 1000))) return null;
   const source = value.source;
-  if (!exactObject(source, ['kind', 'listingId', 'origin', 'originalUrl']) ||
-      source.kind !== 'odoo-recruitment' || source.listingId !== '1' ||
+  if (!exactObject(source, ['kind', 'listingId', 'origin', 'originalUrl'])) return null;
+  if (value.schemaVersion === 2) {
+    if (!isLeverObservation(value)) return null;
+  } else if (source.kind !== 'odoo-recruitment' || source.listingId !== '1' ||
       source.origin !== new URL(FIXTURE_URL).origin || source.originalUrl !== FIXTURE_URL) return null;
   const payload = {
-    employer: value.employer, excerpt: value.excerpt, observedAt: value.observedAt, schemaVersion: 1,
+    employer: value.employer, excerpt: value.excerpt, observedAt: value.observedAt, schemaVersion: value.schemaVersion,
     source: { kind: source.kind, listingId: source.listingId, origin: source.origin, originalUrl: source.originalUrl },
     title: value.title,
   };
