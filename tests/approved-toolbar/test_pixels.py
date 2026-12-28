@@ -104,7 +104,11 @@ class FirstViewTests(unittest.TestCase):
         for bottom, reason in ((379.484375, 'root-rounding'), (379.671875, 'content-edge')):
             bad = initial()
             bad['viewport']['bottom'] = bottom
-            bad['measured'][-1][3][3] = int((bottom-18)*64)
+            # Move the final control with the surface so the size check remains independent.
+            box = bad['measured'][-1][3]
+            height = box[3] - box[1]
+            box[3] = int((bottom-18)*64)
+            box[1] = box[3] - height
             with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
                 first_view(bad)
         data = first_view(initial())
