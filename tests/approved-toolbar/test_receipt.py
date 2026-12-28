@@ -5,6 +5,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
@@ -133,17 +134,37 @@ class ReceiptComparison(unittest.TestCase):
                 return pipe.number
             elif method == 'Fetch.fulfillRequest':
                 self.assertEqual(params, page.response(paused(), 'frame'))
-                events.append(answer)
+                navigation = dict(sessionId='session', id=pipe.number-1,
+                                  result=dict(frameId='frame', loaderId='wrong' if fault == 'loader' else 'after'))
+                if fault == 'navigation-first':
+                    events.append(navigation)
+                elif fault != 'lost-fulfill':
+                    events.append(answer)
                 if fault == 'stale':
                     events.append(load)
                 if fault == 'early-empty':
                     events.append(dict(method='Target.targetInfoChanged', params=dict(targetInfo=invalid['empty'])))
                 if fault != 'missing-commit':
                     events.append(commit)
-                events.append(dict(sessionId='session', id=pipe.number-1,
-                                   result=dict(frameId='frame', loaderId='wrong' if fault == 'loader' else 'after')))
+                if fault not in ('navigation-first', 'lost-navigation'):
+                    events.append(navigation)
+                if fault == 'between-empty':
+                    events.append(dict(method='Target.targetInfoChanged', params=dict(targetInfo=invalid['empty'])))
+                if fault == 'early-title':
+                    events.append(changed)
+                if fault == 'replacement':
+                    events.append(commit)
+                if fault not in ('missing-commit', 'missing-load'):
+                    events.append(load)
+                    if fault == 'duplicate':
+                        events.append(load)
+                    if fault != 'missing-stop':
+                        events.append(stop if fault != 'frame' else stop | dict(params=dict(frameId='other')))
+                if fault == 'navigation-first':
+                    events.append(answer)
                 return pipe.number
             elif method == 'Target.getTargets':
+                self.assertFalse(events, 'requested inventory before completing navigation')
                 self.assertLessEqual(deadline, 3)
                 if calls.count(method) == 1 and fault != 'unresolved':
                     if fault in ('event-lost', 'event-page-lost'):
@@ -156,15 +177,6 @@ class ReceiptComparison(unittest.TestCase):
                                            params=dict(targetInfo=invalid[fault[6:]])))
                     else:
                         events.append(changed)
-                # The exact title is already available in the first poll.
-                if calls.count(method) == 2 and fault not in ('missing-commit', 'missing-load'):
-                    if fault == 'replacement':
-                        events.append(commit)
-                    events.append(load)
-                    if fault == 'duplicate':
-                        events.append(load)
-                    if fault != 'missing-stop':
-                        events.append(stop if fault != 'frame' else stop | dict(params=dict(frameId='other')))
                 answer['result'] = dict(targetInfos=[worker, tab if fault != 'title' else tab | dict(title='Other')])
                 if fault == 'targets':
                     answer['result']['targetInfos'].append(tab)
@@ -185,7 +197,7 @@ class ReceiptComparison(unittest.TestCase):
                     events.append(browser.ReplyFailure(fault))
             elif method == 'Page.getResourceContent':
                 self.assertEqual((session_id, params), ('session', dict(frameId='frame', url=page.ADDRESS)))
-                self.assertEqual(calls.count('Target.getTargets'), 2)
+                self.assertEqual(calls.count('Target.getTargets'), 1)
                 self.assertLessEqual(deadline, 5)
                 answer['result'] = dict(base64Encoded=fault == 'encoding',
                                         content='changed' if fault == 'bytes' else page.BODY.decode())
@@ -202,6 +214,11 @@ class ReceiptComparison(unittest.TestCase):
         pipe.send = send
 
         def message(deadline):
+            if not events:
+                self.assertIn(fault, ('missing-commit', 'missing-load', 'missing-stop', 'lost-navigation', 'lost-fulfill'))
+                self.assertEqual(deadline, 5 if fault.startswith('lost-') else 3)
+                clock[0] = deadline
+                raise browser.ReplyFailure('timeout')
             event = events.pop(0)
             if isinstance(event, Exception):
                 raise event
@@ -212,15 +229,17 @@ class ReceiptComparison(unittest.TestCase):
                 patch.object(time, 'sleep', side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)):
             document = page.Document(toolbar)
             document.prove = self.proof
-            document.navigate()
+            with browser.boundary('fixture-fetch'):
+                document.navigate()
         return document
 
     def test_paused_navigation_is_answered_before_reply_and_never_continued(self):
-        document = self.navigate()
-        self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate',
-                                     'Fetch.fulfillRequest', 'Target.getTargets', 'Target.getTargets',
-                                     'Page.getResourceContent'])
-        self.proof.assert_called_once_with(access=False)
+        for ordering in (None, 'navigation-first', 'early-title'):
+            with self.subTest(ordering=ordering):
+                document = self.navigate(ordering)
+                self.assertEqual(self.calls, ['Page.getFrameTree', 'Page.enable', 'Fetch.enable', 'Page.navigate',
+                                             'Fetch.fulfillRequest', 'Target.getTargets', 'Page.getResourceContent'])
+                self.proof.assert_called_once_with(access=False)
         for event in (dict(method='Fetch.requestPaused', params=paused()),
                       dict(method='Page.frameNavigated', params={'frame': {'id': 'changed'}}),
                       dict(method='Page.frameDetached')):
@@ -232,6 +251,7 @@ class ReceiptComparison(unittest.TestCase):
                              ('document', 'order'), ('foreign', 'order'),
                              ('replacement', 'order'), ('missing-commit', 'commit'), ('loader', 'loader'),
                              ('missing-load', 'completion'), ('missing-stop', 'completion'), ('title', 'title'),
+                             ('lost-navigation', 'fetch'), ('lost-fulfill', 'fetch'),
                              ('targets', 'inventory-duplicate'), ('bytes', 'bytes'), ('command', 'command'),
                              ('encoding', 'encoding'), ('late-load', 'order')):
             with self.subTest(fault=fault):
@@ -241,12 +261,15 @@ class ReceiptComparison(unittest.TestCase):
                 self.assertIn(str(refusal.exception), browser.FAILURE_STAGES)
                 self.assertEqual(self.calls.count('Page.navigate'), 1)
                 self.assertEqual(self.calls.count('Fetch.fulfillRequest'), 1)
+                if fault != 'late-load' and label in ('fetch', 'order', 'commit', 'loader', 'completion'):
+                    self.assertNotIn('Target.getTargets', self.calls)
                 read = fault in ('bytes', 'encoding', 'command', 'late-load')
                 self.assertEqual(self.calls.count('Page.getResourceContent'), int(read))
                 self.proof.assert_not_called()
 
     def test_target_refusal_reports_only_the_first_observed_guard(self):
         cases = {'rollback': 'inventory-rollback', 'unresolved': 'unresolved', 'early-empty': 'event-empty',
+                 'between-empty': 'event-empty',
                  'event-page-lost': 'event-page-lost', 'event-rollback': 'event-rollback',
                  'event-lost': 'event-worker-lost', 'missing-worker': 'inventory-worker-lost',
                  'missing-page': 'inventory-page-lost', 'target-command': 'target-command',
@@ -268,9 +291,10 @@ class ReceiptComparison(unittest.TestCase):
                 self.assertLess(len(marker), 64)
                 self.assertEqual(self.calls.count('Page.navigate'), 1)
                 self.assertEqual(self.calls.count('Fetch.fulfillRequest'), 1)
+                early = fault in ('early-empty', 'between-empty')
                 if fault != 'unresolved':
-                    self.assertEqual(self.calls.count('Target.getTargets'), 0 if fault == 'early-empty' else 1)
-                self.assertEqual(self.calls[-1], 'Fetch.fulfillRequest' if fault == 'early-empty' else 'Target.getTargets')
+                    self.assertEqual(self.calls.count('Target.getTargets'), 0 if early else 1)
+                self.assertEqual(self.calls[-1], 'Fetch.fulfillRequest' if early else 'Target.getTargets')
                 self.proof.assert_not_called()
 
     def test_no_different_page_context_duplicate_or_return_to_blank(self):
@@ -288,12 +312,49 @@ class ReceiptComparison(unittest.TestCase):
         with self.assertRaises(browser.BrowserFailure):
             targets.verify([tab, tab], popup_allowed=True)
 
+    def test_worker_distinguishes_absence_from_every_other_disclosure(self):
+        script = """
+const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+(async () => {
+  const results = [];
+  let reads = 0;
+  for (const tab of [{}, {url: exact}, {url: exact + '?other'}, {url: ''}, {url: undefined},
+                     {get url() { reads++; return undefined; }}, Object.create({url: exact}), {url: null}]) {
+    Object.assign(tab, {id: 2, windowId: 1, active: true, incognito: false, status: 'complete'});
+    const chrome = {
+      tabs: {query: async () => [tab]},
+      permissions: {getAll: async () => ({origins: [], permissions: []}), contains: async () => false},
+      windows: {getLastFocused: async () => ({id: 1, type: 'normal', incognito: false})}
+    };
+    results.push(await (""" + page.TAB_FACTS + """));
+  }
+  process.stdout.write(JSON.stringify([reads, results]));
+})().catch(() => { process.exitCode = 1; });
+"""
+        result = subprocess.run(['node', '-e', script], input=json.dumps(page.ADDRESS),
+                                text=True, capture_output=True, timeout=5, check=True)
+        reads, rows = json.loads(result.stdout)
+        self.assertEqual(reads, 0)
+        self.assertEqual([facts[0][0][5] for facts in rows], ['absent', 'exact'] + ['invalid'] * 6)
+        for index, facts in enumerate(rows):
+            for access in (False, True):
+                if index == int(access):
+                    page.check_tab(facts, (2, 1), access)
+                else:
+                    with self.assertRaises(browser.BrowserFailure):
+                        page.check_tab(facts, (2, 1), access)
+
     def test_one_invoked_tab_with_no_optional_grant(self):
-        facts = [[[2, 1, True, False, 'complete', False, False, False]], 1, 'normal', False, [], False, False]
+        facts = [[[2, 1, True, False, 'complete', 'absent', False, False]], 1, 'normal', False, [], False, False]
         page.check_tab(facts, (2, 1), False)
         with self.assertRaises(browser.BrowserFailure):
             page.check_tab(facts, (2, 1), True)
-        facts[0][0][5] = True
+        for state in (True, False, None, 'unknown'):
+            facts[0][0][5] = state
+            for access in (True, False):
+                with self.assertRaises(browser.BrowserFailure):
+                    page.check_tab(facts, (2, 1), access)
+        facts[0][0][5] = 'exact'
         page.check_tab(facts, (2, 1), True)
         for index, value in ((0, facts[0] * 2), (1, 3), (2, 'popup'), (3, True),
                              (4, [frames.ORIGIN]), (5, True), (6, True)):

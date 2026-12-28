@@ -13,6 +13,24 @@ BODY = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>' + TITLE +
         '</title><link rel="icon" href="data:,"><body>Fictional position</body></html>').encode('ascii')
 POLICY = "default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
+# Distinguish withheld access from disclosure of any other address. Never
+# invoke an accessor or send its value out of the extension worker.
+TAB_FACTS = """(async () => {
+  function address(t) {
+    const field = Object.getOwnPropertyDescriptor(t, 'url');
+    if (!field) return 'url' in t ? 'invalid' : 'absent';
+    return Object.hasOwn(field, 'value') && field.value === ADDRESS ? 'exact' : 'invalid';
+  }
+  const tabs = await chrome.tabs.query({});
+  const rows = tabs.map(t => [t.id,t.windowId,t.active,t.incognito,t.status,address(t),
+    !!t.pendingUrl,!!t.discarded]);
+  const permissions = await chrome.permissions.getAll();
+  const host = await chrome.windows.getLastFocused();
+  return [rows,host.id,host.type,host.incognito,
+    permissions.origins || [],permissions.permissions.includes('webRequest'),
+    await chrome.permissions.contains({permissions:['webRequest']})];
+})()""".replace('ADDRESS', repr(ADDRESS))
+
 
 class ApplicationTargets(browser.Targets):
     """Keep the original page key through exactly one approved navigation."""
@@ -202,9 +220,20 @@ class Document:
         end = min(client.deadline, time.monotonic() + 5)
         navigation = client.send('Page.navigate', {'url': ADDRESS, 'frameId': self.frame}, self.session, end)
         pending = {navigation}
-        while pending:
-            require(time.monotonic() < end)
-            event = client.message(end)
+        # A navigation reply need not mean that Chrome has committed the
+        # page. Spend the original polling budget observing that same pipe.
+        poll_end = end
+        while pending or not self.stopped:
+            try:
+                if time.monotonic() >= poll_end:
+                    raise browser.ReplyFailure('timeout')
+                event = client.message(poll_end)
+                if time.monotonic() >= poll_end:
+                    raise browser.ReplyFailure('timeout')
+            except browser.ReplyFailure as failure:
+                if failure.kind != 'timeout' or pending:
+                    raise
+                raise browser.BrowserFailure('fixture-commit' if not self.committed else 'fixture-completion') from None
             if 'id' in event:
                 number = event['id']
                 require(number in pending)
@@ -217,17 +246,19 @@ class Document:
                 else:
                     require(result == {})
                 pending.remove(number)
+                if not pending:
+                    poll_end = min(end, time.monotonic() + 3)
             elif event['method'] == 'Fetch.requestPaused':
                 require(event.get('sessionId') == self.session and not self.targets.intercepted)
                 payload = response(event['params'], self.frame)
                 self.targets.intercepted = True
                 pending.add(client.send('Fetch.fulfillRequest', payload, self.session, end))
             else:
+                require(type(event['method']) is str and type(event.get('params', {})) is dict)
                 self.observe(event)
                 with browser.boundary('fixture-target'):
                     self.targets.event(event['method'], event.get('params', {}))
         require(time.monotonic() < end and self.targets.intercepted and self.loader)
-        poll_end = min(end, time.monotonic() + 3)
         if not browser.wait_for(lambda: self.loaded(poll_end), poll_end, 3):
             raise browser.BrowserFailure(self.missing)
         self.targets.observing_navigation = False
@@ -280,15 +311,7 @@ class Document:
             require(self.targets.application and self.committed == self.loader and
                     self.tree(ADDRESS) == (self.frame, self.loader))
             with toolbar.worker(expected=self.targets.original_worker) as session:
-                facts = browser.evaluate(self.client, session, """(async () => {
-                  const tabs = await chrome.tabs.query({});
-                  const permissions = await chrome.permissions.getAll();
-                  const host = await chrome.windows.getLastFocused();
-                  return [tabs.map(t => [t.id,t.windowId,t.active,t.incognito,t.status,t.url === ADDRESS,
-                    !!t.pendingUrl,!!t.discarded]), host.id,host.type,host.incognito,
-                    permissions.origins || [],permissions.permissions.includes('webRequest'),
-                    await chrome.permissions.contains({permissions:['webRequest']})];
-                })()""".replace('ADDRESS', repr(ADDRESS)))
+                facts = browser.evaluate(self.client, session, TAB_FACTS)
             check_tab(facts, toolbar.tab, access)
             require(toolbar.live_targets().get('blank') == self.targets.blank)
         with browser.boundary('native-entry'):
@@ -302,4 +325,5 @@ def check_tab(facts, tab, access):
     require(type(rows) is list and len(rows) == 1 and type(rows[0]) is list and len(rows[0]) == 8)
     row = rows[0]
     require(tuple(row[:2]) == tab and all(type(value) is int for value in row[:2]) and row[2] is True and
-            row[3] is False and row[4] == 'complete' and row[5] is access and row[6] is row[7] is False)
+            row[3] is False and row[4] == 'complete' and type(access) is bool
+            and row[5] == ('exact' if access else 'absent') and row[6] is row[7] is False)
