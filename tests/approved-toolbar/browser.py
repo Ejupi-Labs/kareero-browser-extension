@@ -116,6 +116,7 @@ INFOBAR_FIELDS = ('not-showing', 'not-visible', 'invalid', 'defunct', 'busy', 's
                   'state-binding', 'parent', 'children', 'structure')
 INFOBAR_FAILURES = (
     'child-role-read', 'child-role-malformed', 'child-role-binding', 'owner-call', 'window-call',
+    'leaf-repeat', 'leaf-branch', 'leaf-name', 'leaf-interfaces-read', 'leaf-interfaces-invalid',
     *(f'{kind}-{field}' for kind in ('alert', *INFOBAR_CHILDREN) for field in INFOBAR_FIELDS),
     *(f'{kind}-{field}' for kind in INFOBAR_CHILDREN for field in
       ('state-read', 'state-malformed', 'name-read', 'name-malformed')))

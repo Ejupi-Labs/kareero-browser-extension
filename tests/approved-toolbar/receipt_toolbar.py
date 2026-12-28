@@ -19,6 +19,7 @@ LIMIT = 16
 TESTING_NOTICE = ('Chrome for Testing v159.0.8154.112 is only for automated testing. '
                   'For regular browsing, use a standard version of Chrome that updates automatically.')
 INFOBARS = ('Infobar Container', 'Infobar')
+PASSIVE_INTERFACES = (browser.ACCESSIBLE, 'org.a11y.atspi.Component', 'org.a11y.atspi.Collection')
 AUTOMATION_NOTICE = 'Chrome is being controlled by automated test software'
 Notice = namedtuple('Notice', 'path alert name flags nodes')
 
@@ -162,6 +163,7 @@ class Native:
         seen[alert] = None
         evidence = []
         message, close, download = None, False, False
+        leaf_seen = False
 
         def prop(node, field, kind):
             return bus.accessible(node, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, field)),
@@ -204,8 +206,12 @@ class Native:
                     return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
 
                 fault = part + '-state-binding'
-                if not has(states.SHOWING):
-                    return part + '-not-showing'
+                leaf = not has(states.SHOWING)
+                if leaf:
+                    if part != 'group':
+                        return part + '-not-showing'
+                    if leaf_seen:
+                        return 'leaf-repeat'
                 if not has(states.VISIBLE):
                     return part + '-not-visible'
                 for flag, reason in ((states.INVALID, 'invalid'), (states.DEFUNCT, 'defunct'),
@@ -226,6 +232,8 @@ class Native:
                 children = bus.children(node, room, app=self.app)
                 fault = part + '-structure'
                 checked(len(children) <= room and (not children or (level < 4 and len(path) + level <= 24)), 'tree-limit')
+                if leaf and children:
+                    return 'leaf-branch'
                 if kind != 'group' and children:
                     if kind == 'link':
                         return 'control-link-children'
@@ -244,7 +252,22 @@ class Native:
                     if type(name) is not str:
                         return part + '-name-malformed'
                     fault = part + '-structure'
-                evidence.append((node, owner, role, name, tuple(flags), tuple(children)))
+                interfaces = ()
+                if leaf:
+                    if name != '':
+                        return 'leaf-name'
+                    checked(time.monotonic() < bus.deadline, 'deadline')
+                    fault = 'leaf-interfaces-read'
+                    inventory = bus.accessible(node, 'GetInterfaces', '(as)')
+                    checked(time.monotonic() < bus.deadline, 'deadline')
+                    if not (type(inventory) is list and 1 <= len(inventory) <= len(PASSIVE_INTERFACES)
+                            and all(type(item) is str and item in PASSIVE_INTERFACES for item in inventory)
+                            and browser.ACCESSIBLE in inventory and len(set(inventory)) == len(inventory)):
+                        return 'leaf-interfaces-invalid'
+                    interfaces = tuple(inventory)
+                    leaf_seen = True
+                    fault = 'group-structure'
+                evidence.append((node, owner, role, name, tuple(flags), tuple(children), interfaces))
                 if kind == 'group':
                     checked(not name or name in INFOBARS, 'text')
                 elif kind == 'link':

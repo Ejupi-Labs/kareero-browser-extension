@@ -951,8 +951,37 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                          'EXPANDED SELECTED INVALID BUSY HAS_POPUP STALE TRUNCATED ARMED ENABLED SENSITIVE')
         app, frame, doc, bar, extensions, menu, action, alert, group, label, close, link, other = [
             (':1.7', '/' + part) for part in 'root frame doc bar extensions menu action alert group label close link other'.split()]
+        leaf, replacement = (':1.7', '/leaf'), (':1.7', '/replacement')
+        accessible_name = browser.ACCESSIBLE
+        passive = [accessible_name, 'org.a11y.atspi.Component', 'org.a11y.atspi.Collection']
+        inventories = {
+            'leaf-empty': [], 'leaf-missing': passive[1:], 'leaf-long': [*passive, accessible_name],
+            'leaf-duplicate': [accessible_name, accessible_name], 'leaf-tuple': tuple(passive),
+            'leaf-malformed': [accessible_name, 1], 'leaf-unknown': [accessible_name, 'unknown'],
+            **{'leaf-' + role: [accessible_name, 'org.a11y.atspi.' + role]
+               for role in ('Action', 'Text', 'EditableText')},
+        }
         for case, when, reason in (
                 ('stable', 0, None), ('no-close', 1, None), ('absent', 1, None),
+                ('leaf-panel', 1, None), ('leaf-grouping', 1, None), ('leaf-filler', 1, None),
+                ('leaf-parent', 1, 'infobar-ownership'), ('leaf-branch', 1, 'infobar-leaf-branch'),
+                ('leaf-ancestor', 1, 'infobar-leaf-branch'), ('leaf-name', 1, 'infobar-leaf-name'),
+                ('leaf-double', 1, 'infobar-leaf-repeat'), ('leaf-hidden', 1, 'infobar-group-not-visible'),
+                ('leaf-label', 1, 'infobar-label-not-showing'), ('leaf-button', 1, 'infobar-close-not-showing'),
+                ('leaf-no-notice', 1, 'infobar-missing'), ('leaf-no-link', 1, 'infobar-testing'),
+                ('leaf-no-state', 1, 'infobar-group-state-read'), ('leaf-bad-state', 1, 'infobar-group-state-malformed'),
+                ('leaf-denied', 1, 'infobar-leaf-interfaces-read'), ('leaf-late', 1, 'deadline'),
+                *((case, 1, 'infobar-leaf-interfaces-invalid') for case in inventories),
+                *((('leaf-' + flag), 1, 'infobar-group-' + flag.lower())
+                  for flag in ('STALE', 'INVALID', 'DEFUNCT', 'BUSY', 'TRUNCATED')),
+                ('leaf-FOCUSABLE', 1, 'infobar-control-focusable'),
+                *(('leaf-' + flag, 1, 'infobar-control-active') for flag in
+                  ('MODAL', 'FOCUSED', 'EDITABLE', 'ACTIVE', 'PRESSED', 'CHECKED', 'EXPANDED',
+                   'SELECTED', 'HAS_POPUP', 'ARMED')),
+                *(('leaf-gone', n, 'infobar-changed') for n in range(2, 7)),
+                ('leaf-substitute', 2, 'infobar-changed'), ('leaf-reorder', 2, 'infobar-changed'),
+                ('leaf-showing', 2, 'infobar-changed'), ('leaf-role', 2, 'infobar-changed'),
+                ('leaf-moved', 2, 'infobar-changed'), ('leaf-denied', 6, 'infobar-changed'),
                 ('link-denied', 1, 'infobar-link-state-read'),
                 *(('link-denied', sample_number, 'infobar-changed') for sample_number in range(2, 7)),
                 ('automation', 1, 'infobar-automation'), ('wrong-link', 1, 'infobar-control-link'),
@@ -984,6 +1013,11 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             tree = {app: [frame], frame: [alert, doc, bar], alert: [group], group: [label, link, close],
                     bar: [extensions], menu: [action]}
             sample = 0
+            interface_reads = []
+            if case.startswith('leaf-'):
+                tree[group].append(leaf)
+                for node in (leaf, replacement):
+                    kinds[node], parents[node], names[node] = roles.PANEL, group, ''
             if case in ('appeared', 'absent'):
                 tree[frame].remove(alert)
 
@@ -994,7 +1028,35 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                     if sample == 5:
                         tree[frame].append(menu)
                     if sample == when:
-                        if case == 'appeared':
+                        if case == 'leaf-gone':
+                            tree[group].remove(leaf)
+                        elif case == 'leaf-substitute':
+                            tree[group][-1] = replacement
+                        elif case == 'leaf-moved':
+                            tree[group].remove(leaf)
+                            tree[alert].append(leaf)
+                            parents[leaf] = alert
+                        elif case == 'leaf-double':
+                            tree[group].append(replacement)
+                        elif case == 'leaf-branch':
+                            tree[leaf] = [replacement]
+                        elif case == 'leaf-name':
+                            names[leaf] = 'Infobar'
+                        elif case == 'leaf-parent':
+                            parents[leaf] = alert
+                        elif case in ('leaf-role', 'leaf-filler'):
+                            kinds[leaf] = roles.FILLER
+                        elif case == 'leaf-grouping':
+                            kinds[leaf] = roles.GROUPING
+                        elif case == 'leaf-label':
+                            kinds[leaf] = roles.STATIC
+                        elif case == 'leaf-button':
+                            kinds[leaf] = roles.PUSH_BUTTON
+                        elif case == 'leaf-no-notice':
+                            tree[group].remove(label)
+                        elif case == 'leaf-no-link':
+                            tree[group].remove(link)
+                        elif case == 'appeared':
                             tree[frame].insert(0, alert)
                         elif case == 'missing':
                             tree[frame].remove(alert)
@@ -1035,10 +1097,34 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 return tree.get(node, [])
 
             def accessible(node, method, answer, params=None, *args, **kwargs):
+                if method == 'GetInterfaces':
+                    interface_reads.append((sample, node, answer))
+                    if sample == when and case == 'leaf-denied':
+                        raise browser.PromptSampleFailure('tree')
+                    if case == 'leaf-late':
+                        reader.bus.deadline = 10
+                    if sample == when and case == 'leaf-reorder':
+                        return passive[::-1]
+                    if case == 'leaf-filler':
+                        return [accessible_name]
+                    return inventories.get(case, passive)
                 if method == 'GetRole':
                     return int(kinds[node])
                 if method == 'GetState':
                     flags = {states.SHOWING, states.VISIBLE, states.ENABLED, states.SENSITIVE}
+                    if node == group and case == 'leaf-ancestor':
+                        flags.remove(states.SHOWING)
+                    if node in (leaf, replacement):
+                        if case != 'leaf-showing' or sample != when:
+                            flags.remove(states.SHOWING)
+                        if case == 'leaf-no-state':
+                            raise browser.PromptSampleFailure('state-read')
+                        if case == 'leaf-bad-state':
+                            return [True, 0]
+                        if case == 'leaf-hidden':
+                            flags.remove(states.VISIBLE)
+                        if case[5:] in states.__members__:
+                            flags.add(states[case[5:]])
                     if node == (doc if sample <= 2 else extensions if sample <= 4 else action):
                         flags.add(states.FOCUSED)
                     if node in (link, other, close):
@@ -1083,6 +1169,15 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 keys = ['alt+shift+t', 'Return', 'Return']
                 self.assertEqual([call.args[0][-1] for call in command.call_args_list],
                                  keys[:(when - 1) // 2] if reason else keys)
+                if not case.startswith('leaf-'):
+                    self.assertFalse(interface_reads)
+                elif not reason:
+                    self.assertEqual(interface_reads, [(n, leaf, '(as)') for n in range(1, 7)])
+                elif when == 1 and case not in inventories and case not in (
+                        'leaf-denied', 'leaf-late', 'leaf-no-notice', 'leaf-no-link', 'leaf-double'):
+                    self.assertFalse(interface_reads)
+                if case in inventories or case in ('leaf-denied', 'leaf-late'):
+                    self.assertEqual(reader.bus.method_calls[-1].args[:2], (leaf, 'GetInterfaces'))
                 for call in step.call_args_list:
                     self.assertTrue(all(row['identity'] in (doc, extensions, action) for row in call.args[0]))
 
