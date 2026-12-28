@@ -15,7 +15,7 @@ TREES = {ORIGINAL: '031f880151bbe515f05c065f75b7e3462f210fdb',
          CHANGED: '829d81d4d41233d2a53af87dd7c0bce08561793d'}
 REPO = 'Ejupi-Labs/kareero-browser-extension'
 REF = 'refs/heads/check-the-reopened-session-from-the-installed-action'
-SPEC = '5d61fc7e871a38eecb0e9d19d60a479e7cd9796d'
+SPEC = 'b4c11f2c51f782c5858a4926d64271a4fd688d8b'
 WORKFLOW = '.github/workflows/checks.yml'
 CHROME_SIZE = 209036698
 CHROME_SHA256 = '6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb'
