@@ -131,12 +131,11 @@ class Visit:
         with boundary('screenshot'):
             reply = self.client.request('Page.captureScreenshot',
                 {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
-            width,height = data['size']
             scale = frames.SCALE[self.appearance]
             encoded = reply['data']
             require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
             actual = struct.unpack_from('>II',base64.b64decode(encoded[:32],validate=True),16)
-            require(actual[0] == width*scale and abs(actual[1]-height*scale) < 1)
+            frames.capture_size(actual, data['size'], scale)
             raw = browser.checked_screenshot(encoded,actual)
             png = frames.verify_pixels(raw,data,self.appearance)
         with boundary('popup-screen'):

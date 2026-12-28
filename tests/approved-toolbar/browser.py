@@ -33,6 +33,11 @@ PNG_LIMIT = 2 * 1024 * 1024
 EVENT_LIMIT = 2048
 
 MARKERS = {'entered', 'duplicate', 'hello', 'live', 'closed', 'refused', 'probe'}
+RASTER = ('--force-color-profile=srgb', '--disable-lcd-text')
+ROOT_FIT = ('popup-scroll-width', 'popup-scroll-height', 'popup-offset-x', 'popup-offset-y',
+            'popup-surface-width', 'popup-root-font')
+FOCUS_RING = ('popup-ring-visible', 'popup-ring-style', 'popup-ring-width', 'popup-ring-offset')
+CONTROL_FIELDS = ('popup-control-order', 'popup-tab-order', 'popup-disabled', 'popup-aria-disabled')
 FAILURE_STAGES = ('native-owner', 'native-key', 'native-entry', 'native-live', 'native-eof',
                   'popup-binding', 'popup-identity', 'popup-edges', 'popup-focus', 'popup-content',
                   'popup-visual', 'popup-dismissal', 'popup-recovery', 'popup-ended', 'popup-owner',
@@ -46,6 +51,12 @@ FAILURE_STAGES = ('native-owner', 'native-key', 'native-entry', 'native-live', '
                   'resource-libraries', 'resource-visit', 'namespace-denied', 'namespace-unavailable',
                   'namespace-probe', 'pipe-setup', 'process-spawn', 'process-exit', 'first-response',
                   'browser-version', 'target-discovery', 'initial-inventory')
+FAILURE_STAGES += ROOT_FIT + FOCUS_RING + CONTROL_FIELDS + (
+    'popup-viewport-width', 'popup-viewport-height', 'popup-ring-color', 'popup-ring-top', 'popup-ring-bottom',
+    'popup-box-bounds', 'popup-box-size', 'popup-box-order', 'popup-box-overlap', 'popup-empty-status',
+    'popup-line-count', 'popup-line-bounds', 'popup-line-order', 'popup-box-hit', 'popup-line-hit',
+    'popup-text-paint', 'popup-capture-width', 'popup-capture-height',
+    'screen-no-candidate', 'screen-no-row', 'screen-no-placement', 'screen-no-probes', 'screen-interior')
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
                   'thread', 'ipc', 'permission', 'pipes', 'format', 'unconfirmed')
@@ -881,6 +892,7 @@ def launch(environment, targets, deadline, appearance):
                  '--disable-component-update', '--disable-sync', '--disable-default-apps',
                  '--disable-component-extensions-with-background-pages',
                  '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,800',
+                 *RASTER,
                  '--window-position=240,24' if appearance == 'dark' else '--window-position=840,24',
                  *(('--force-device-scale-factor=1.5', '--force-dark-mode') if appearance == 'dark'
                    else ('--force-device-scale-factor=1',)), 'about:blank')

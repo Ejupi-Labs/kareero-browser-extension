@@ -38,16 +38,16 @@ READ = r"""(() => {
     const ink = style.backgroundColor==='rgba(0, 0, 0, 0)' ? getComputedStyle(surface).backgroundColor : style.backgroundColor;
     return [el.localName,el.id,el.textContent,rect(box),lines.map(rect),visible(el) &&
       el.children.length===0 && el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight &&
-      style.opacity==='1' && style.filter==='none' && style.textOverflow!=='ellipsis' &&
-      (!el.textContent || (hits(box)&&lines.every(hits))),style.color,ink];
+      style.opacity==='1' && style.filter==='none' && style.textOverflow!=='ellipsis',
+      style.color,ink,!el.textContent || hits(box),!el.textContent || lines.every(hits)];
   });
   const a = d.activeElement, s = getComputedStyle(a);
   const active = a===d.body ? '' : controls.includes(a) ? a.id : 'other';
   const focused = d.hasFocus() && d.visibilityState==='visible' && getSelection().isCollapsed;
-  const fits = root.scrollWidth===innerWidth && root.scrollHeight===innerHeight && !scrollX && !scrollY &&
-    surface.clientWidth===352 && getComputedStyle(root).fontSize==='15px';
+  const fits = [root.scrollWidth===innerWidth,root.scrollHeight===innerHeight,!scrollX,!scrollY,
+    surface.clientWidth===352,getComputedStyle(root).fontSize==='15px'];
   const hover = controls.some(el=>el.matches(':hover'));
-  const ready = window===top && focused && fits &&
+  const ready = window===top && focused && fits.every(Boolean) &&
     location.href===chrome.runtime.getURL('browser-session.html') &&
     chrome.extension.getViews({type:'popup'}).length===1 && chrome.extension.getViews({type:'popup'})[0]===window &&
     d.title==='Kareero Companion' && d.querySelectorAll('main').length===1 &&
@@ -57,8 +57,8 @@ READ = r"""(() => {
     d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
       nodes.map(el=>el.textContent).filter(Boolean).join('\n');
   return {ready,focused,fits,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
-    size:[innerWidth,innerHeight],measured,ring:a.matches(':focus-visible') && s.outlineStyle==='solid' &&
-      s.outlineWidth==='3px' && s.outlineOffset==='2px' ? s.outlineColor : '',
+    size:[innerWidth,innerHeight],measured,ring:[a.matches(':focus-visible'),s.outlineStyle==='solid',
+      s.outlineWidth==='3px',s.outlineOffset==='2px',s.outlineColor],
     controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
 })()"""
 
@@ -95,34 +95,54 @@ def contrast(ink, paper):
     return int(100 * max(a, b) / min(a, b))
 
 
+def check(condition, reason):
+    if not condition:
+        require(reason in browser.FAILURE_STAGES)
+        raise browser.BrowserFailure(reason)
+
+
+def check_controls(actual, busy):
+    required = controls(busy)
+    check(type(actual) is list and len(actual) == len(required) and
+          all(type(row) is list and len(row) == 4 for row in actual), 'popup-control-order')
+    for column, reason in enumerate(browser.CONTROL_FIELDS):
+        check(all(type(row[column]) is type(want[column]) and row[column] == want[column]
+                  for row, want in zip(actual, required)), reason)
+
+
 def layout(data, revision, appearance, label, owner):
     require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls'})
     width, height = data['size']
-    require(type(width) is int and width == 352 and type(height) is int and 200 <= height <= 600)
+    check(type(width) is int and width == 352, 'popup-viewport-width')
+    check(type(height) is int and 200 <= height <= 600, 'popup-viewport-height')
     expected_rows, busy = expected(revision, label)
     require(data['focus'] == owner and owner in ('', *CONTROLS))
-    require(data['controls'] == controls(busy) and all(type(row[1]) is int and row[2] is False for row in data['controls']))
+    check_controls(data['controls'], busy)
     require(len(data['boxes']) == len(expected_rows) == len(data['contrast']))
-    require(type(data['ring']) is bool and data['ring'] is bool(owner))
-    previous = 0
+    check(type(data['ring']) is bool and data['ring'] is bool(owner), 'popup-ring-visible')
+    previous_top = previous = 0
     for (tag, key, text), (box, lines), ratio in zip(expected_rows, data['boxes'], data['contrast']):
         require(type(ratio) is int and 450 <= ratio <= 2100 and type(lines) is list)
         require(type(box) is list and all(type(n) is int for n in box))
         left, top, right, bottom = box
         margin = 5 * 64 if key == owner and owner else 0
-        require(8*64 <= left-margin < right+margin <= (width-8)*64 and
-                8*64 <= top-margin <= bottom+margin <= (height-8)*64)
+        check(8*64 <= left-margin < right+margin <= (width-8)*64 and
+              8*64 <= top-margin <= bottom+margin <= (height-8)*64, 'popup-box-bounds')
         if not text:
-            require(key == 'status' and not lines and top == bottom)
+            check(key == 'status' and not lines and top == bottom, 'popup-empty-status')
             continue
-        require(previous <= top-margin)
+        check(previous_top <= top-margin, 'popup-box-order')
+        check(previous <= top-margin, 'popup-box-overlap')
+        previous_top = top-margin
         previous = bottom+margin
-        require(1 <= len(lines) <= 6 and right > left and bottom-top >= (44 if tag == 'button' else 12)*64)
+        check(1 <= len(lines) <= 6, 'popup-line-count')
+        check(right > left and bottom-top >= (44 if tag == 'button' else 12)*64, 'popup-box-size')
         end = top
         for line in lines:
             require(type(line) is list and all(type(n) is int for n in line))
             x, y, r, b = line
-            require(left <= x < r <= right and end <= y < b <= bottom)
+            check(left <= x < r <= right and top <= y < b <= bottom, 'popup-line-bounds')
+            check(end <= y, 'popup-line-order')
             end = b
 
 
@@ -137,16 +157,24 @@ def inspect(raw, revision, appearance, label, owner):
     with browser.boundary('popup-hover'):
         require(raw['hover'] is False)
     with browser.boundary('popup-geometry'):
-        require(raw['fits'] is True)
+        require(type(raw['fits']) is list and len(raw['fits']) == len(browser.ROOT_FIT))
+        for value, reason in zip(raw['fits'], browser.ROOT_FIT):
+            check(value is True, reason)
     require(raw['ready'] is True)
     require(type(raw['epoch']) in (int,float) and math.isfinite(raw['epoch']) and raw['epoch'] > 0)
+    check_controls(raw['controls'], busy)
     require([tuple(row[:3]) for row in raw['measured']] == rows)
     ring = 'rgb(137, 200, 242)' if appearance == 'dark' else 'rgb(21, 78, 117)'
     with browser.boundary('popup-focus'):
-        require(not owner or raw['ring'] == ring)
+        if owner:
+            require(type(raw['ring']) is list and len(raw['ring']) == len(browser.FOCUS_RING)+1)
+            for value, reason in zip(raw['ring'], browser.FOCUS_RING):
+                check(value is True, reason)
+            check(raw['ring'][-1] == ring, 'popup-ring-color')
     with browser.boundary('popup-hit'):
         require(all(row[5] is True for row in raw['measured']))
-    require(raw['controls'] == controls(busy))
+        check(all(row[8] is True for row in raw['measured']), 'popup-box-hit')
+        check(all(row[9] is True for row in raw['measured']), 'popup-line-hit')
     with browser.boundary('popup-contrast'):
         ratios = [contrast(row[6],row[7]) for row in raw['measured']]
         require(all(450 <= ratio <= 2100 for ratio in ratios))
@@ -158,21 +186,26 @@ def inspect(raw, revision, appearance, label, owner):
     return result
 
 
+def capture_size(actual, size, scale):
+    check(actual[0] == size[0]*scale, 'popup-capture-width')
+    check(abs(actual[1]-size[1]*scale) < 1, 'popup-capture-height')
+
+
 def verify_pixels(png, data, appearance):
     scale = SCALE[appearance]
     width, height = struct.unpack_from('>II', png, 16)
-    require(width == data['size'][0]*scale and abs(height-data['size'][1]*scale) < 1)
+    capture_size((width,height), data['size'], scale)
     safe = pixels.sanitize(png, width, height)
     with Image.open(BytesIO(safe)) as image:
         for index, (box, lines) in enumerate(data['boxes']):
             for line in lines:
                 crop = image.crop(tuple(round(n*scale/64) for n in line))
-                require(any(high-low >= 72 for low, high in crop.getextrema()))
+                check(any(high-low >= 72 for low, high in crop.getextrema()), 'popup-text-paint')
             if data['focus'] and index in (2,4,6,7) and CONTROLS[(2,4,6,7).index(index)] == data['focus']:
                 color = (137,200,242) if appearance == 'dark' else (21,78,117)
                 left, top, right, bottom = [n*scale/64 for n in box]
-                require(all(image.getpixel((round((left+right)/2),round(y))) == color
-                            for y in (top-3.5*scale,bottom+3.5*scale)))
+                for y, reason in ((top-3.5*scale,'popup-ring-top'),(bottom+3.5*scale,'popup-ring-bottom')):
+                    check(image.getpixel((round((left+right)/2),round(y))) == color, reason)
     return safe
 
 
@@ -191,8 +224,7 @@ def foreground(image, screen):
     counts = Counter(rows)
     candidates = [(counts[line], -len(set(line)), line) for line in counts]
     candidates = [item for item in candidates if item[1] < -6]
-    with browser.boundary('screen-missing'):
-        require(candidates)
+    check(candidates, 'screen-no-candidate')
     sample = min(candidates)[2]
     first = rows.index(sample)
     last = len(rows)-1-rows[::-1].index(sample)
@@ -201,19 +233,26 @@ def foreground(image, screen):
     raw = screen.tobytes()
     offset = checks = 0
     match = None
+    aligned = bounded = False
     for _ in range(4096):
         at = raw.find(sample, offset)
         if at < 0:
-            with browser.boundary('screen-missing'):
-                require(match is not None)
+            check(aligned, 'screen-no-row')
+            check(bounded, 'screen-no-placement')
+            check(checks, 'screen-no-probes')
+            check(match is not None, 'screen-interior')
             return match
         offset = at+1
         if at % 3:
             continue
         y,x = divmod(at//3,screen.width)
-        y -= first
-        if x+interior.width > screen.width or y < 0 or y+interior.height > screen.height:
+        if x+interior.width > screen.width:
             continue
+        aligned = True
+        y -= first
+        if y < 0 or y+interior.height > screen.height:
+            continue
+        bounded = True
         if not all(raw.startswith(rows[i], ((y+i)*screen.width+x)*3) for i in probes):
             continue
         checks += 1

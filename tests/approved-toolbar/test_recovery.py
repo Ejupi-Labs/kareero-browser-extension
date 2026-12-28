@@ -1,5 +1,6 @@
 """Inert controls for the read-only evidence and the held synthetic greeting."""
 import copy
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -107,11 +108,11 @@ class EvidenceTests(unittest.TestCase):
         screen.paste(popup,(45,70))
         frames.foreground(popup,screen)
         covered = screen.copy()
-        point = (200, 160)
+        point = (200, 350)
         original = screen.getpixel(point)
         covered.putpixel(point, tuple(255 - channel for channel in original))
         self.assertNotEqual(covered.getpixel(point), original)
-        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-missing$'):
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-interior$'):
             frames.foreground(popup,covered)
         screen.paste(popup,(450,70))
         with self.assertRaisesRegex(browser.BrowserFailure, '^screen-duplicate$'):
@@ -177,39 +178,109 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(browser.BrowserFailure, '^screen-search-limit$'):
             frames.foreground(popup, screen)
 
-    def test_ambiguous_flat_or_missing_view_cannot_authorize_input(self):
-        image = Image.new('RGB',(352,320),'white')
-        screen = Image.new('RGB',(900,600),'white')
-        with self.assertRaises(browser.BrowserFailure):
-            frames.foreground(image,screen)
-        draw = ImageDraw.Draw(image)
-        for i in range(32):
-            draw.line((i+15,20,i+15,75),fill=(i,30,50))
-        with self.assertRaises(browser.BrowserFailure):
-            frames.foreground(image,screen)
+    def test_distinguish_the_furthest_exact_foreground_match_without_any_fallback(self):
+        self.assertEqual(browser.RASTER, ('--force-color-profile=srgb', '--disable-lcd-text'))
+        for width, height in ((352,320),(528,480)):
+            image = Image.new('RGB',(width,height),'white')
+            screen = Image.new('RGB',(900,600),'black')
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-no-candidate$'):
+                frames.foreground(image,screen)
+            for x in range(32):
+                image.putpixel((15+x,45),(x,30,50))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-no-row$'):
+                frames.foreground(image,screen)
+            sample = image.crop((0,45,width,46))
+            screen.paste(sample,(20,0))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-no-placement$'):
+                frames.foreground(image,screen)
+            screen.paste(sample,(20,75))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-no-probes$'):
+                frames.foreground(image,screen)
+            screen.paste(image,(20,30))
+            screen.putpixel((50,140),(255,255,254))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-interior$'):
+                frames.foreground(image,screen)
 
     def test_report_refuses_another_identity_or_covered_control(self):
         data = display('reopened')
         rows,_ = frames.expected('changed','reopened')
-        raw = {'ready':True,'focused':True,'fits':True,'hover':False,
+        raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,
                'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],
-               'controls':data['controls'],'ring':'rgb(21, 78, 117)',
-               'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)']
+               'controls':data['controls'],'ring':[True]*4+['rgb(21, 78, 117)'],
+               'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
                            for row,box in zip(rows,data['boxes'])]}
         frames.inspect(raw,'changed','light','reopened',STOP)
-        frames.inspect({**raw,'scale':1.5,'dark':True,'ring':'rgb(137, 200, 242)'},
+        frames.inspect({**raw,'scale':1.5,'dark':True,'ring':[True]*4+['rgb(137, 200, 242)']},
                        'changed','dark','reopened',STOP)
+        for name, reasons in (('fits', browser.ROOT_FIT), ('ring', browser.FOCUS_RING)):
+            for index, reason in enumerate(reasons):
+                changed = copy.deepcopy(raw)
+                changed[name][index] = False
+                with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'):
+                    frames.inspect(changed,'changed','light','reopened',STOP)
+        for index, reason in enumerate(browser.CONTROL_FIELDS):
+            changed = copy.deepcopy(raw)
+            changed['controls'][0][index] = [STOP,0,True,'false'][index]
+            with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'):
+                frames.inspect(changed,'changed','light','reopened',STOP)
         for change, reason in (({'ready':False}, 'popup-content'), ({'scale':1.5}, 'popup-scale'),
                                ({'dark':True}, 'popup-theme'), ({'active':OPEN}, 'popup-focus'),
                                ({'ring':''}, 'popup-focus'), ({'focused':False}, 'popup-focus'),
+                               ({'ring':[True]*4+['']}, 'popup-ring-color'),
                                ({'hover':True}, 'popup-hover'), ({'fits':False}, 'popup-geometry')):
             with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'), browser.boundary('popup-content'):
                 frames.inspect({**raw,**change},'changed','light','reopened',STOP)
-        for field,value in ((2,'different'),(5,False)):
+        for field,value,reason in ((2,'different','popup-content'),(5,False,'popup-hit'),
+                                   (8,False,'popup-box-hit'),(9,False,'popup-line-hit')):
             changed = copy.deepcopy(raw)
             changed['measured'][4][field] = value
-            with self.assertRaises(browser.BrowserFailure):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'), browser.boundary('popup-content'):
                 frames.inspect(changed,'changed','light','reopened',STOP)
+
+    def test_distinct_geometry_failures_in_shared_receipt_checks(self):
+        for reason, mutate in (
+                ('viewport-width', lambda d:d.update(size=[351,440])),
+                ('viewport-height', lambda d:d.update(size=[352,601])),
+                ('box-bounds', lambda d:d['boxes'][0][0].__setitem__(0,0)),
+                ('box-size', lambda d:d['boxes'][2][0].__setitem__(3,d['boxes'][2][0][3]-1)),
+                ('box-order', lambda d:d['boxes'][1][0].__setitem__(1,10*64)),
+                ('box-overlap', lambda d:d['boxes'][1][0].__setitem__(1,32*64)),
+                ('empty-status', lambda d:d['boxes'][3][0].__setitem__(3,d['boxes'][3][0][3]+1)),
+                ('line-count', lambda d:d['boxes'][0][1].clear()),
+                ('line-bounds', lambda d:d['boxes'][0][1][0].__setitem__(0,0)),
+                ('line-order', lambda d:d['boxes'][0][1].append(d['boxes'][0][1][0]))):
+            proof = report()
+            mutate(proof['frames']['initial']['display'])
+            with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
+                recovery.validate(proof,'light','changed')
+
+    def test_exact_painted_lines_and_both_ring_edges_use_physical_pixels(self):
+        data = display('initial')
+        for appearance, scale in frames.SCALE.items():
+            width, height = (round(n*scale) for n in data['size'])
+            for size, reason in (((width+1,height),'width'),((width,height+1),'height')):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-capture-'+reason+'$'):
+                    frames.capture_size(size,data['size'],scale)
+            image = Image.new('RGB',(width,height),'white')
+
+            def verify():
+                buffer = BytesIO()
+                image.save(buffer,format='PNG')
+                return frames.verify_pixels(buffer.getvalue(),data,appearance)
+
+            image.putpixel((10,10),(0,0,0))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^popup-text-paint$'):
+                verify()
+            for _, lines in data['boxes']:
+                for x,y,_,_ in lines:
+                    image.putpixel((round(x*scale/64)+1,round(y*scale/64)+1),(0,0,0))
+            left, top, right, bottom = [n*scale/64 for n in data['boxes'][2][0]]
+            for edge,y in (('top',top-3.5*scale),('bottom',bottom+3.5*scale)):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-ring-'+edge+'$'):
+                    verify()
+                color = (137,200,242) if appearance == 'dark' else (21,78,117)
+                image.putpixel((round((left+right)/2),round(y)),color)
+            self.assertTrue(verify())
 
     def test_previous_owner_cannot_be_substituted_or_reactivated(self):
         self.assertEqual(len(keyboard.expected('Reverse',STOP,OPEN)),5)
