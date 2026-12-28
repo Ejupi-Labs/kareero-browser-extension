@@ -23,6 +23,8 @@ I want to save this observation locally. In a paired browser I see that sending 
 - **FR-05.** Preserve keyboard order, visible focus, the current result with its action and intentional later focus. Verify narrow and short popups, increased text and both themes. Retain the old supported-site behavior. No applicant data, application action, arbitrary origin permission or new network operation.
 - **FR-06.** When a deliberate Firefox grant returns focus to Send for the current listing, keep the full local destination, no-application statement and any inbox upgrade warning beside the outlined action whenever they fit. Include the permission answer and listing identity when space allows. Preserve full readable details and accessible descriptions at larger sizes. Keep any later reading position or selection. Granting access must never send a job.
 
+- **FR-07.** The Safari preview reads the same public Lever job through the shared popup, so its own page must say so. Before a read it names a public Lever job and the Odoo example and states that reading stays in the browser. The 1,000 character excerpt note accompanies an Odoo excerpt and is hidden for a Lever job, which has no captured description, as in the other toolbar builds. Safari stays preview-only. Verify both sources against the staged page with `node --test tests/safari/source.test.mjs`.
+
 ## Success measures
 
 Only the exact reviewed job reaches the selected local inbox, once. The person can find it after reopening both products and linking it to one goal. A different listing with the same title cannot succeed on the first observation. Verify [the actual paired walkthrough](quickstart.md) separately from controlled source checks.

@@ -1,6 +1,6 @@
 # Kareero Listing Preview for Safari on Mac
 
-With the signed containing app installed, open it once, open Safari Settings → Extensions, and enable Kareero Listing Preview. On the supported Odoo listing, open the Safari toolbar action and choose **Read this listing**. Grant temporary website access if Safari asks. The popup shows the source, original address and read time. Close it to return to the page.
+With the signed containing app installed, open it once, open Safari Settings → Extensions, and enable Kareero Listing Preview. On a public Lever job page or the Odoo example, open the Safari toolbar action and choose **Read this listing**. Grant temporary website access if Safari asks. The popup shows the source, original address and read time. For a Lever job it captures the title and does not capture the employer or description. Close it to return to the page.
 
 If the extension is unavailable, keep the page open. Press **Command-L** followed by **Command-C** to copy its address. You may paste it into a local note of your choice. Copying an address does not place a listing in Kareero. [Safari shortcuts](https://support.apple.com/guide/safari/keyboard-and-other-shortcuts-cpsh003/mac)
 
