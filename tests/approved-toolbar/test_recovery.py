@@ -568,10 +568,10 @@ class DocumentObservationTests(unittest.TestCase):
     def test_document_probe_stops_on_loss_of_ownership_grants_or_input(self):
         data,raw,image = self.fixture(overrun=True)
         for cut in ('intact','window','frame','epoch','focus','pointer','grant','native','event','layout','size'):
-            with self.subTest(cut=cut):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
                 t = Mock(revision='changed',popup_id='action',popup_session='session',frame_id=('frame','loader'))
                 t.live_targets.return_value = {'worker':1,'blank':2}
-                folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                folder = Path(name)
                 visit = recovery.Visit(t,'dark',folder)
                 visit.inventory = Mock()
                 visit.await_state = Mock(side_effect=lambda label: setattr(visit,'label',label))
