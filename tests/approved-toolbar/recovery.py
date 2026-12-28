@@ -1,4 +1,5 @@
 """One foreground action visit. No consent prompt, navigation or page instrumentation."""
+from contextlib import ExitStack, closing
 from hashlib import sha256
 import json
 import base64
@@ -165,30 +166,38 @@ class Visit:
         return data, raw
 
     def observe_document(self):
-        # No foreground assertion or path to a keyboard action from this observation.
+        # A physical comparison never authorizes input or completes the recovery visit.
         self.step('browser-ready')
         self.display = keyboard.Display()
         try:
             with boundary('first-action-status'):
                 self.bind_popup('initial', document=True)
-            data, before = self.document_state()
-            with boundary('popup-view-capture'):
-                reply = self.client.request('Page.captureScreenshot',
-                    {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
-                scale = frames.SCALE[self.appearance]
-                encoded = reply['data']
-                require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
-                actual = struct.unpack_from('>II',base64.b64decode(encoded[:32],validate=True),16)
-                frames.capture_size(actual, data['size'], scale)
-                edge, _ = frames.document_extent(data, scale)
-                frames.check(actual[1] == edge, 'popup-capture-edge')
-                raw = browser.checked_screenshot(encoded, actual)
-            with boundary('popup-owner'):
-                require(self.document_state() == (data, before))
-            with boundary('screenshot'):
-                reason, png = frames.document_pixels(raw, data, self.revision, self.appearance)
-                require(0 < len(png) <= browser.PNG_LIMIT)
-            return reason, data, png
+            data, initial = self.document_state()
+            with boundary('popup-screen'), ExitStack() as samples:
+                before = samples.enter_context(closing(frames.private_screen()))
+                require(before.mode == 'RGB')
+                with boundary('popup-view-capture'):
+                    reply = self.client.request('Page.captureScreenshot',
+                        {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
+                after = samples.enter_context(closing(frames.private_screen()))
+                require(after.mode == 'RGB')
+                with boundary('popup-view-capture'):
+                    scale = frames.SCALE[self.appearance]
+                    encoded = reply['data']
+                    require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
+                    actual = struct.unpack_from('>II',base64.b64decode(encoded[:32],validate=True),16)
+                    frames.capture_size(actual, data['size'], scale)
+                    edge, _ = frames.document_extent(data, scale)
+                    frames.check(actual[1] == edge, 'popup-capture-edge')
+                    raw = browser.checked_screenshot(encoded, actual)
+                with boundary('popup-owner'):
+                    require(self.document_state() == (data, initial))
+                with boundary('screenshot'):
+                    reason, png = frames.document_pixels(raw, data, self.revision, self.appearance)
+                    require(0 < len(png) <= browser.PNG_LIMIT)
+                physical = frames.compare_display_pair(png, data, self.appearance, before, after)
+                frames.validate_display_pair(physical)
+            return reason, data, png, physical
         finally:
             self.display.close()
 
@@ -380,8 +389,8 @@ def retired_document(visit, failure, document):
         require(not visit.keys and not visit.native and not visit.observed and not visit.records)
     report = visit.report(failure)
     if document is not None:
-        _, data, png = document
-        report['frames'] = {'initial': {'display':data, 'hash':sha256(png).hexdigest()}}
+        _, data, png, physical = document
+        report['frames'] = {'initial': {'display':data, 'hash':sha256(png).hexdigest(), 'physical':physical}}
     validate_document(report, visit.appearance, visit.revision)
     if document is not None:
         with (visit.folder/'initial.png').open('xb') as file:
@@ -469,7 +478,8 @@ def validate_document(report, appearance, revision):
             and report['native'] is None and report['confirmedUs'] is None)
     require(type(report['frames']) is dict and set(report['frames']) == {'initial'})
     record = report['frames']['initial']
-    require(type(record) is dict and set(record) == {'display','hash'})
+    require(type(record) is dict and set(record) == {'display','hash','physical'})
+    frames.validate_display_pair(record['physical'])
     digest = record['hash']
     require(type(digest) is str and len(digest) == 64 and all(n in '0123456789abcdef' for n in digest))
     data = record['display']

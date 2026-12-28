@@ -199,5 +199,73 @@ class PatchTests(unittest.TestCase):
             diagnostic.assert_not_called()
 
 
+    def display(self, point=(20, 30)):
+        screen = Image.new('RGB', (1920, 1350), 'black')
+        screen.paste(self.action, point)
+        return screen
+
+    def compare(self, before, after):
+        encoded = io.BytesIO()
+        self.action.save(encoded, 'PNG')
+        with patch.object(frames, 'private_screen', side_effect=AssertionError):
+            return frames.compare_display_pair(encoded.getvalue(), self.data, 'dark', before, after)
+
+    def test_exact_display_pair_requires_two_unique_pointer_clear_positions(self):
+        with self.display() as before, self.display() as after:
+            matched = {'before': 'matched', 'after': 'matched', 'position': 'same'}
+            self.assertEqual(self.compare(before, after), matched)
+            after.paste(self.action, (620, 30))
+            self.assertEqual(self.compare(after, before),
+                             {'before': 'duplicate', 'after': 'matched', 'position': 'unverified'})
+            after.paste('black', (0, 0, 600, 640))
+            self.assertEqual(self.compare(before, after), dict(matched, position='moved'))
+            after.paste('black', (0, 0, 1920, 1350))
+            after.paste(self.action, (710, 401))
+            self.assertEqual(self.compare(before, after),
+                             {'before': 'matched', 'after': 'pointer', 'position': 'unverified'})
+
+    def test_single_pixel_and_missing_patches_stay_unverified(self):
+        with self.display() as before, self.display() as after:
+            before.putpixel((28, 38), (255, 255, 254))
+            after.putpixel((30, 470), (0, 0, 1))
+            refused = {'before': 'obscured', 'after': 'obscured', 'position': 'unverified'}
+            self.assertEqual(self.compare(before, after), refused)
+            box = self.patches[0]
+            after.paste(self.action.crop(box), (620, 30))
+            self.assertEqual(self.compare(before, after), dict(refused, after='ambiguous'))
+            after.putpixel((20+box[0], 30+box[1]), (255, 255, 254))
+            self.assertEqual(self.compare(before, after), dict(refused, after='displaced'))
+            after.paste('black', (620, 30, 1152, 640))
+            for label, box in zip(('absent-heading', 'absent-heading-open', 'absent-heading-open-end'),
+                                  self.patches):
+                after.putpixel((20+box[0], 30+box[1]), (255, 255, 254))
+                self.assertEqual(self.compare(before, after), dict(refused, after=label))
+
+    def test_probe_errors_do_not_become_ordinary_refusals(self):
+        with self.display() as before, self.display() as after:
+            for invalid in (before, self.desktop, None):
+                with self.assertRaises(browser.BrowserFailure):
+                    self.compare(before, invalid)
+            after.putpixel((30, 470), (0, 0, 1))
+            with patch.object(frames, '_patch_matches', side_effect=browser.BrowserFailure('screen-patch-limit')):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-limit$'):
+                    self.compare(before, after)
+            self.data['boxes'][0][1][0][0] = -1
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-geometry$'):
+                self.compare(before, after)
+
+    def test_pair_reader_rejects_unexpected_or_contradictory_evidence(self):
+        pair = {'before': 'matched', 'after': 'matched', 'position': 'same'}
+        self.assertIsNone(frames.validate_display_pair(pair))
+        for bad in (None, {}, dict(pair, x=42), dict(pair, before='duplicate'),
+                    dict(pair, position='unverified'), dict(pair, position=True),
+                    dict(pair, after='pointer', position='moved'),
+                    dict(pair, after=['matched'], position='unverified'),
+                    dict(pair, before='absent-end-heading', position='unverified'),
+                    dict(pair, after='unexpected', position='unverified')):
+            with self.assertRaises(browser.BrowserFailure):
+                frames.validate_display_pair(bad)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -480,6 +480,8 @@ class InitialObservationTests(unittest.TestCase):
 
 
 class DocumentObservationTests(unittest.TestCase):
+    pair = {'before':'matched', 'after':'matched', 'position':'same'}
+
     def fixture(self, appearance='dark', owner='', *, overrun=False):
         scale = frames.SCALE[appearance]
         data = display('initial')
@@ -595,23 +597,33 @@ class DocumentObservationTests(unittest.TestCase):
                 if cut=='pointer':
                     keys.verify.side_effect = [None,browser.BrowserFailure('screen-pointer')]
                 windows = ['window','window','changed' if cut=='window' else 'window']
+                samples = [Image.new('RGB',(2,2)) for _ in range(2)]
                 with patch.object(keyboard,'Display',return_value=keys), \
                         patch.object(keyboard,'attach',return_value='listener') as attach, \
                         patch.object(keyboard,'confirm') as confirm, patch.object(recovery,'witness') as witness, \
                         patch.object(browser,'focused_window',side_effect=windows), \
                         patch.object(browser,'evaluate',side_effect=[raw,raw,after]), \
+                        patch.object(frames,'private_screen',side_effect=samples) as grab, \
+                        patch.object(frames,'compare_display_pair',return_value=self.pair) as compare, \
                         patch.object(frames,'observe_screen') as screen:
                     if cut=='event':
                         confirm.side_effect = [None,browser.BrowserFailure('popup-edges')]
                     if cut=='native':
                         witness.side_effect = [None,None,None,browser.BrowserFailure('native-entry')]
                     if cut=='intact':
-                        reason, observed, _ = visit.observe_document()
+                        reason, observed, png, pair = visit.observe_document()
                         self.assertEqual(reason,'popup-document-padding-overrun')
                         self.assertEqual(observed['boxes'],data['boxes'])
+                        self.assertEqual(pair,self.pair)
+                        compare.assert_called_once_with(png,observed,'dark',*samples)
                     else:
                         with self.assertRaises(browser.BrowserFailure):
                             visit.observe_document()
+                        compare.assert_not_called()
+                    self.assertEqual(grab.call_count,2)
+                    for sample in samples:
+                        with self.assertRaises(ValueError):
+                            sample.getpixel((0,0))
                     attach.assert_called_once_with(t,document=True)
                     screen.assert_not_called()
                 t.open.assert_called_once_with()
@@ -622,6 +634,67 @@ class DocumentObservationTests(unittest.TestCase):
                 visit.foreground.assert_not_called()
                 visit.press.assert_not_called()
                 self.assertEqual((visit.records,visit.keys,visit.native),({},[],set()))
+
+    def test_private_samples_bracket_one_capture_and_close_on_every_exit(self):
+        data,raw,image = self.fixture(appearance='light')
+        wire = self.encoded(image)
+        reason,png = frames.document_pixels(wire,data,'changed','light')
+        for cut in ('before','capture','after','pixels','compare','invalid','intact'):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
+                t = Mock(revision='changed',popup_session='session')
+                t.live_targets.return_value = {'worker':1,'blank':2}
+                visit = recovery.Visit(t,'light',Path(name))
+                visit.bind_popup = Mock()
+                events, samples = [], []
+
+                def step(label):
+                    events.append(label)
+                    if cut == label:
+                        raise OSError('private probe failed')
+
+                def state():
+                    step('owner')
+                    return data,raw
+
+                def grab():
+                    step('after' if samples else 'before')
+                    samples.append(Image.new('RGB',(2,2)))
+                    return samples[-1]
+
+                def capture(*args,**kwargs):
+                    step('capture')
+                    return {'data':base64.b64encode(wire).decode()}
+
+                def pixels(*args):
+                    step('pixels')
+                    return reason,png
+
+                def compare(clean,observed,appearance,before,after):
+                    step('compare')
+                    self.assertIs(clean,png)
+                    self.assertEqual((observed,appearance),(data,'light'))
+                    for sample,expected in zip((before,after),samples,strict=True):
+                        self.assertIs(sample,expected)
+                        sample.load()
+                    return dict(self.pair,position='unverified') if cut=='invalid' else self.pair
+
+                visit.document_state = state
+                t.client.request.side_effect = capture
+                with patch.object(keyboard,'Display') as display, patch.object(frames,'private_screen',grab), \
+                        patch.object(frames,'document_pixels',pixels), patch.object(frames,'compare_display_pair',compare):
+                    if cut=='intact':
+                        self.assertEqual(visit.observe_document(),('popup-document-only',data,png,self.pair))
+                    else:
+                        with self.assertRaises(browser.BrowserFailure):
+                            visit.observe_document()
+                    display.return_value.close.assert_called_once_with()
+                    display.return_value.press.assert_not_called()
+                order = ['owner','before','capture','after','owner','pixels','compare']
+                self.assertEqual(events,order[:order.index(cut)+1] if cut in order else order)
+                for sample in samples:
+                    with self.assertRaises(ValueError):
+                        sample.getpixel((0,0))
+                self.assertEqual(list(visit.folder.iterdir()),[visit.folder/'status'])
 
     def test_late_entry_or_expired_retirement_leaves_no_image(self):
         data,_,image = self.fixture(overrun=True)
@@ -636,18 +709,21 @@ class DocumentObservationTests(unittest.TestCase):
             for entry, deadline in (({'entered'},11),(set(),10)):
                 markers.return_value, t.client.deadline = entry, deadline
                 with self.assertRaisesRegex(browser.BrowserFailure,'^browser-retirement$'):
-                    recovery.retired_document(visit,reason,(reason,data,png))
+                    recovery.retired_document(visit,reason,(reason,data,png,self.pair))
                 self.assertEqual(list(folder.iterdir()),[])
             t.client.deadline = 11
-            result = recovery.retired_document(visit,reason,(reason,data,png))
+            result = recovery.retired_document(visit,reason,(reason,data,png,self.pair))
             self.assertIs(result['complete'],False)
+            self.assertEqual(result['frames']['initial'],{'display':data,'hash':sha256(png).hexdigest(),
+                                                         'physical':self.pair})
             self.assertEqual((folder/'initial.png').read_bytes(),png)
 
     def test_document_receipt_rechecks_paint_class_and_exact_bytes(self):
         data,_,image = self.fixture(overrun=True)
         reason,png = frames.document_pixels(self.encoded(image),data,'changed','dark')
         proof = {'native':None,'revision':'changed','appearance':'dark','complete':False,
-                 'stages':['browser-ready'],'frames':{'initial':{'display':data,'hash':sha256(png).hexdigest()}},
+                 'stages':['browser-ready'],'frames':{'initial':{'display':data,'hash':sha256(png).hexdigest(),
+                                                               'physical':self.pair}},
                  'keys':[],'confirmedUs':None,'failure':reason}
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
@@ -661,6 +737,19 @@ class DocumentObservationTests(unittest.TestCase):
                 (folder/'initial.png').write_bytes(content)
                 return recovery.visit_output(folder,'dark','changed',read)
             self.assertEqual(output(proof),(proof,{'initial.png':png}))
+            for pair in (dict(self.pair,position='moved'),dict(self.pair,before='pointer',position='unverified')):
+                observed = copy.deepcopy(proof)
+                observed['frames']['initial']['physical'] = pair
+                self.assertEqual(output(observed),(observed,{'initial.png':png}))
+            for pair in (None, {}, dict(self.pair,position='unverified'),dict(self.pair,after='duplicate'),
+                         dict(self.pair,before='unknown',position='unverified'),dict(self.pair,x=3)):
+                altered = copy.deepcopy(proof)
+                if pair is None:
+                    del altered['frames']['initial']['physical']
+                else:
+                    altered['frames']['initial']['physical'] = pair
+                with self.assertRaises(browser.BrowserFailure):
+                    output(altered)
             with self.assertRaises(browser.BrowserFailure):
                 recovery.validate(proof,'dark','changed')
             for mutation in ({'complete':True},{'frames':{}},{'keys':[['Tab','',OPEN,1,2]]},

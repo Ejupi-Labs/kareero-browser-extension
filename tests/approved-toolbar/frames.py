@@ -499,3 +499,78 @@ def observe_screen(png, data=None, appearance=None):
                 _refuse_missing_row(action, desktop, data, appearance)
             raise
         clear_center(bounds)
+
+
+_DISPLAY_REFUSALS = {
+    'screen-duplicate': 'duplicate',
+    'screen-no-placement': 'displaced',
+    'screen-no-probes': 'obscured',
+    'screen-interior': 'obscured',
+    'screen-pointer': 'pointer',
+}
+_PATCH_NAMES = ('heading', 'open', 'end')
+_ABSENT = {mask: 'absent-' + '-'.join(name for i, name in enumerate(_PATCH_NAMES) if mask & (1 << i))
+           for mask in range(1, 8)}
+_DISPLAY_LABELS = {'matched', 'ambiguous', *_DISPLAY_REFUSALS.values(), *_ABSENT.values()}
+
+
+def validate_display_pair(value):
+    require(type(value) is dict and set(value) == {'before', 'after', 'position'})
+    require(all(type(value[key]) is str and value[key] in _DISPLAY_LABELS for key in ('before', 'after')))
+    both = value['before'] == value['after'] == 'matched'
+    positions = ('same', 'moved') if both else ('unverified',)
+    require(type(value['position']) is str and value['position'] in positions)
+
+
+def _missing_paint(image, screen, data, appearance):
+    raw = screen.tobytes()
+    origins = []
+    budget = 4096
+    for left, top, patch in _text_patches(image, data, appearance):
+        matches, budget = _patch_matches(patch, raw, screen.width, budget)
+        origins.append([(x-left, y-top) for x, y in matches])
+    require(len(origins) == 3)
+    absent = sum(1 << i for i, found in enumerate(origins) if not found)
+    if absent:
+        return _ABSENT[absent]
+    if any(len(found) != 1 for found in origins):
+        return 'ambiguous'
+    x, y = origins[0][0]
+    if not (origins[0] == origins[1] == origins[2] and 0 <= x <= screen.width-image.width
+            and 0 <= y <= screen.height-image.height):
+        return 'displaced'
+    # Agreement on these three patches alone can never establish a match.
+    return 'obscured'
+
+
+def _display_sample(image, screen, data, appearance):
+    check(isinstance(screen, Image.Image) and screen.mode == 'RGB' and screen.size == (1920, 1350),
+          'screen-dimensions')
+    try:
+        bounds = foreground(image, screen)
+        clear_center(bounds)
+    except browser.BrowserFailure as failure:
+        reason = str(failure)
+        if reason == 'screen-no-row':
+            return _missing_paint(image, screen, data, appearance), None
+        if reason not in _DISPLAY_REFUSALS:
+            raise
+        return _DISPLAY_REFUSALS[reason], None
+    return 'matched', bounds
+
+
+def compare_display_pair(png, data, appearance, before, after):
+    require(before is not after)
+    with Image.open(BytesIO(png)) as image:
+        require(image.format == 'PNG' and image.mode == 'RGB')
+        scale = SCALE[appearance]
+        capture_size(image.size, data['size'], scale)
+        check(image.height == document_extent(data, scale)[0], 'popup-capture-edge')
+        first, start = _display_sample(image, before, data, appearance)
+        second, end = _display_sample(image, after, data, appearance)
+    position = 'unverified'
+    if start is not None and end is not None:
+        position = 'same' if start == end else 'moved'
+    result = {'before': first, 'after': second, 'position': position}
+    validate_display_pair(result)
+    return result
