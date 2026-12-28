@@ -30,7 +30,10 @@ def display(label, revision='changed'):
         lines = [[20*64,(top+3)*64,260*64,(top+19)*64]] if text else []
         boxes.append([[n*64 for n in box],lines])
         top += height+14
-    return {'size':[352,top], 'boxes':boxes,'contrast':[520]*8,'ring':True,
+    bottom = top+4
+    return {'size':[352,bottom], 'boxes':boxes,'contrast':[520]*8,'ring':True,
+            'viewport':{'height':bottom,'scrollHeight':bottom,'bottom':bottom,
+                        'padding':'18px','empty':True,'clear':True},
             'focus':frames.FOCUS[label],'controls':frames.controls(busy)}
 
 
@@ -205,7 +208,7 @@ class EvidenceTests(unittest.TestCase):
         data = display('reopened')
         rows,_ = frames.expected('changed','reopened')
         raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,
-               'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],
+               'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],'viewport':data['viewport'],
                'controls':data['controls'],'ring':[True]*4+['rgb(21, 78, 117)'],
                'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
                            for row,box in zip(rows,data['boxes'])]}
@@ -253,6 +256,81 @@ class EvidenceTests(unittest.TestCase):
             mutate(proof['frames']['initial']['display'])
             with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
                 recovery.validate(proof,'light','changed')
+
+    def test_only_empty_padding_can_cross_a_css_boundary_on_the_same_device_pixel(self):
+        data = display('initial')
+        # A 379.5 CSS pixel surface in a 569 physical pixel viewport.
+        data['size'][1] = 379
+        data['viewport'].update(height=569/1.5,scrollHeight=380,bottom=379.5)
+        data['boxes'][-1][0][3] = int(361.5*64)
+        self.assertEqual(frames.viewport_edge(data,1.5),569)
+        frames.layout(data,'changed','dark','initial',OPEN)
+        rows,_ = frames.expected('changed','initial')
+        raw = {'ready':True,'focused':True,'fits':[True]*6,'hover':False,
+               'scale':1.5,'dark':True,'active':OPEN,'epoch':10,'size':data['size'],
+               'viewport':data['viewport'],'controls':data['controls'],'ring':[True]*4+['rgb(137, 200, 242)'],
+               'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)',True,True]
+                           for row,box in zip(rows,data['boxes'])]}
+        live = frames.inspect(raw,'changed','dark','initial',OPEN)
+        self.assertEqual(live['viewport'],data['viewport'])
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-scroll-height$'):
+            frames.layout(data,'changed','light','initial',OPEN)
+        for change,reason in (
+                ({'scrollHeight':381},'scroll-height'),({'clear':False},'overflow'),
+                ({'height':379},'viewport-rounding'),({'height':379.5},'viewport-rounding'),
+                ({'bottom':379.5-1/64},'viewport-rounding'),
+                ({'bottom':379.671875},'overflow'),({'bottom':380},'overflow'),
+                ({'padding':'17px'},'padding'),({'empty':False},'padding')):
+            bad = copy.deepcopy(raw)
+            bad['viewport'].update(change)
+            if 'bottom' in change:
+                bad['measured'][-1][3][3] = int((change['bottom']-18)*64)
+            saved = copy.deepcopy(live)
+            saved.update(viewport=bad['viewport'],boxes=[row[3:5] for row in bad['measured']])
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
+                    frames.inspect(bad,'changed','dark','initial',OPEN)
+                with self.assertRaisesRegex(browser.BrowserFailure, '^popup-'+reason+'$'):
+                    frames.layout(saved,'changed','dark','initial',OPEN)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-overflow$'):
+            frames.verify_pixels(bytes(16)+struct.pack('>II',528,568),live,'dark')
+
+    def test_exact_viewport_edge_even_when_both_css_heights_match(self):
+        for root, bottom, pixels in ((379,378.75,569),(379,378.5,568),(380,379.5,569)):
+            data = display('initial')
+            data['size'][1] = 379
+            data['viewport'].update(height=pixels/1.5,scrollHeight=root,bottom=bottom)
+            data['boxes'][-1][0][3] = int((bottom-18)*64)
+            frames.layout(data,'changed','dark','initial',OPEN)
+            self.assertEqual(frames.viewport_edge(data,1.5),pixels)
+            for other in (pixels-1,pixels+1):
+                with self.subTest(root=root,pixels=pixels,other=other), \
+                        self.assertRaisesRegex(browser.BrowserFailure, '^popup-(capture-height|overflow)$'):
+                    frames.verify_pixels(bytes(16)+struct.pack('>II',528,other),data,'dark')
+
+    def test_view_capture_has_no_alternative_or_second_attempt(self):
+        visit = object.__new__(recovery.Visit)
+        visit.keys,visit.owner,visit.display = [],OPEN,Mock()
+        visit.t, visit.client, visit.appearance = Mock(popup_session='action'), Mock(), 'light'
+        visit.guard, visit.state = Mock(), Mock(return_value=display('initial'))
+        visit.client.request.side_effect = ValueError()
+        with self.assertRaisesRegex(browser.BrowserFailure, '^popup-view-capture$'):
+            visit.press('Enter',OPEN)
+        visit.client.request.assert_called_once_with('Page.captureScreenshot',
+            {'format':'png','fromSurface':False,'captureBeyondViewport':False},session='action')
+        visit.display.press.assert_not_called()
+
+    def test_substituted_native_owner_stops_before_view_capture_or_input(self):
+        visit = object.__new__(recovery.Visit)
+        visit.keys,visit.owner,visit.display = [],OPEN,Mock()
+        visit.t, visit.client = Mock(frame_id='same'), Mock()
+        visit.t.frame.return_value = 'same'
+        visit.guard, visit.inventory, visit.window = Mock(), Mock(), ('focused','client')
+        with patch.object(browser,'focused_window',return_value=('other','client')), \
+                self.assertRaisesRegex(browser.BrowserFailure, '^popup-binding$'):
+            visit.press('Enter',OPEN)
+        visit.client.request.assert_not_called()
+        visit.display.press.assert_not_called()
 
     def test_exact_painted_lines_and_both_ring_edges_use_physical_pixels(self):
         data = display('initial')

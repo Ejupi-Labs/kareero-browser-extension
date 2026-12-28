@@ -128,15 +128,16 @@ class Visit:
     def foreground(self):
         self.guard()
         data = self.state()
-        with boundary('screenshot'):
+        with boundary('popup-view-capture'):
             reply = self.client.request('Page.captureScreenshot',
-                {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
+                {'format':'png','fromSurface':False,'captureBeyondViewport':False},session=self.t.popup_session)
             scale = frames.SCALE[self.appearance]
             encoded = reply['data']
             require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
             actual = struct.unpack_from('>II',base64.b64decode(encoded[:32],validate=True),16)
             frames.capture_size(actual, data['size'], scale)
             raw = browser.checked_screenshot(encoded,actual)
+        with boundary('screenshot'):
             png = frames.verify_pixels(raw,data,self.appearance)
         with boundary('popup-screen'):
             frames.observe_screen(png)

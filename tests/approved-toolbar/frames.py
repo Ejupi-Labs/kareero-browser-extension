@@ -44,7 +44,23 @@ READ = r"""(() => {
   const a = d.activeElement, s = getComputedStyle(a);
   const active = a===d.body ? '' : controls.includes(a) ? a.id : 'other';
   const focused = d.hasFocus() && d.visibilityState==='visible' && getSelection().isCollapsed;
-  const fits = [root.scrollWidth===innerWidth,root.scrollHeight===innerHeight,!scrollX,!scrollY,
+  const view = visualViewport, last = d.getElementById('attachment-with-receipt');
+  const edge = last.getBoundingClientRect().bottom;
+  const bottom = surface.getBoundingClientRect().bottom;
+  const empty = last.parentElement.parentElement===surface && bottom-edge===18 &&
+    last.parentElement.getBoundingClientRect().bottom===edge &&
+    d.body.getBoundingClientRect().bottom===bottom && surface.getBoundingClientRect().top===0 &&
+    [...d.body.querySelectorAll('*')].every(el=>el===surface ||
+      [...el.getClientRects()].every(r=>r.bottom<=edge)) &&
+    [root,d.body,surface,last.parentElement,last].every(el=>
+      ['::before','::after'].every(p=>getComputedStyle(el,p).content==='none'));
+  const viewport = {height:view.height,scrollHeight:root.scrollHeight,bottom,
+    padding:getComputedStyle(surface).paddingBottom,empty,
+    clear:view.scale===1 && view.width===innerWidth && !view.offsetLeft && !view.offsetTop &&
+      !view.pageLeft && !view.pageTop && root.clientWidth===innerWidth && root.clientHeight===innerHeight &&
+      !root.scrollTop && !root.scrollLeft && !d.body.scrollTop && !d.body.scrollLeft};
+  const fits = [root.scrollWidth===innerWidth,root.scrollHeight===innerHeight ||
+    (devicePixelRatio===1.5 && root.scrollHeight===innerHeight+1),!scrollX,!scrollY,
     surface.clientWidth===352,getComputedStyle(root).fontSize==='15px'];
   const hover = controls.some(el=>el.matches(':hover'));
   const ready = window===top && focused && fits.every(Boolean) &&
@@ -56,7 +72,7 @@ READ = r"""(() => {
     !d.querySelector('iframe,input,textarea,select,dialog,a,[contenteditable]') &&
     d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
       nodes.map(el=>el.textContent).filter(Boolean).join('\n');
-  return {ready,focused,fits,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+  return {ready,focused,fits,viewport,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
     size:[innerWidth,innerHeight],measured,ring:[a.matches(':focus-visible'),s.outlineStyle==='solid',
       s.outlineWidth==='3px',s.outlineOffset==='2px',s.outlineColor],
     controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
@@ -110,8 +126,29 @@ def check_controls(actual, busy):
                   for row, want in zip(actual, required)), reason)
 
 
+def viewport_edge(data, scale):
+    # Compare independently reported CSS geometry before binding it to the PNG.
+    view = data['viewport']
+    require(type(view) is dict and set(view) == {'height','scrollHeight','bottom','padding','empty','clear'})
+    visual, root, bottom = view['height'], view['scrollHeight'], view['bottom']
+    height = data['size'][1]
+    check(view['clear'] is True, 'popup-overflow')
+    check(type(root) is int and (root == height or (scale == 1.5 and root == height+1)), 'popup-scroll-height')
+    check(all(type(n) in (float,int) and 0 < n <= 601 for n in (visual,bottom))
+          and math.floor(visual+.5) == height, 'popup-viewport-rounding')
+    check(view['empty'] is True and view['padding'] == '18px'
+          and math.floor(bottom*64+.5) == data['boxes'][-1][0][3]+18*64, 'popup-padding')
+    edge = math.floor(visual*scale+.5)
+    if root == height:
+        check(math.floor(bottom*scale+.5) <= edge, 'popup-overflow')
+        return edge
+    check(visual != height and math.floor(bottom+.5) == root, 'popup-viewport-rounding')
+    check(0 < (bottom-visual)*scale < 1 and math.floor(bottom*scale+.5) == edge, 'popup-overflow')
+    return edge
+
+
 def layout(data, revision, appearance, label, owner):
-    require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls'})
+    require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls','viewport'})
     width, height = data['size']
     check(type(width) is int and width == 352, 'popup-viewport-width')
     check(type(height) is int and 200 <= height <= 600, 'popup-viewport-height')
@@ -144,6 +181,7 @@ def layout(data, revision, appearance, label, owner):
             check(left <= x < r <= right and top <= y < b <= bottom, 'popup-line-bounds')
             check(end <= y, 'popup-line-order')
             end = b
+    viewport_edge(data, SCALE[appearance])
 
 
 def inspect(raw, revision, appearance, label, owner):
@@ -180,7 +218,7 @@ def inspect(raw, revision, appearance, label, owner):
         require(all(450 <= ratio <= 2100 for ratio in ratios))
     result = {'size': raw['size'], 'boxes': [row[3:5] for row in raw['measured']],
               'contrast': ratios,
-              'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner)}
+              'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner), 'viewport': raw['viewport']}
     with browser.boundary('popup-geometry'):
         layout(result, revision, appearance, label, owner)
     return result
@@ -195,6 +233,9 @@ def verify_pixels(png, data, appearance):
     scale = SCALE[appearance]
     width, height = struct.unpack_from('>II', png, 16)
     capture_size((width,height), data['size'], scale)
+    edge = viewport_edge(data, scale)
+    check(math.floor(data['viewport']['bottom']*scale+.5) <= height, 'popup-overflow')
+    check(height == edge, 'popup-capture-height')
     safe = pixels.sanitize(png, width, height)
     with Image.open(BytesIO(safe)) as image:
         for index, (box, lines) in enumerate(data['boxes']):

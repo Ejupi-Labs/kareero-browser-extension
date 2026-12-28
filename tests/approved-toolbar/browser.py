@@ -56,6 +56,7 @@ FAILURE_STAGES += ROOT_FIT + FOCUS_RING + CONTROL_FIELDS + (
     'popup-box-bounds', 'popup-box-size', 'popup-box-order', 'popup-box-overlap', 'popup-empty-status',
     'popup-line-count', 'popup-line-bounds', 'popup-line-order', 'popup-box-hit', 'popup-line-hit',
     'popup-text-paint', 'popup-capture-width', 'popup-capture-height',
+    'popup-view-capture', 'popup-viewport-rounding', 'popup-padding', 'popup-overflow',
     'screen-no-candidate', 'screen-no-row', 'screen-no-placement', 'screen-no-probes', 'screen-interior')
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
