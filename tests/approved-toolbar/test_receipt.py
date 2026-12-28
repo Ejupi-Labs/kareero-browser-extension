@@ -734,6 +734,134 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
         self.assertNotIn('native-traverse-alert-match', review.CHECKPOINTS)
         self.assertNotIn('native-initial-alert-private', review.CHECKPOINTS)
 
+    def test_exact_native_infobar_is_evidence_only_and_never_admits_input(self):
+        roles = IntEnum('Role', 'FRAME ALERT PANEL GROUPING FILLER LABEL STATIC PUSH_BUTTON DOCUMENT_WEB MENU ENTRY')
+        states = IntEnum('State', 'SHOWING VISIBLE FOCUSED FOCUSABLE MODAL DEFUNCT ACTIVE EDITABLE PRESSED CHECKED '
+                         'EXPANDED SELECTED INVALID BUSY HAS_POPUP STALE TRUNCATED ARMED')
+        app, frame, alert, group, label, close, extra = [
+            (':1.7', '/' + part) for part in ('root', 'parent', 'alert', 'group', 'label', 'close', 'extra')]
+        exact = ('Chrome for Testing v159.0.8154.112 is only for automated testing. '
+                 'For regular browsing, use a standard version of Chrome that updates automatically.')
+        automation = 'Chrome is being controlled by automated test software'
+        for case, reason in (
+                ('testing', 'testing'), ('automation', 'automation'), ('empty', 'missing'),
+                ('mixed', 'text'), ('duplicate', 'text'), ('truncated', 'text'), ('suffix', 'text'),
+                ('named-group', 'text'), ('missing', 'missing'), ('wrong-close', 'control'),
+                ('two-close', 'control'), ('focused', 'control'), ('pressed', 'control'),
+                ('focusable-label', 'control'), ('editable', 'control'), ('modal', 'control'),
+                ('popup', 'control'), ('busy', 'unreadable'), ('clipped', 'unreadable'),
+                ('foreign', 'ownership'), ('repeat', 'ownership'), ('detached', 'ownership'),
+                ('reparented', 'ownership'), ('owner', 'ownership'), ('window', 'ownership'),
+                ('hidden', 'unreadable'), ('defunct', 'unreadable'), ('bad-state', 'unreadable'),
+                ('name-failure', 'unreadable'), ('depth', 'bounds'), ('width', 'bounds'),
+                ('DOCUMENT_WEB', 'control'), ('ALERT', 'control'), ('MENU', 'control'), ('ENTRY', 'control'),
+                ('timeout', 'deadline'), ('late-window', 'deadline'), ('confirm', 'confirm'), ('other', 'other')):
+            reader = object.__new__(native.Native)
+            reader.atspi = Mock(Role=roles, StateType=states)
+            reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
+            reader.toolbar.client.deadline = 40
+            reader.owners = Mock(side_effect=[None, browser.PromptSampleFailure('owner') if case == 'owner' else None])
+            kinds = {frame: roles.FRAME, alert: roles.ALERT, group: roles.PANEL, close: roles.PUSH_BUTTON,
+                     label: roles.STATIC if case == 'automation' else roles.LABEL, extra: roles.LABEL}
+            tree = {app: [frame], frame: [alert], alert: [group], group: [close, label]}
+            parents = {alert: frame, group: alert, label: group, close: group, extra: group}
+            names = {alert: 'Infobar' if case == 'automation' else 'Infobar Container', group: '',
+                     label: automation if case == 'automation' else exact, close: 'Close', extra: automation}
+            if case in ('mixed', 'duplicate', 'two-close'):
+                tree[group].insert(0, extra)
+                if case == 'duplicate':
+                    names[extra] = exact
+                if case == 'two-close':
+                    names[extra], kinds[extra] = 'Close', roles.PUSH_BUTTON
+            if case in ('DOCUMENT_WEB', 'ALERT', 'MENU', 'ENTRY'):
+                kinds[label] = roles[case]
+            if case == 'empty':
+                tree[alert] = []
+            if case == 'missing':
+                tree[group] = [close]
+            if case == 'truncated':
+                names[label] = exact[:-1]
+            if case == 'suffix':
+                names[label] += ' '
+            if case == 'named-group':
+                names[group] = 'Unrelated'
+            if case == 'wrong-close':
+                names[close] = 'Allow'
+            if case == 'detached':
+                parents[alert] = app
+            if case == 'reparented':
+                parents[label] = alert
+            if case == 'foreign':
+                tree[group] = [(':1.8', '/label')]
+            if case == 'repeat':
+                tree[group] = [alert]
+            if case == 'width':
+                tree[alert] = [(':1.7', '/child' + str(i)) for i in range(12)]
+            if case == 'depth':
+                kinds[label] = kinds[extra] = roles.GROUPING
+                names[label] = names[extra] = ''
+                tree[label], tree[extra], parents[extra] = [extra], [close], label
+
+            def accessible(node, method, *args, **kwargs):
+                if method == 'GetRole':
+                    return int(kinds[node])
+                if method == 'GetState':
+                    if node == close:
+                        return [{'focused': 30, 'pressed': 534}.get(case, 22), 0]
+                    if node == label:
+                        if case in ('popup', 'busy', 'clipped'):
+                            bit = {'popup': states.HAS_POPUP, 'busy': states.BUSY, 'clipped': states.TRUNCATED}[case]
+                            return [6 | (1 << bit), 0]
+                        return {'hidden': [4, 0], 'defunct': [70, 0], 'bad-state': [6, False],
+                                'focusable-label': [22, 0], 'editable': [262, 0], 'modal': [38, 0]}.get(case, [6, 0])
+                    return [6, 0]
+                field = args[1][1][1]
+                if field == 'Parent':
+                    return parents[node]
+                if node == label and case in ('timeout', 'name-failure'):
+                    raise browser.PromptSampleFailure('deadline' if case == 'timeout' else 'private')
+                return names[node]
+
+            reader.bus.accessible.side_effect = accessible
+            reader.bus.children.side_effect = lambda node, *args, **kwargs: tree.get(node, [])
+            document = Mock()
+            marker = {'deadline': 'native-initial-deadline', 'confirm': 'native-initial-state-other-alert-visible',
+                      'other': 'native-traverse-state-other-alert-visible'}.get(reason, 'native-initial-infobar-' + reason)
+            with (self.subTest(case=case), patch.object(native, 'Native', return_value=reader),
+                  patch.object(native.time, 'monotonic', return_value=10) as clock,
+                  patch.object(browser, 'focused_window') as focus,
+                  patch.object(native, 'press') as press, self.assertRaises(browser.BrowserFailure) as refusal):
+                def window(toolbar):
+                    if toolbar is not reader.toolbar:
+                        self.assertEqual(toolbar.client.deadline, 13)
+                        if case == 'late-window':
+                            clock.return_value = 13
+                        if case == 'window':
+                            return 2
+                    return 1
+                focus.side_effect = window
+                if case in ('confirm', 'other'):
+                    reader.read(initial=case == 'confirm', confirming=case == 'confirm')
+                else:
+                    native.invoke(reader.toolbar, document)
+            self.assertEqual(str(refusal.exception), marker, case)
+            self.assertIn(marker, browser.FAILURE_STAGES)
+            self.assertLess(len(marker), 64)
+            with patch.object(review, 'read', return_value=(marker + '\n').encode()):
+                self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
+            if case in ('testing', 'automation'):
+                self.assertEqual(reader.owners.call_count, 2)
+                self.assertEqual(focus.call_count, 2)
+            if case in ('other', 'confirm', 'detached'):
+                self.assertNotIn(alert, [call.args[0] for call in reader.bus.children.call_args_list])
+            if case in ('DOCUMENT_WEB', 'ALERT', 'MENU', 'ENTRY', 'hidden', 'editable', 'modal', 'defunct'):
+                self.assertNotIn(label, [call.args[0] for call in reader.bus.children.call_args_list])
+                self.assertNotIn('Get', [call.args[1] for call in reader.bus.accessible.call_args_list
+                                         if call.args[0] == label])
+            self.assertTrue(all(call.args[0][0] == app[0] for call in reader.bus.accessible.call_args_list))
+            document.prove.assert_not_called()
+            press.assert_not_called()
+
     def test_no_native_input_after_competing_or_exhausted_sample(self):
         toolbar = Mock()
         toolbar.client.deadline = 100

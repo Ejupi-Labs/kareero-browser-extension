@@ -3,6 +3,7 @@ import ctypes
 import os
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import browser
 from browser import require
@@ -16,6 +17,8 @@ LIMIT = 16
 # Chrome for Testing, English resource 11681 for the required browser build.
 TESTING_NOTICE = ('Chrome for Testing v159.0.8154.112 is only for automated testing. '
                   'For regular browsing, use a standard version of Chrome that updates automatically.')
+INFOBARS = ('Infobar Container', 'Infobar')
+AUTOMATION_NOTICE = 'Chrome is being controlled by automated test software'
 
 
 def stage(menu, initial=False):
@@ -147,6 +150,93 @@ class Native:
                     reason = 'bus'
                 raise browser.BrowserFailure(prefix + reason) from None
 
+    def _infobar(self, alert, path, flags, seen, window):
+        """Classify a refused wrapper. Nothing here can authorize a toolbar action."""
+        bus, states, roles = self.bus, self.atspi.StateType, self.atspi.Role
+        checked = browser.sample_require
+        pending = [(alert, path[-1], 1)]
+        known = {alert}
+        message, close = None, False
+
+        def prop(node, field, kind):
+            return bus.accessible(node, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, field)),
+                                  browser.PROPERTIES, inner=kind)
+
+        try:
+            while pending:
+                checked(time.monotonic() < bus.deadline, 'deadline')
+                node, owner, level = pending.pop()
+                if node != alert:
+                    role = bus.accessible(node, 'GetRole', '(u)')
+                    checked(type(role) is int, 'structure')
+                    if role in (roles.PANEL, roles.GROUPING, roles.FILLER):
+                        kind = 'group'
+                    elif role in (roles.LABEL, roles.STATIC):
+                        kind = 'label'
+                    else:
+                        checked(role == roles.PUSH_BUTTON, 'control')
+                        kind = 'close'
+                    flags = bus.accessible(node, 'GetState', '(au)', reason='state-read')
+                    checked(type(flags) is list and len(flags) == 2 and
+                            all(type(word) is int and 0 <= word < 2**32 for word in flags), 'structure')
+                else:
+                    kind = 'group'
+
+                def has(flag):
+                    return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
+
+                checked(has(states.SHOWING) and has(states.VISIBLE) and not any(has(flag) for flag in
+                        (states.INVALID, states.DEFUNCT, states.BUSY, states.STALE, states.TRUNCATED)), 'structure')
+                checked(not any(has(flag) for flag in (states.MODAL, states.FOCUSED, states.EDITABLE,
+                            states.ACTIVE, states.PRESSED, states.CHECKED, states.EXPANDED, states.SELECTED,
+                            states.HAS_POPUP, states.ARMED))
+                        and (kind == 'close' or not has(states.FOCUSABLE)), 'control')
+                checked(prop(node, 'Parent', '(so)') == owner, 'parent')
+                room = min(12, 480 - len(seen)) - len(known)
+                children = bus.children(node, room, app=self.app)
+                checked(len(children) <= room and (not children or (level < 4 and len(path) + level <= 24)), 'tree-limit')
+                checked(kind == 'group' or not children, 'control')
+                for child in children:
+                    browser.require_native_child(child, self.app)
+                    checked(child not in known and child not in seen, 'parent')
+                    known.add(child)
+                    pending.append((child, node, level + 1))
+                if node == alert:
+                    continue
+                name = prop(node, 'Name', 's')
+                checked(type(name) is str, 'structure')
+                if kind == 'group':
+                    checked(not name or name in INFOBARS, 'text')
+                elif kind == 'close':
+                    checked(not close and name == 'Close', 'control')
+                    close = True
+                else:
+                    checked(message is None and name in (TESTING_NOTICE, AUTOMATION_NOTICE), 'text')
+                    message = 'testing' if name == TESTING_NOTICE else 'automation'
+
+            self.owners()
+            checked(time.monotonic() < bus.deadline, 'deadline')
+            # Limit even the existing window identity probes to this same sample.
+            sample = SimpleNamespace(client=bus, environment=self.toolbar.environment, pid=self.toolbar.pid)
+            checked(browser.focused_window(sample) == window, 'parent')
+            checked(time.monotonic() < bus.deadline, 'deadline')
+            return message or 'missing'
+        except browser.PromptSampleFailure as error:
+            reason = error.args[0] if error.args else None
+            if reason == 'deadline':
+                raise
+            if reason == 'tree-limit':
+                return 'bounds'
+            if reason in ('parent', 'node-owner', 'app-return', 'node-repeat', 'owner', 'registry'):
+                return 'ownership'
+            return reason if reason in ('control', 'text') else 'unreadable'
+        except browser.BrowserFailure:
+            checked(time.monotonic() < bus.deadline, 'deadline')
+            return 'ownership'
+        except Exception:
+            checked(time.monotonic() < bus.deadline, 'deadline')
+            return 'unreadable'
+
     def _read(self, menu, initial, prefix, confirming):
         bus = self.bus
         self.session.deadline = bus.deadline = min(self.toolbar.client.deadline, time.monotonic() + 3)
@@ -198,6 +288,9 @@ class Native:
                         raise browser.BrowserFailure('native-initial-alert-read-failed') from None
                     if type(name) is not str:
                         raise browser.BrowserFailure('native-initial-alert-read-failed')
+                    if name in INFOBARS:
+                        reason = self._infobar(item, path, flags, seen, window)
+                        raise browser.BrowserFailure('native-initial-infobar-' + reason)
                     result = 'match' if name == TESTING_NOTICE else 'different' if name else 'empty'
                     raise browser.BrowserFailure('native-initial-alert-' + result)
                 guard(prefix, False, reason + role.lower() + '-' + visibility)

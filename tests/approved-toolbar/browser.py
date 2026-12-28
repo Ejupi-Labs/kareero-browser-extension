@@ -109,6 +109,8 @@ FAILURE_STAGES += tuple(f'native-{phase}-{reason}' for phase in ('initial', 'tra
                         for reason in NATIVE_REASONS)
 FAILURE_STAGES += tuple('native-initial-alert-' + reason for reason in
                         ('focused', 'modal', 'focusable', 'match', 'empty', 'different', 'read-failed'))
+FAILURE_STAGES += tuple('native-initial-infobar-' + reason for reason in
+                        ('testing', 'automation', 'missing', 'text', 'control', 'ownership', 'bounds', 'unreadable'))
 
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
