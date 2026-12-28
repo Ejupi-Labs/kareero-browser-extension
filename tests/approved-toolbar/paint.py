@@ -8,7 +8,8 @@ import browser
 
 
 FAILURES = ('paint-support', 'paint-invalid', 'paint-limit', 'paint-inactive',
-            'paint-unstable', 'paint-changed', 'paint-close')
+            'paint-unstable', 'paint-changed', 'paint-close', 'paint-geometry',
+            'paint-before', 'paint-between', 'paint-after')
 MAX_EVENTS = 2048
 MAX_FRAMES = 60
 RAW_RECTANGLES = 0
@@ -106,7 +107,7 @@ class _Client:
         _check(0 < geom.width <= 1920 and 0 < geom.height <= 1350 and area.width and area.height
                and 0 <= area.x <= geom.width-area.width and 0 <= area.y <= geom.height-area.height)
         identity = (geom.x, geom.y, geom.width, geom.height)
-        _check(self.geometry is None or self.geometry == identity, 'paint-changed')
+        _check(self.geometry is None or self.geometry == identity, 'paint-geometry')
         self.geometry = identity
 
     def fence(self, deadline):
@@ -148,50 +149,81 @@ def _number(value):
 class _Observation:
     def __init__(self, toolbar, source, deadline):
         self.toolbar, self.source, self.deadline = toolbar, source, deadline
-        self.settled = self.checked = False
+        self.phase = 'opened'
+        self.session = self.epoch = self.previous = None
+        self.remaining = MAX_FRAMES
 
-    def _frame(self, session, epoch):
+    def _begin(self, phase):
+        expected, self.phase = self.phase, 'refused'
+        _check(expected == phase)
+        _check(time.monotonic() < self.deadline, 'paint-limit')
+        if self.session is not None:
+            _check(self.toolbar.popup_session == self.session)
+
+    def _frame(self):
+        _check(self.remaining > 0, 'paint-limit')
+        self.remaining -= 1
+        _check(self.toolbar.popup_session == self.session)
         _check(time.monotonic() < self.deadline, 'paint-limit')
         reply = self.toolbar.client.request('Runtime.evaluate',
             {'expression': FRAME, 'returnByValue': True, 'awaitPromise': True},
-            session=session, absolute=self.deadline)
+            session=self.session, absolute=self.deadline)
         _check(time.monotonic() < self.deadline, 'paint-limit')
-        _check(self.toolbar.popup_session == session and type(reply) is dict and set(reply) == {'result'})
+        _check(self.toolbar.popup_session == self.session and type(reply) is dict and set(reply) == {'result'})
         result = reply['result']
         _check(type(result) is dict and result.get('type') == 'object'
                and result.get('subtype', 'array') == 'array'
                and not {'objectId', 'unserializableValue', 'deepSerializedValue'} & result.keys())
         value = result.get('value')
-        _check(type(value) is list and len(value) == 2 and _number(value[0]) and value[0] == epoch
-               and _number(value[1]) and value[1] >= 0)
-        return value[1]
+        _check(type(value) is list and len(value) == 2 and _number(value[0]) and value[0] == self.epoch
+               and _number(value[1]) and value[1] >= 0 and (self.previous is None or value[1] > self.previous))
+        self.previous = value[1]
+
+    def activity(self, epoch):
+        with browser.boundary('paint-invalid'):
+            self._begin('opened')
+            self.session, self.epoch = self.toolbar.popup_session, epoch
+            _check(type(self.session) is str and self.session and _number(epoch) and epoch > 0)
+            # Only post-open activity preceding the sole reference can qualify.
+            # Reserve four clean callbacks and the one between the samples.
+            while not self.source.fence(self.deadline):
+                _check(self.remaining > 5, 'paint-inactive')
+                self._frame()
+            self.phase = 'reference'
 
     def settle(self, epoch):
         with browser.boundary('paint-invalid'):
-            session = self.toolbar.popup_session
-            _check(not self.settled and type(session) is str and session and _number(epoch) and epoch > 0)
-            active = self.source.fence(self.deadline)
-            previous, clean_frames = None, 0
-            for _ in range(MAX_FRAMES):
-                stamp = self._frame(session, epoch)
-                _check(previous is None or stamp > previous)
+            self._begin('reference')
+            _check(_number(epoch) and epoch == self.epoch)
+            self.source.fence(self.deadline)  # Drain reference activity, still checking geometry.
+            clean_frames = 0
+            while self.remaining > 1:
+                self._frame()
                 changed = self.source.fence(self.deadline)
                 # Damage can follow the animation timestamp but precede its
                 # fence. Only the next clean callback establishes a boundary.
-                if changed:
-                    active, clean_frames = True, 0
-                elif active:
-                    clean_frames += 1
-                previous = stamp
+                clean_frames = 0 if changed else clean_frames + 1
                 if clean_frames == 4:
-                    self.settled = True
+                    self.phase = 'settled'
                     return
-            raise browser.BrowserFailure('paint-unstable' if active else 'paint-inactive')
+            raise browser.BrowserFailure('paint-unstable')
+
+    def before(self):
+        self._begin('settled')
+        _check(not self.source.fence(self.deadline), 'paint-before')
+        self.phase = 'first'
+
+    def between(self):
+        with browser.boundary('paint-invalid'):
+            self._begin('first')
+            self._frame()
+            _check(not self.source.fence(self.deadline), 'paint-between')
+            self.phase = 'second'
 
     def unchanged(self):
-        _check(self.settled and not self.checked)
-        _check(not self.source.fence(self.deadline), 'paint-changed')
-        self.checked = True
+        self._begin('second')
+        _check(not self.source.fence(self.deadline), 'paint-after')
+        self.phase = 'checked'
 
 
 @contextmanager
@@ -203,6 +235,6 @@ def observe(toolbar, client):
         source.fence(deadline)  # Drain the initial exposure before opening.
         observation = _Observation(toolbar, source, deadline)
         yield observation
-        _check(observation.checked)
+        _check(observation.phase == 'checked')
     finally:
         source.close()

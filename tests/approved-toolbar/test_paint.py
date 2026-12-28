@@ -34,55 +34,123 @@ class Intervals(unittest.TestCase):
                 self.events.close.assert_called_once_with()
 
     def test_initial_exposure_does_not_count(self):
-        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-inactive$'), self.watch([True]+[False]*61) as d:
-            d.settle(123)
-        self.assertEqual(self.pipe.request.call_count, 60)
+        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-inactive$'), self.watch([True]+[False]*56+[True]) as d:
+            d.activity(123)
+        self.assertEqual(self.pipe.request.call_count, 55)
+        self.assertEqual(self.events.fence.call_count, 57)
 
-    def test_activity_needs_three_full_intervals(self):
+    def test_damage_during_reference_still_requires_three_full_intervals(self):
         self.pipe.deadline = 11
-        with self.watch([True, True]+[False]*5) as damage:
+        with self.watch([True, True, True]+[False]*7) as damage:
+            damage.activity(123)
+            self.pipe.request.assert_not_called()
+            self.assertEqual(self.events.fence.call_count, 2)
             damage.settle(123)
             self.assertEqual(self.pipe.request.call_count, 4)
-            self.assertEqual(self.events.fence.call_count, 6)
+            self.assertEqual(self.events.fence.call_count, 7)
+            damage.before()
+            self.assertEqual(self.pipe.request.call_count, 4)
+            damage.between()
+            self.assertEqual(self.pipe.request.call_count, 5)
             self.pipe.request.assert_called_with('Runtime.evaluate',
                 {'expression': paint.FRAME, 'returnByValue': True, 'awaitPromise': True},
                 session='action', absolute=11)
             damage.unchanged()
-            self.assertEqual(self.events.fence.call_count, 7)
+            self.assertEqual(self.events.fence.call_count, 10)
+
+    def test_last_permitted_activity_leaves_five_callbacks(self):
+        with self.watch([False]*56+[True]+[False]*8) as damage:
+            damage.activity(123)
+            self.assertEqual(self.pipe.request.call_count, 55)
+            damage.settle(123)
+            self.assertEqual(self.pipe.request.call_count, 59)
+            damage.before()
+            damage.between()
+            damage.unchanged()
+            self.assertEqual(self.pipe.request.call_count, 60)
+            self.events.fence.assert_called_with(12)
 
     def test_an_interruption_restarts_the_three_intervals(self):
-        with self.watch([False, False, True, False, False, True, False, False, False, False, False]) as damage:
+        with self.watch([False, True, False, True, False, False, True]+[False]*7) as damage:
+            damage.activity(123)
             damage.settle(123)
             self.assertEqual(self.pipe.request.call_count, 8)
             self.events.fence.assert_called_with(12)
+            damage.before()
+            damage.between()
             damage.unchanged()
 
     def test_three_clean_callbacks_after_damage_are_only_two_intervals(self):
         with self.assertRaisesRegex(browser.BrowserFailure, '^paint-unstable$'), self.watch(
-                [False, False]+[True, False, False, False]*15) as damage:
+                [False, True, False]+[True, False, False, False]*15) as damage:
+            damage.activity(123)
             damage.settle(123)
-        self.assertEqual(self.pipe.request.call_count, 60)
+        self.assertEqual(self.pipe.request.call_count, 59)
 
     def test_busy_paint_cannot_extend_the_frame_budget(self):
         with self.assertRaisesRegex(browser.BrowserFailure, '^paint-unstable$'), self.watch([True]*62) as damage:
+            damage.activity(123)
             damage.settle(123)
-        self.assertEqual(self.pipe.request.call_count, 60)
+        self.assertEqual(self.pipe.request.call_count, 59)
 
     def test_damage_around_the_samples_is_terminal(self):
-        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-changed$'), self.watch([False, True]+[False]*4+[True]) as damage:
-            damage.settle(123)
-            damage.unchanged()
+        for offset, label in enumerate(('before', 'between', 'after')):
+            self.events.reset_mock()
+            self.pipe.request.side_effect = [frame(i) for i in range(5)]
+            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-'+label+'$'), self.watch(
+                    [False, True]+[False]*(5+offset)+[True]) as damage:
+                damage.activity(123)
+                damage.settle(123)
+                damage.before()
+                damage.between()
+                damage.unchanged()
+            self.assertEqual(self.events.fence.call_count, 8+offset)
 
     def test_missing_final_fence_is_not_success(self):
-        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch([False, True]+[False]*4) as damage:
+        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch([False, True]+[False]*7) as damage:
+            damage.activity(123)
             damage.settle(123)
+            damage.before()
+            damage.between()
+
+    def test_stale_animation_frame_before_settling_or_between_samples(self):
+        for stamps in ([1, 1], [1, 2, 3, 4, 5, 5]):
+            self.events.reset_mock()
+            self.pipe.request.side_effect = [frame(n) for n in stamps]
+            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch(
+                    [False, False, True]+[False]*8) as d:
+                d.activity(123)
+                d.settle(123)
+                d.before()
+                d.between()
+                d.unchanged()
+
+    def test_original_session_and_epoch_and_order_are_required(self):
+        for change in ('session', 'epoch', 'repeat', 'skip', 'last-session'):
+            self.events.reset_mock()
+            self.toolbar.popup_session = 'action'
+            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch(
+                    [False, True]+[False]*8) as d:
+                d.activity(123)
+                if change == 'repeat':
+                    d.activity(123)
+                if change == 'session':
+                    self.toolbar.popup_session = 'other'
+                d.settle(124 if change == 'epoch' else 123)
+                if change != 'skip':
+                    d.before()
+                d.between()
+                if change == 'last-session':
+                    self.toolbar.popup_session = 'other'
+                d.unchanged()
 
     def test_bad_frame_epoch_or_repeated_timestamp(self):
         for reply in (None, {}, frame(1, 124), frame(0), frame(True), frame(float('nan')),
                       dict(frame(1), exceptionDetails={}), {'result': {'type': 'object', 'value': None}}):
             self.events.reset_mock()
             self.pipe.request.side_effect = [frame(0), reply]
-            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch([False, True, False]) as d:
+            with self.assertRaisesRegex(browser.BrowserFailure, '^paint-invalid$'), self.watch([False, True, False, False]) as d:
+                d.activity(123)
                 d.settle(123)
 
     def test_late_frame_is_never_counted(self):
@@ -90,7 +158,8 @@ class Intervals(unittest.TestCase):
             self.clock.return_value = 12
             return frame(1)
         self.pipe.request.side_effect = late
-        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-limit$'), self.watch([False, True]) as damage:
+        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-limit$'), self.watch([False, True, False]) as damage:
+            damage.activity(123)
             damage.settle(123)
         self.assertEqual(self.pipe.request.call_count, 1)
 
@@ -126,7 +195,7 @@ class Events(unittest.TestCase):
                 self.source._validate(event)
         event = self.event()
         event.geometry.y += 1
-        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-changed$'):
+        with self.assertRaisesRegex(browser.BrowserFailure, '^paint-geometry$'):
             self.source._validate(event)
 
     def test_fence_rejects_excessive_events_or_failed_sync(self):

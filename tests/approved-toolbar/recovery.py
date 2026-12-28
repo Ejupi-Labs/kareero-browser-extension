@@ -190,18 +190,13 @@ class Visit:
                 damage = samples.enter_context(paint.observe(self.t, prior.client))
                 with boundary('first-action-status'):
                     self.bind_popup('initial', document=True)
-                damage.settle(self.epoch)
+                damage.activity(self.epoch)
                 data, initial = self.document_state()
-                native = presentation.embedded(self.t, prior)
-                before = samples.enter_context(closing(frames.private_screen()))
-                require(before.mode == 'RGB')
+                reference = presentation.embedded(self.t, prior)
                 with boundary('popup-view-capture'):
                     reply = self.client.request('Page.captureScreenshot',
-                        {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
-                after = samples.enter_context(closing(frames.private_screen()))
-                require(after.mode == 'RGB')
-                final = presentation.embedded(self.t, prior, native)
-                with boundary('popup-view-capture'):
+                        {'format':'png','fromSurface':True,'captureBeyondViewport':False},
+                        session=self.t.popup_session, absolute=damage.deadline)
                     scale = frames.SCALE[self.appearance]
                     encoded = reply['data']
                     require(type(encoded) is str and 32 <= len(encoded) <= browser.FRAME_LIMIT)
@@ -211,6 +206,22 @@ class Visit:
                     frames.check(actual[1] == edge, 'popup-capture-edge')
                     raw = browser.checked_screenshot(encoded, actual)
                 with boundary('popup-owner'):
+                    require(self.document_state() == (data, initial))
+                    presentation.embedded(self.t, prior, reference)
+                # The reference read may itself repaint the client. No further
+                # capture request can occur during the two physical observations.
+                damage.settle(self.epoch)
+                with boundary('popup-owner'):
+                    require(self.document_state() == (data, initial))
+                    native = presentation.embedded(self.t, prior, reference)
+                damage.before()
+                before = samples.enter_context(closing(frames.private_screen()))
+                require(before.mode == 'RGB')
+                damage.between()
+                after = samples.enter_context(closing(frames.private_screen()))
+                require(after.mode == 'RGB')
+                with boundary('popup-owner'):
+                    final = presentation.embedded(self.t, prior, native)
                     require(self.document_state() == (data, initial))
                 damage.unchanged()
                 with boundary('screenshot'):
