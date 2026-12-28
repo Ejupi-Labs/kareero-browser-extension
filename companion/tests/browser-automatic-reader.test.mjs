@@ -30,6 +30,7 @@ function fixture({
   const frames = [];
   const open = [];
   const captured = [];
+  const inspections = [];
   let tab = { id: 8, windowId: 2, url: 'https://unrelated.example/', status: 'complete', active: true };
   let doc = 'original';
   let waits = [];
@@ -55,6 +56,7 @@ function fixture({
     } },
     runtime: { connectNative: name => { assert.equal(name, HOST_NAME); return port; } },
     scripting: { executeScript: async ({ target, args, func }) => {
+      inspections.push({ target, kind: func?.name === 'publicationFocused' ? 'focus' : args ? 'read' : 'document' });
       if (func?.name === 'publicationFocused') return [{ frameId: 0, documentId: doc, result: focusDelay-- <= 0 }];
       if (!args) return [{ frameId: 0, documentId: doc, result: tab.url }];
       captured.push(target);
@@ -75,7 +77,8 @@ function fixture({
     if (changeBeforeLaunch) granted = false;
     return response;
   }
-  return { reader, start, wait, frames, open, captured, onMessage, onDisconnect,
+  const switchTab = () => { tab = { id: 77, windowId: 2, url: 'https://replacement.example/', status: 'complete', active: true }; api.tabs.onActivated.fire({ tabId: 77, windowId: 2 }); };
+  return { reader, start, wait, frames, open, captured, inspections, switchTab, onMessage, onDisconnect,
     permissionReads: () => permissionReads, offerDeadline: () => offerDeadline, grant: () => { granted = true; } };
 }
 
@@ -128,6 +131,30 @@ test('an approved exact address opens once and the result binds a rendered candi
     f.onMessage.fire(navigate());
     assert.equal(f.open.length, 1);
     assert.equal(f.reader.isOpen(), false);
+  } finally { f.reader.end(); }
+});
+
+test('a later tab switch cannot redirect the approved site read', async () => {
+  const f = fixture({ granted: false });
+  try {
+    assert.deepEqual(await f.start(), { state: 'permission_required', origin, readId });
+    f.switchTab();
+    assert.deepEqual(f.open, []);
+    assert.deepEqual(f.inspections, []);
+    f.grant();
+    assert.deepEqual(await f.reader.approve(readId, true), { state: 'waiting_for_read' });
+    assert.equal(f.permissionReads(), 2);
+    assert.deepEqual(f.open, []);
+    const reply = f.wait();
+    f.onMessage.fire(navigate());
+    assert.equal((await reply).outcome, 'publication_candidate');
+    assert.deepEqual(f.open, [{ windowId: 2, active: true, url: exact }]);
+    assert.deepEqual(f.captured, [{ tabId: 10, documentIds: ['original'] }]);
+    assert.ok(f.inspections.some(item => item.kind === 'document'));
+    assert.ok(f.inspections.some(item => item.kind === 'focus'));
+    assert.ok(f.inspections.every(item => item.target.tabId === 10));
+    assert.ok(f.inspections.filter(item => item.kind === 'read').every(item =>
+      JSON.stringify(item.target.documentIds) === JSON.stringify(['original'])));
   } finally { f.reader.end(); }
 });
 
