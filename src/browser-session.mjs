@@ -25,7 +25,8 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     }).catch(() => { /* The document's isolated world has already gone away. */ });
   }
 
-  function end() {
+  function end(origin = current) {
+    if (origin !== current) return;
     generation++;
     attaching = false;
     const active = current;
@@ -74,38 +75,44 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     return false;
   }
 
+  async function witnessedFocus(session, target) {
+    const [frame, extra] = await api.scripting.executeScript({ target, func: function applicationPageFocused() {
+      return document.visibilityState === 'visible' && document.hasFocus();
+    } });
+    if (extra || frame?.frameId !== 0 || frame.documentId !== session.documentId
+        || !live(session) || typeof frame.result !== 'boolean') return null;
+    return frame.result;
+  }
+
   async function awaitPortalFocus(session, target, deadline) {
     for (let attempt = 0; attempt < 20 && Date.now() < deadline; attempt++) {
       if (!await currentDocument(session)) return false;
-      const focused = await api.scripting.executeScript({ target, func: function portalPageFocused() {
-        return document.visibilityState === 'visible' && document.hasFocus();
-      } });
-      if (focused.length !== 1 || focused[0].frameId !== 0 || focused[0].documentId !== session.documentId
-          || !live(session)) return false;
-      if (focused[0].result === true) return Date.now() < deadline;
+      const focused = await witnessedFocus(session, target);
+      if (focused === null) return false;
+      if (focused) return Date.now() < deadline;
       await delay(50);
     }
     return false;
   }
 
   async function runPortal(session, frame) {
-    if (!live(session) || session.busy) return end();
+    if (!live(session) || session.busy) return end(session);
     const parsed = portalCommand(frame, session.portal, session.url, session.origin);
-    if (!parsed) return end();
+    if (!parsed) return end(session);
     const { action, deadline } = parsed;
     let receiptWatch;
     session.portal.next++;
     session.busy = true;
     try {
-      if (!await awaitHostedDocument(session, deadline)) return end();
+      if (!await awaitHostedDocument(session, deadline)) return end(session);
       const target = { tabId: session.tabId, documentIds: [session.documentId] };
       const isBound = results => results.length === 1 && results[0].frameId === 0
         && results[0].documentId === session.documentId;
       let result;
       if (session.portalMounted !== session.documentId) {
-        if (!await awaitPortalFocus(session, target, deadline)) return end();
+        if (!await awaitPortalFocus(session, target, deadline)) return end(session);
         const mounted = await api.scripting.executeScript({ target, world: 'ISOLATED', files: ['browser-portal-isolated.js'] });
-        if (!isBound(mounted) || !await currentDocument(session) || Date.now() >= deadline) return end();
+        if (!isBound(mounted) || !await currentDocument(session) || Date.now() >= deadline) return end(session);
         session.portalMounted = session.documentId;
       }
       if (session.verifyReceipt && action.kind === 'form' && action.command.kind === 'submit'
@@ -114,31 +121,31 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
           origin: session.origin, destination: action.route.destination, pageUrl: session.url, deadline }, () => live(session));
         if (receiptWatch) session.receipt = { watch: receiptWatch, actionId: frame.actionId };
       }
-      if (!live(session) || Date.now() >= deadline) return end();
+      if (!live(session) || Date.now() >= deadline) return end(session);
       const scope = { sessionId: session.portal.id, grantRevision: session.portal.revision, actionId: frame.actionId,
         url: session.url, deadline, observeReceipt: !!receiptWatch };
       try {
         const processed = await api.scripting.executeScript({ target, world: 'ISOLATED',
           func: (scope, action) => globalThis.__kareeroPortalDocument?.(scope, action), args: [scope, action] });
-        if (!isBound(processed)) return end();
+        if (!isBound(processed)) return end(session);
         result = processed[0].result;
       } catch {
         // A form can replace its document before Chrome returns the injected function result.
         // Only the exact confirmation followed by passive receipt evidence can settle it.
-        if (!receiptWatch) return end();
+        if (!receiptWatch) return end(session);
         result = { outcome: 'uncertain' };
       }
-      if (!live(session) || Date.now() >= deadline) return end();
+      if (!live(session) || Date.now() >= deadline) return end(session);
       if (receiptWatch && result?.outcome === 'uncertain') {
         result = await receiptWatch.settled ?? result;
         // The watch can settle the old document's action but never grants another command.
         session.portal.finished = true;
-      } else if (!await currentDocument(session)) return end();
+      } else if (!await currentDocument(session)) return end(session);
       const reply = checkedPortalReply(frame, session.portal, result);
       if (!reply || !live(session) || Date.now() >= deadline
-          || new TextEncoder().encode(JSON.stringify(reply)).length > FRAME_LIMIT) return end();
+          || new TextEncoder().encode(JSON.stringify(reply)).length > FRAME_LIMIT) return end(session);
       session.port.postMessage(reply);
-    } catch { end(); }
+    } catch { end(session); }
     finally {
       session.busy = false;
       receiptWatch?.close();
@@ -201,38 +208,38 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
   }
 
   async function run(session, frame) {
-    if (!live(session) || session.busy) return end();
+    if (!live(session) || session.busy) return end(session);
     const action = readCommand(frame, ++session.sequence, session.origin);
-    if (session.sequence === 2 && !session.navigated) return end();
-    if (!action) return end();
+    if (session.sequence === 2 && !session.navigated) return end(session);
+    if (!action) return end(session);
     session.busy = true;
     try {
       const tab = await activeTab();
       if (!live(session) || !sameTab(tab, session) || tab.url !== session.url
-          || await witness(tab) !== session.documentId || !live(session)) return end();
+          || await witness(tab) !== session.documentId || !live(session)) return end(session);
       const results = await api.scripting.executeScript({
         target: { tabId: session.tabId, documentIds: [session.documentId] },
         func: applyBrowserAction, args: [session.url, action],
       });
       const [frame, extra] = results;
       if (!live(session)) return;
-      if (extra || frame?.frameId !== 0 || frame.documentId !== session.documentId) return end();
+      if (extra || frame?.frameId !== 0 || frame.documentId !== session.documentId) return end(session);
       const observed = frame.result;
       if (action.kind === 'observe') {
         const after = await activeTab();
         if (!sameTab(after, session) || after.url !== session.url
-            || await witness(after) !== session.documentId || !live(session)) return end();
-        if (!['ok', 'partial', 'unsupported'].includes(observed?.outcome)) return end();
+            || await witness(after) !== session.documentId || !live(session)) return end(session);
+        if (!['ok', 'partial', 'unsupported'].includes(observed?.outcome)) return end(session);
         return reply(session, observed.outcome, session.url, observed.listings);
       }
       if (observed?.outcome === 'unsupported') return reply(session, 'unsupported', session.url);
-      if (observed?.outcome !== 'ready') return end();
+      if (observed?.outcome !== 'ready') return end(session);
       session.navigating = true;
       // Follow the exact visible link without running site-owned click handlers.
       await api.tabs.update(session.tabId, { url: action.url });
       for (let attempt = 0; attempt < 30 && live(session); attempt++) {
         const next = await activeTab();
-        if (!sameTab(next, session)) return end();
+        if (!sameTab(next, session)) return end(session);
         if (next.url === action.url && next.status === 'complete') {
           const documentId = await witness(next);
           if (documentId && documentId !== session.documentId && live(session)) {
@@ -245,9 +252,9 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
         await delay(150);
       }
       reply(session, 'unknown');
-      end();
+      end(session);
     } catch {
-      end();
+      end(session);
     } finally {
       session.navigating = false;
       session.busy = false;
@@ -276,7 +283,12 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
       while (live(session) && performance.now() < until) {
         const owner = await api.windows.get(session.windowId);
         if (!live(session) || !owner || performance.now() >= until) return false;
-        if (owner.focused) return await currentDocument(session) && performance.now() < until;
+        if (owner.focused) {
+          if (!await currentDocument(session) || performance.now() >= until) return false;
+          const focused = await witnessedFocus(session, { tabId: session.tabId, documentIds: [session.documentId] });
+          if (focused === null) return false;
+          if (focused) return performance.now() < until;
+        }
         await delay(50);
       }
       return false;
@@ -364,7 +376,10 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     } finally { if (token === generation) attaching = false; }
   }
 
-  api.tabs.onRemoved.addListener(tabId => { if (current?.tabId === tabId) end(); });
+  const retireTab = tabId => { if (current?.tabId === tabId) end(); };
+  api.tabs.onRemoved.addListener(retireTab);
+  api.tabs.onDetached.addListener(retireTab);
+  api.tabs.onReplaced.addListener((_added, removed) => retireTab(removed));
   api.tabs.onActivated.addListener(({ tabId, windowId }) => {
     if (current?.windowId === windowId && current.tabId !== tabId) end();
   });

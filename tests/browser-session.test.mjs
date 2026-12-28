@@ -35,7 +35,8 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
     postMessage: value => { posted.push(value); wake?.(value); wake = null; },
     disconnect: () => { disconnects++; port.onDisconnect.fire(); },
   };
-  const events = { onRemoved: listeners(), onActivated: listeners(), onUpdated: listeners() };
+  const events = { onRemoved: listeners(), onActivated: listeners(), onUpdated: listeners(),
+    onDetached: listeners(), onReplaced: listeners() };
   const land = url => {
     tab = { ...tab, url };
     doc = 'destination';
@@ -57,8 +58,8 @@ function fixture(portalResult, { initialUrl = hello.url, readerPage } = {}) {
           return [{ frameId: 0, documentId: doc }];
         }
         if (!args) {
-          if (func?.name !== 'portalPageFocused') identityReads.push(target);
-          return [{ frameId: 0, documentId: doc, result: func?.name === 'portalPageFocused' ? pageFocused : tab.url }];
+          if (func?.name !== 'applicationPageFocused') identityReads.push(target);
+          return [{ frameId: 0, documentId: doc, result: func?.name === 'applicationPageFocused' ? pageFocused : tab.url }];
         }
         if (func?.name === 'discardPortalState') {
           assert.equal(world, 'ISOLATED');
@@ -109,8 +110,6 @@ function chooseTab(f) {
   api.runtime.id = 'example';
   api.windows.getLastFocused = async () => ({ id: 2, type: 'normal', incognito: false, focused: false });
   api.windows.onRemoved = listeners();
-  api.tabs.onDetached = listeners();
-  api.tabs.onReplaced = listeners();
   const original = api.tabs.query;
   api.tabs.query = async query => (await original(query)).map(tab => ({ ...tab, incognito: false }));
   const clients = { matchAll: async () => [client] };
@@ -457,7 +456,40 @@ test('the packaged page rule rejects offscreen, ambiguous and downloading links'
   assert.equal(response([link, makeLink()]), 'unsupported');
 });
 
-test('hosted portal can return from desktop focus only on the same Chrome tab and full address', async () => {
+for (const step of ['focus page', 'detach', 'replace']) {
+  test('window focus alone cannot release queued work before ' + step, async () => {
+    const f = fixture();
+    f.setPageFocus(false);
+    let resume;
+    f.setDelay(() => new Promise(resolve => { resume = resolve; }));
+    const popup = chooseTab(f);
+    try {
+      await popup.confirm();
+      f.port.onMessage.fire(attached);
+      f.port.onMessage.fire(navigate);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(popup.messages, [{ state: 'attached' }]);
+      assert.equal(typeof resume, 'function');
+      assert.deepEqual(f.targets, []);
+      if (step === 'detach') f.api.tabs.onDetached.fire(8, { oldWindowId: 2 });
+      if (step === 'replace') f.api.tabs.onReplaced.fire(12, 8);
+      f.setPageFocus(true);
+      const next = f.next();
+      resume();
+      if (step === 'focus page') {
+        assert.deepEqual(await next, navResult);
+        assert.equal(f.targets.length, 1);
+      } else {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(f.posted, [hello]);
+        assert.deepEqual(f.targets, []);
+        assert.equal(f.session.isOpen(), false);
+      }
+    } finally { popup.owner.end(); f.session.end(); }
+  });
+}
+
+function hostedInspection() {
   const base = 'https://jobs.lever.co/example/11111111-1111-4111-8111-111111111111/apply';
   const pageUrl = base + '?source=public#form';
   const sessionId = randomUUID();
@@ -468,6 +500,36 @@ test('hosted portal can return from desktop focus only on the same Chrome tab an
   const command = { version: 1, type: 'portal_command', sessionId, grantRevision: 1,
     seq: 1, actionId: randomUUID(), deadline: Date.now() + 10000,
     action: { kind: 'form', route, command: { kind: 'inspect_application' } } };
+  return { pageUrl, approval, command, sessionId, selectionDigest, route, base };
+}
+
+for (const kind of ['ordinary', 'portal']) {
+  test('a late ' + kind + ' command cannot retire the next session', async () => {
+    const hosted = kind === 'portal' ? hostedInspection() : null;
+    const f = fixture(undefined, { initialUrl: hosted?.pageUrl });
+    let failOldRead;
+    try {
+      await f.attach(hosted?.approval);
+      const query = f.api.tabs.query;
+      f.api.tabs.query = () => new Promise((_, reject) => { failOldRead = reject; });
+      f.port.onMessage.fire(hosted?.command ?? navigate);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(typeof failOldRead, 'function');
+      f.session.end();
+      f.api.tabs.query = query;
+      const successor = kind === 'portal' ? hostedInspection().approval : attached;
+      await f.attach(successor);
+      failOldRead(new Error('Previous tab closed'));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.disconnects(), 1);
+      assert.equal(f.session.isOpen(), true);
+      assert.equal(f.posted.length, 2);
+    } finally { f.session.end(); }
+  });
+}
+
+test('hosted portal can return from desktop focus only on the same Chrome tab and full address', async () => {
+  const { pageUrl, approval, command, sessionId, selectionDigest, route, base } = hostedInspection();
   const f = fixture(() => ({ outcome: 'unsupported' }), { initialUrl: pageUrl });
   try {
     await f.attach(approval);
@@ -522,6 +584,7 @@ test('only the Browser Session popup may ask for passive site decision recovery'
       onConnect: { addListener: fn => { connect = fn; } },
       connectNative: () => assert.fail('Passive recovery connected to the native host.') },
     tabs: { onUpdated: unusedEvent, onRemoved: unusedEvent, onActivated: unusedEvent,
+      onDetached: unusedEvent, onReplaced: unusedEvent,
       query: () => assert.fail('Passive recovery queried browser tabs.') },
     windows: { onFocusChanged: unusedEvent,
       getLastFocused: () => assert.fail('Passive recovery queried browser windows.') },
@@ -537,6 +600,8 @@ test('only the Browser Session popup may ask for passive site decision recovery'
   ]) assert.equal(dispatch(message, sender, assert.fail), false);
   assert.equal(dispatch({ ...message, readId: 'untrusted' }, popup, assert.fail), false);
   assert.equal(dispatch({ type: 'start_approved_read' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'attach' }, popup, assert.fail), false);
+  assert.equal(dispatch({ type: 'attach', verifyReceipt: true }, popup, assert.fail), false);
   const responses = [];
   assert.equal(dispatch(message, popup, value => responses.push(value)), false);
   assert.deepEqual(responses, [{ state: 'none' }]);
