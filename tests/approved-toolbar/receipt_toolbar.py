@@ -15,6 +15,21 @@ MENU = 'Extensions'
 LIMIT = 16
 
 
+def stage(menu, initial=False):
+    return 'native-initial-' if initial else 'native-menu-' if menu else 'native-traverse-'
+
+
+def guard(prefix, condition, reason):
+    if not condition:
+        require(reason in browser.NATIVE_REASONS)
+        raise browser.BrowserFailure(prefix + reason)
+
+
+def focus_reason(row):
+    role = row['role'] if row['role'] in browser.NATIVE_ROLES else 'OTHER'
+    return 'focus-' + role.lower().replace('_', '-')
+
+
 def action_name(name):
     # Chrome can append a separate access description to its action name.
     parts = name.split('\n')
@@ -24,25 +39,28 @@ def action_name(name):
 
 def next_step(rows, menu):
     """Only the focused Extensions or Kareero action may ever receive Enter."""
+    prefix = stage(menu)
     matches = [row for row in rows if row['focus']]
-    require(len(matches) == 1)
+    guard(prefix, len(matches) == 1, 'focus-count')
     target, = matches
-    require(target['enabled'] and target['role'] in TRAVERSAL and target['name'])
+    guard(prefix, target['enabled'] and target['role'] in TRAVERSAL and target['name'], focus_reason(target))
     actions = [row for row in rows if action_name(row['name'])]
     menus = [row for row in rows if row['role'] in ('PUSH_BUTTON', 'PUSH_BUTTON_MENU') and row['name'] == MENU]
-    require(len(actions) <= 1 and len(menus) <= 1 and all(row['role'] in BUTTONS for row in actions))
+    guard(prefix, len(actions) <= 1, 'action-identity')
+    guard(prefix, len(menus) <= 1, 'menu-identity')
+    guard(prefix, all(row['role'] in BUTTONS for row in actions), 'action-identity')
     if menu:
-        require(len(actions) == 1 and actions[0]['menu'] and target['menu'])
-        require(target == actions[0] or (target['role'] in BUTTONS and
-                target['name'] in ('Close', 'Manage extensions', 'Manage Extensions')))
+        guard(prefix, len(actions) == 1 and actions[0]['menu'], 'action-identity')
+        guard(prefix, target['menu'] and (target == actions[0] or (target['role'] in BUTTONS and
+              target['name'] in ('Close', 'Manage extensions', 'Manage Extensions'))), focus_reason(target))
     else:
-        require(target['toolbar'] and not target['menu'])
+        guard(prefix, target['toolbar'] and not target['menu'], focus_reason(target))
     if actions and target == actions[0]:
         return 'action', target
     if not menu and menus and target == menus[0]:
         return 'extensions', target
-    require(target['role'] != 'TOGGLE_BUTTON' and not any(word in target['name'].lower() for word in
-            ('kareero', 'pin ', 'allow', 'permission', 'grant', 'deny', 'access')))
+    guard(prefix, target['role'] != 'TOGGLE_BUTTON' and not any(word in target['name'].lower() for word in
+          ('kareero', 'pin ', 'allow', 'permission', 'grant', 'deny', 'access')), focus_reason(target))
     return 'advance', target
 
 
@@ -112,64 +130,86 @@ class Native:
                 and bus.identity(self.app[0], 'GetConnectionUnixUser', 'owner') == browser.VIEWER)
 
     def read(self, *, menu=False, initial=False):
+        prefix = stage(menu, initial)
+        with browser.boundary(prefix + 'tree'):
+            try:
+                return self._read(menu, initial, prefix)
+            except browser.PromptSampleFailure as error:
+                reason = error.args[0] if error.args else None
+                if reason in ('node-repeat', 'app-return'):
+                    reason = 'repeat'
+                elif reason in ('node-owner', 'children', 'tree-limit'):
+                    reason = 'tree'
+                elif reason not in ('deadline', 'tree', 'state-read', 'title-read', 'uri-read', 'extent-read'):
+                    reason = 'bus'
+                raise browser.BrowserFailure(prefix + reason) from None
+
+    def _read(self, menu, initial, prefix):
         bus = self.bus
         self.session.deadline = bus.deadline = min(self.toolbar.client.deadline, time.monotonic() + 3)
-        self.owners()
+        with browser.boundary(prefix + 'bus'):
+            self.owners()
         state = self.atspi.StateType
         rows, dialogs, documents = [], set(), []
         seen, parents = {}, {}
-        window = browser.focused_window(self.toolbar)
+        with browser.boundary(prefix + 'window'):
+            window = browser.focused_window(self.toolbar)
 
         def visit(item, path, toolbar=False, bubble=False):
             browser.require_native_child(item, self.app)
-            require(item not in path and len(path) <= 24 and len(seen) < 480)
+            guard(prefix, item not in path, 'repeat')
+            guard(prefix, len(path) <= 24 and len(seen) < 480, 'tree')
             roles = self.atspi.Role
             observed = roles(bus.accessible(item, 'GetRole', '(u)'))
             role = next((name for name in (*TRAVERSAL, 'DOCUMENT_WEB', 'TOOL_BAR', 'MENU', 'DIALOG',
                                           'INVALID', 'UNKNOWN', 'ALERT', 'FRAME', 'WINDOW')
                          if observed == getattr(roles, name, None)), 'OTHER')
-            flags = bus.accessible(item, 'GetState', '(au)')
-            require(len(flags) == 2 and role not in ('INVALID', 'UNKNOWN', 'ALERT'))
+            flags = bus.accessible(item, 'GetState', '(au)', reason='state-read')
+            guard(prefix, len(flags) == 2 and role not in ('INVALID', 'UNKNOWN', 'ALERT'), 'state')
 
             def has(flag):
                 return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
 
-            require(not has(state.DEFUNCT))
+            guard(prefix, not has(state.DEFUNCT), 'state')
             if item in seen:
-                require(role == 'DIALOG' and item in dialogs and seen[item] == (role, flags)
-                        and not bubble and len(parents[item]) == 1 and path[-1] not in parents[item])
+                guard(prefix, role == 'DIALOG' and item in dialogs and seen[item] == (role, flags)
+                      and not bubble and len(parents[item]) == 1 and path[-1] not in parents[item], 'repeat')
                 parents[item].append(path[-1])
                 return
             seen[item] = (role, flags)
             parents[item] = [path[-1]]
             if not has(state.SHOWING) or not has(state.VISIBLE):
-                require(not has(state.FOCUSED) and role != 'DIALOG')
+                guard(prefix, not has(state.FOCUSED) and role != 'DIALOG', 'hidden')
                 return
             toolbar |= role == 'TOOL_BAR'
             if role in ('DIALOG', 'MENU'):
-                require(menu and not bubble and not dialogs)
+                guard(prefix, menu and not bubble and not dialogs, 'dialog')
                 title = bus.accessible(item, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, 'Name')),
                                        browser.PROPERTIES, inner='s')
-                require(title == MENU)
+                guard(prefix, title == MENU, 'menu-identity')
                 dialogs.add(item)
                 bubble = True
             if role == 'DOCUMENT_WEB':
-                require(not bubble)
-                title = bus.accessible(item, 'GetAttributeValue', '(s)', ('(s)', ('Title',)), browser.DOCUMENT)
-                uri = bus.accessible(item, 'GetAttributeValue', '(s)', ('(s)', ('URI',)), browser.DOCUMENT)
-                require(title == TITLE and uri == ADDRESS)
+                guard(prefix, not bubble, 'dialog')
+                title = bus.accessible(item, 'GetAttributeValue', '(s)', ('(s)', ('Title',)),
+                                       browser.DOCUMENT, reason='title-read')
+                uri = bus.accessible(item, 'GetAttributeValue', '(s)', ('(s)', ('URI',)),
+                                     browser.DOCUMENT, reason='uri-read')
+                guard(prefix, title == TITLE, 'title')
+                guard(prefix, uri == ADDRESS, 'uri')
                 documents.append(item)
             if role in TRAVERSAL or has(state.FOCUSED) or role == 'DOCUMENT_WEB':
                 name = bus.accessible(item, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, 'Name')),
                                       browser.PROPERTIES, inner='s')
-                require(type(name) is str and len(name) <= 512)
+                guard(prefix, type(name) is str and len(name) <= 512, 'tree')
                 row = dict(identity=item, role=role, name=name, focus=has(state.FOCUSED),
                            enabled=has(state.ENABLED) and has(state.SENSITIVE), toolbar=toolbar, menu=bubble)
                 if row['focus'] or role == 'DOCUMENT_WEB':
                     box = bus.accessible(item, 'GetExtents', '((iiii))', ('(u)', (0,)),
-                                         'org.a11y.atspi.Component')
-                    x, y, width, height = box
-                    require(0 <= x < x + width <= 1280 and 0 <= y < y + height <= 900)
+                                         'org.a11y.atspi.Component', reason='extent-read')
+                    with browser.boundary(prefix + 'extent'):
+                        x, y, width, height = box
+                        require(0 <= x < x + width <= 1280 and 0 <= y < y + height <= 900)
                     row['box'] = box
                 rows.append(row)
             if role != 'DOCUMENT_WEB':
@@ -181,16 +221,21 @@ class Native:
         for dialog in dialogs:
             canonical = bus.accessible(dialog, 'Get', '(v)', ('(ss)', (browser.ACCESSIBLE, 'Parent')),
                                        browser.PROPERTIES, inner='(so)')
-            require(canonical in parents[dialog])
-        require(len(documents) == 1 and bool(dialogs) == menu)
-        self.owners()
-        require(window == browser.focused_window(self.toolbar))
+            guard(prefix, canonical in parents[dialog], 'dialog')
+        guard(prefix, len(documents) == 1, 'document-count')
+        guard(prefix, bool(dialogs) == menu, 'menu-identity')
+        with browser.boundary(prefix + 'bus'):
+            self.owners()
+        with browser.boundary(prefix + 'window'):
+            require(window == browser.focused_window(self.toolbar))
         if initial:
-            focused, = (row for row in rows if row['focus'])
-            require(focused['enabled'] and (
+            matches = [row for row in rows if row['focus']]
+            guard(prefix, len(matches) == 1, 'focus-count')
+            focused, = matches
+            guard(prefix, focused['enabled'] and (
                 (focused['identity'] == documents[0] and focused['name'] == TITLE) or
                 (focused['toolbar'] and focused['role'] in ('ENTRY', 'TEXT', 'COMBO_BOX')
-                 and focused['name'] == 'Address and search bar')))
+                 and focused['name'] == 'Address and search bar')), focus_reason(focused))
             return 'toolbar', focused, window
         step, row = next_step(rows, menu)
         return step, row, window
@@ -201,22 +246,28 @@ def invoke(toolbar, document):
         native = Native(toolbar)
     menu, visited = False, set()
     for index in range(LIMIT):
+        prefix = stage(menu, index == 0)
         with browser.boundary('native-menu' if menu else 'native-toolbar'):
             sample = native.read(menu=menu, initial=index == 0)
             step, row, window = sample
-            require(row['identity'] not in visited)
+            guard(prefix, row['identity'] not in visited, 'revisited')
             visited.add(row['identity'])
             document.prove(access=False)
+
+            def confirm():
+                guard(prefix, native.read(menu=menu, initial=index == 0) == sample, 'changed')
+                return True
+
             def issue(key):
                 press(toolbar, key, window, deadline=toolbar.client.deadline,
-                      confirm=lambda: native.read(menu=menu, initial=index == 0) == sample)
+                      confirm=confirm)
 
             if step == 'action':
                 targets = toolbar.targets
                 targets.arm_open(targets.original_worker, targets.original_context)
                 issue('Return')
                 return
-            require(index + 1 < LIMIT)
+            guard(prefix, index + 1 < LIMIT, 'exhausted')
             if step == 'extensions':
                 require(not menu)
                 issue('Return')

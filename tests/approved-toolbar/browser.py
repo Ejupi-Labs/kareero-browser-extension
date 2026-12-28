@@ -93,6 +93,17 @@ FAILURE_STAGES = (*FIXTURE_TARGET_FAILURES, 'fixture-target-command', 'fixture-t
                   'namespace-probe', 'pipe-setup', 'process-spawn', 'process-exit', 'first-response',
                   'browser-version', 'target-discovery', 'initial-inventory')
 
+NATIVE_ROLES = ('PUSH_BUTTON', 'MENU_ITEM', 'PUSH_BUTTON_MENU', 'TOGGLE_BUTTON', 'ENTRY', 'TEXT',
+                'COMBO_BOX', 'PAGE_TAB', 'RADIO_BUTTON', 'DOCUMENT_WEB', 'TOOL_BAR', 'MENU', 'DIALOG',
+                'FRAME', 'WINDOW', 'OTHER')
+NATIVE_REASONS = ('bus', 'deadline', 'window', 'tree', 'state', 'hidden', 'repeat', 'dialog',
+                  'document-count', 'title', 'uri', 'extent', 'focus-count', 'menu-identity',
+                  'title-read', 'uri-read', 'extent-read', 'state-read',
+                  'action-identity', 'revisited', 'exhausted', 'changed',
+                  *('focus-' + role.lower().replace('_', '-') for role in NATIVE_ROLES))
+FAILURE_STAGES += tuple(f'native-{phase}-{reason}' for phase in ('initial', 'traverse', 'menu')
+                        for reason in NATIVE_REASONS)
+
 STDERR_LIMIT = 32 * 1024
 STDERR_CLASSES = ('loader', 'apparmor', 'sandbox', 'namespace', 'crashpad', 'proc', 'display', 'profile',
                   'thread', 'ipc', 'permission', 'pipes', 'format', 'unconfirmed')

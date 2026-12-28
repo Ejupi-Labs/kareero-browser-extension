@@ -1,6 +1,7 @@
 """Finite synthetic controls. Do not start a browser, a display or a host."""
 import base64
 from copy import deepcopy
+from enum import IntEnum
 from hashlib import sha256
 import io
 import json
@@ -549,6 +550,95 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
             with self.assertRaises(browser.BrowserFailure):
                 page.check_tab(bad, (2, 1), True)
 
+    def test_native_samples_refuse_at_the_first_closed_boundary(self):
+        roles = IntEnum('Role', 'DOCUMENT_WEB TOOL_BAR PUSH_BUTTON DIALOG PRIVATE')
+        states = IntEnum('State', 'SHOWING VISIBLE ENABLED SENSITIVE FOCUSED DEFUNCT')
+        app, doc, bar, button = [('app', part) for part in ('root', 'document', 'bar', 'button')]
+        for fault, reason in (
+                ('none', None), ('title', 'initial-title'), ('uri', 'initial-uri'),
+                ('title-read', 'initial-title-read'), ('uri-read', 'initial-uri-read'),
+                ('box', 'initial-extent'), ('name', 'initial-focus-document-web'),
+                ('bus', 'initial-bus'), ('window', 'initial-window'), ('missing', 'initial-document-count'),
+                ('dialog', 'initial-dialog'), ('hidden', 'initial-hidden'), ('dead', 'initial-state'),
+                ('repeated', 'initial-repeat'), ('foreign', 'initial-tree'), ('both', 'initial-focus-count'),
+                ('unknown', 'traverse-focus-other'), ('still', 'traverse-focus-document-web')):
+            reader = object.__new__(native.Native)
+            reader.atspi = Mock(Role=roles, StateType=states)
+            reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
+            reader.toolbar.client.deadline = 100
+            reader.owners = Mock(side_effect=browser.PromptSampleFailure('private') if fault == 'bus' else None)
+            children = {app: [doc, bar], bar: [button], button: []}
+            if fault == 'missing':
+                children[app] = [bar]
+            if fault == 'repeated':
+                children[app].append(doc)
+            if fault == 'foreign':
+                children[app].append(('other', 'private'))
+            reader.bus.children.side_effect = lambda item, *args, **kw: children[item]
+
+            def accessible(item, method, answer, params=None, *args, **kw):
+                if method == 'GetRole':
+                    return {doc: roles.DOCUMENT_WEB, bar: roles.TOOL_BAR,
+                            button: {'dialog': roles.DIALOG, 'unknown': roles.PRIVATE}.get(
+                                fault, roles.PUSH_BUTTON)}[item]
+                if method == 'GetState':
+                    flags = {states.SHOWING, states.VISIBLE, states.ENABLED, states.SENSITIVE}
+                    if item == (button if fault == 'unknown' else doc) or fault == 'both' and item == button:
+                        flags.add(states.FOCUSED)
+                    if fault == 'hidden':
+                        flags.remove(states.VISIBLE)
+                    if fault == 'dead':
+                        flags.add(states.DEFUNCT)
+                    return [sum(1 << flag for flag in flags), 0]
+                if method == 'GetAttributeValue':
+                    if fault == kw['reason']:
+                        raise browser.PromptSampleFailure(kw['reason'])
+                    if params[1][0] == 'Title':
+                        return 'private' if fault == 'title' else page.TITLE
+                    return 'private' if fault == 'uri' else page.ADDRESS
+                if method == 'GetExtents':
+                    return (-1 if fault == 'box' else 1, 1, 10, 10)
+                self.assertEqual(method, 'Get')
+                return page.TITLE if item == doc and fault != 'name' else 'private'
+
+            reader.bus.accessible.side_effect = accessible
+            with self.subTest(fault=fault), patch.object(browser, 'focused_window',
+                    side_effect=[1, 2 if fault == 'window' else 1]):
+                if not reason:
+                    self.assertEqual(reader.read(initial=True)[0], 'toolbar')
+                    continue
+                marker = 'native-' + reason
+                with self.assertRaises(browser.BrowserFailure) as refusal:
+                    reader.read(initial=reason.startswith('initial'))
+                self.assertEqual(str(refusal.exception), marker)
+                self.assertIn(marker, browser.FAILURE_STAGES)
+                self.assertLess(len(marker), 64)
+                with patch.object(review, 'read', return_value=(marker + '\n').encode()):
+                    self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
+
+    def test_no_native_input_after_competing_or_exhausted_sample(self):
+        toolbar = Mock()
+        toolbar.client.deadline = 100
+        start = ('toolbar', {'identity': 1}, 'window')
+        other = ('advance', {'identity': 2}, 'window')
+        exhausted = [item for i in range(native.LIMIT) for item in
+                     [('toolbar' if i == 0 else 'advance', {'identity': i}, 'window')] * 2]
+        for samples, reason, keys in (
+                ([start, other], 'initial-changed', []),
+                ([start, start, start], 'traverse-revisited', ['alt+shift+t']),
+                ([start, start, other, start], 'traverse-changed', ['alt+shift+t']),
+                (exhausted, 'traverse-exhausted', ['alt+shift+t'] + ['Tab'] * (native.LIMIT - 2))):
+            with (self.subTest(reason=reason), patch.object(native, 'Native') as reader,
+                  patch.object(native.time, 'monotonic', return_value=0), patch.object(native.time, 'sleep'),
+                  patch.object(native, 'released'), patch.object(browser, 'focused_window', return_value='window'),
+                  patch.object(browser, 'desktop_command', return_value=b'') as command):
+                reader.return_value.read.side_effect = samples
+                with self.assertRaises(browser.BrowserFailure) as refusal:
+                    native.invoke(toolbar, Mock())
+                self.assertEqual(str(refusal.exception), 'native-' + reason)
+                self.assertEqual([call.args[0][-1] for call in command.call_args_list], keys)
+                toolbar.targets.arm_open.assert_not_called()
+
     def test_only_unique_focused_extension_action_can_open(self):
         action = dict(role='PUSH_BUTTON', name='Kareero Companion', enabled=True, menu=True, toolbar=False, focus=True)
         self.assertEqual(native.next_step([action], True)[0], 'action')
@@ -564,6 +654,12 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 native.next_step([action | dict(focus=False), action | substitute], True)
         with self.assertRaises(browser.BrowserFailure):
             native.next_step([action | dict(role='TOGGLE_BUTTON')], True)
+        menu = action | dict(menu=False, toolbar=True, name='Extensions')
+        for rows, opened, reason in (([menu, menu | dict(focus=False)], False, 'traverse-menu-identity'),
+                                     ([action, action | dict(focus=False)], True, 'menu-action-identity')):
+            with self.assertRaises(browser.BrowserFailure) as refusal:
+                native.next_step(rows, opened)
+            self.assertEqual(str(refusal.exception), 'native-' + reason)
 
     def test_expired_after_window_probe_or_changed_target_never_receives_enter(self):
         toolbar = Mock()
