@@ -22,6 +22,58 @@ class ApplicationTargets(browser.Targets):
         self.intercepted = False
         self.original_worker = None
         self.original_context = None
+        self.observing_navigation = False
+
+    def rejected_target(self, target):
+        # Called only after the original guard has refused. Do not call kind()
+        # again, mutate ownership, or expose any part of the observed target.
+        if type(target) is not dict:
+            return 'unknown'
+        identifier, url = target.get('targetId'), target.get('url')
+        if type(url) is not str:
+            return 'missing'
+        if not url:
+            return 'empty'
+        if identifier == self.blank:
+            if target.get('type') != 'page':
+                return 'page-type'
+            if target.get('browserContextId') != self.original_context:
+                return 'context'
+            if target.get('canAccessOpener', False) is not False or {
+                    'openerId', 'parentId', 'subtype', 'openerFrameId', 'parentFrameId'}.intersection(target):
+                return 'ancestry'
+            if url == 'about:blank':
+                return 'rollback' if self.application else None
+            if url != ADDRESS or not self.intercepted:
+                return 'address'
+        elif identifier == self.original_worker:
+            if target.get('type') != 'service_worker' or url != self.worker_url:
+                return 'worker-owner'
+            if target.get('browserContextId', self.original_context) != self.original_context:
+                return 'context'
+        elif url == self.worker_url:
+            return 'worker-owner'
+        elif target.get('type') == 'page' and url in ('about:blank', ADDRESS):
+            return 'page-owner'
+        else:
+            return 'unexpected'
+        return None
+
+    def rejected_inventory(self, infos):
+        if type(infos) is not list or len(infos) > 3:
+            return 'unexpected'
+        seen = set()
+        for target in infos:
+            reason = self.rejected_target(target)
+            if reason:
+                return reason
+            identifier = target['targetId']
+            if identifier in seen:
+                return 'duplicate'
+            seen.add(identifier)
+        if self.blank not in seen:
+            return 'page-lost'
+        return 'worker-lost' if self.original_worker not in seen else 'unknown'
 
     def kind(self, target):
         if self.original_context and target.get('targetId') == self.blank:
@@ -38,10 +90,23 @@ class ApplicationTargets(browser.Targets):
         return super().kind(target)
 
     def event(self, method, params):
-        if method == 'Target.targetDestroyed' and self.original_worker:
-            require(params.get('targetId') != self.original_worker)
-        super().event(method, params)
-        require(not self.invalid)
+        try:
+            if method == 'Target.targetDestroyed' and self.original_worker:
+                require(params.get('targetId') != self.original_worker)
+            super().event(method, params)
+            require(not self.invalid)
+        except browser.BrowserFailure as failure:
+            if not self.observing_navigation or str(failure) in browser.FAILURE_STAGES:
+                raise
+            reason = None
+            if method == 'Target.targetDestroyed':
+                if params.get('targetId') == self.original_worker:
+                    reason = 'worker-lost'
+                elif params.get('targetId') == self.blank:
+                    reason = 'page-lost'
+            elif method in ('Target.targetCreated', 'Target.targetInfoChanged'):
+                reason = self.rejected_target(params.get('targetInfo'))
+            raise browser.BrowserFailure('fixture-event-' + (reason or 'unknown')) from None
 
     def verify(self, targets, *, popup_allowed):
         seen = super().verify(targets, popup_allowed=popup_allowed)
@@ -76,7 +141,7 @@ class Document:
         self.frame, self.original = self.tree('about:blank')
         self.loader = self.committed = None
         self.completed = self.stopped = self.readback = False
-        self.missing = 'fixture-target'
+        self.missing = 'fixture-unresolved'
         self.client.observer = self.observe
 
     def call(self, method, params=None):
@@ -133,6 +198,7 @@ class Document:
         self.call('Page.enable')
         self.call('Fetch.enable', {'patterns': [{'urlPattern': '*', 'requestStage': 'Request'}]})
         client = self.client
+        self.targets.observing_navigation = True
         end = min(client.deadline, time.monotonic() + 5)
         navigation = client.send('Page.navigate', {'url': ADDRESS, 'frameId': self.frame}, self.session, end)
         pending = {navigation}
@@ -164,6 +230,7 @@ class Document:
         poll_end = min(end, time.monotonic() + 3)
         if not browser.wait_for(lambda: self.loaded(poll_end), poll_end, 3):
             raise browser.BrowserFailure(self.missing)
+        self.targets.observing_navigation = False
         with browser.boundary('fixture-command'):
             require(time.monotonic() < end and not self.readback)
             result = client.request('Page.getResourceContent', {'frameId': self.frame, 'url': ADDRESS},
@@ -177,12 +244,26 @@ class Document:
         self.prove(access=False)
 
     def loaded(self, deadline):
-        with browser.boundary('fixture-target'):
-            infos = self.client.request('Target.getTargets', absolute=deadline)['targetInfos']
-            self.targets.verify(infos, popup_allowed=False)
+        with browser.boundary('fixture-target-transport'):
+            try:
+                reply = self.client.request('Target.getTargets', absolute=deadline)
+            except browser.ReplyFailure as failure:
+                if failure.kind == 'timeout':
+                    raise browser.BrowserFailure('fixture-target-timeout') from None
+                raise
+            except browser.CommandFailure:
+                raise browser.BrowserFailure('fixture-target-command') from None
+        with browser.boundary('fixture-inventory-unknown'):
+            infos = reply['targetInfos']
+            try:
+                self.targets.verify(infos, popup_allowed=False)
+            except browser.BrowserFailure as failure:
+                if str(failure) in browser.FAILURE_STAGES:
+                    raise
+                raise browser.BrowserFailure('fixture-inventory-' + self.targets.rejected_inventory(infos)) from None
             tab = next(t for t in infos if t['targetId'] == self.targets.blank)
         if not self.targets.application:
-            self.missing = 'fixture-target'
+            self.missing = 'fixture-unresolved'
         elif self.committed is None:
             self.missing = 'fixture-commit'
         elif tab.get('title') != TITLE:

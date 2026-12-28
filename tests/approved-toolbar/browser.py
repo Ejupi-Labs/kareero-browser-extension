@@ -68,7 +68,14 @@ STAGES = ('application-ready', 'toolbar-open', 'decision', 'cancel', 'returned',
           'refusal-unverified', 'recovery-unverified', 'offer-expired')
 
 
-FAILURE_STAGES = ('fixture-blank', 'fixture-fetch', 'fixture-identity', 'fixture-network',
+FIXTURE_TARGET_FAILURES = tuple(
+    f'fixture-{source}-{reason}' for source in ('event', 'inventory')
+    for reason in ('missing', 'empty', 'address', 'rollback', 'page-owner', 'page-type',
+                   'context', 'ancestry', 'worker-lost', 'worker-owner', 'page-lost',
+                   'unexpected', 'duplicate', 'unknown'))
+FAILURE_STAGES = (*FIXTURE_TARGET_FAILURES, 'fixture-target-command', 'fixture-target-transport',
+                  'fixture-target-timeout', 'fixture-unresolved',
+                  'fixture-blank', 'fixture-fetch', 'fixture-identity', 'fixture-network',
                   'fixture-target', 'fixture-order', 'fixture-commit', 'fixture-loader', 'fixture-title',
                   'fixture-completion', 'fixture-command', 'fixture-encoding', 'fixture-bytes',
                   'native-owner', 'native-toolbar', 'native-menu', 'native-action', 'native-key',

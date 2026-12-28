@@ -103,7 +103,21 @@ class ReceiptComparison(unittest.TestCase):
         if fault == 'foreign':
             load['sessionId'] = 'another'
         stop = dict(sessionId='session', method='Page.frameStoppedLoading', params=dict(frameId='frame'))
-        tab = tab | dict(url=page.ADDRESS, title=page.TITLE)
+        blank = tab
+        tab = blank | dict(url=page.ADDRESS, title=page.TITLE)
+        changed = dict(method='Target.targetInfoChanged', params=dict(targetInfo=tab))
+        invalid = {
+            'empty': tab | dict(url=''),
+            'missing': {k: v for k, v in tab.items() if k != 'url'},
+            'address': tab | dict(url='https://invalid.invalid/'),
+            'page': tab | dict(targetId='different'),
+            'type': tab | dict(type='other'),
+            'context': tab | dict(browserContextId='crossed'),
+            'parent': tab | dict(parentId='other'),
+            'opener': tab | dict(canAccessOpener=True),
+            'worker': worker | dict(targetId='other'),
+            'extra': dict(type='other', targetId='extra', url='about:blank'),
+        }
 
         def send(method, params, session_id, deadline):
             pipe.number += 1
@@ -122,6 +136,8 @@ class ReceiptComparison(unittest.TestCase):
                 events.append(answer)
                 if fault == 'stale':
                     events.append(load)
+                if fault == 'early-empty':
+                    events.append(dict(method='Target.targetInfoChanged', params=dict(targetInfo=invalid['empty'])))
                 if fault != 'missing-commit':
                     events.append(commit)
                 events.append(dict(sessionId='session', id=pipe.number-1,
@@ -129,6 +145,17 @@ class ReceiptComparison(unittest.TestCase):
                 return pipe.number
             elif method == 'Target.getTargets':
                 self.assertLessEqual(deadline, 3)
+                if calls.count(method) == 1 and fault != 'unresolved':
+                    if fault in ('event-lost', 'event-page-lost'):
+                        lost = 'worker' if fault == 'event-lost' else 'tab'
+                        events.append(dict(method='Target.targetDestroyed', params=dict(targetId=lost)))
+                    elif fault == 'event-rollback':
+                        events.extend([changed, dict(method='Target.targetInfoChanged', params=dict(targetInfo=blank))])
+                    elif fault and fault.startswith('event-'):
+                        events.append(dict(method='Target.targetInfoChanged',
+                                           params=dict(targetInfo=invalid[fault[6:]])))
+                    else:
+                        events.append(changed)
                 # The exact title is already available in the first poll.
                 if calls.count(method) == 2 and fault not in ('missing-commit', 'missing-load'):
                     if fault == 'replacement':
@@ -141,6 +168,21 @@ class ReceiptComparison(unittest.TestCase):
                 answer['result'] = dict(targetInfos=[worker, tab if fault != 'title' else tab | dict(title='Other')])
                 if fault == 'targets':
                     answer['result']['targetInfos'].append(tab)
+                elif fault in ('rollback', 'unresolved'):
+                    answer['result']['targetInfos'] = [worker, blank]
+                elif fault == 'missing-worker':
+                    answer['result']['targetInfos'] = [tab]
+                elif fault == 'missing-page':
+                    answer['result']['targetInfos'] = [worker]
+                elif fault and fault.startswith('inventory-'):
+                    name = fault[10:]
+                    answer['result']['targetInfos'] = ([tab, invalid[name]] if name == 'worker'
+                                                       else [worker, invalid[name]])
+                elif fault == 'target-command':
+                    del answer['result']
+                    answer['error'] = dict(code=-1, message='private')
+                elif fault in ('timeout', 'malformed', 'empty'):
+                    events.append(browser.ReplyFailure(fault))
             elif method == 'Page.getResourceContent':
                 self.assertEqual((session_id, params), ('session', dict(frameId='frame', url=page.ADDRESS)))
                 self.assertEqual(calls.count('Target.getTargets'), 2)
@@ -158,7 +200,14 @@ class ReceiptComparison(unittest.TestCase):
             return pipe.number
 
         pipe.send = send
-        pipe.message = lambda deadline: events.pop(0)
+
+        def message(deadline):
+            event = events.pop(0)
+            if isinstance(event, Exception):
+                raise event
+            return event
+
+        pipe.message = message
         with patch.object(time, 'monotonic', side_effect=lambda: clock[0]), \
                 patch.object(time, 'sleep', side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)):
             document = page.Document(toolbar)
@@ -183,7 +232,7 @@ class ReceiptComparison(unittest.TestCase):
                              ('document', 'order'), ('foreign', 'order'),
                              ('replacement', 'order'), ('missing-commit', 'commit'), ('loader', 'loader'),
                              ('missing-load', 'completion'), ('missing-stop', 'completion'), ('title', 'title'),
-                             ('targets', 'target'), ('bytes', 'bytes'), ('command', 'command'),
+                             ('targets', 'inventory-duplicate'), ('bytes', 'bytes'), ('command', 'command'),
                              ('encoding', 'encoding'), ('late-load', 'order')):
             with self.subTest(fault=fault):
                 with self.assertRaises(browser.BrowserFailure) as refusal:
@@ -194,6 +243,34 @@ class ReceiptComparison(unittest.TestCase):
                 self.assertEqual(self.calls.count('Fetch.fulfillRequest'), 1)
                 read = fault in ('bytes', 'encoding', 'command', 'late-load')
                 self.assertEqual(self.calls.count('Page.getResourceContent'), int(read))
+                self.proof.assert_not_called()
+
+    def test_target_refusal_reports_only_the_first_observed_guard(self):
+        cases = {'rollback': 'inventory-rollback', 'unresolved': 'unresolved', 'early-empty': 'event-empty',
+                 'event-page-lost': 'event-page-lost', 'event-rollback': 'event-rollback',
+                 'event-lost': 'event-worker-lost', 'missing-worker': 'inventory-worker-lost',
+                 'missing-page': 'inventory-page-lost', 'target-command': 'target-command',
+                 'timeout': 'target-timeout', 'empty': 'target-transport', 'malformed': 'target-transport'}
+        for origin in ('event', 'inventory'):
+            for name, label in (('empty', 'empty'), ('missing', 'missing'), ('address', 'address'),
+                                ('page', 'page-owner'), ('type', 'page-type'), ('context', 'context'),
+                                ('parent', 'ancestry'), ('opener', 'ancestry'), ('worker', 'worker-owner'),
+                                ('extra', 'unexpected')):
+                cases[origin + '-' + name] = origin + '-' + label
+        for fault, label in cases.items():
+            with self.subTest(fault=fault):
+                with self.assertRaises(browser.BrowserFailure) as refusal:
+                    self.navigate(fault)
+                marker = 'fixture-' + label
+                self.assertEqual(str(refusal.exception), marker)
+                self.assertIn(marker, browser.FAILURE_STAGES)
+                self.assertIn(marker, review.CHECKPOINTS)
+                self.assertLess(len(marker), 64)
+                self.assertEqual(self.calls.count('Page.navigate'), 1)
+                self.assertEqual(self.calls.count('Fetch.fulfillRequest'), 1)
+                if fault != 'unresolved':
+                    self.assertEqual(self.calls.count('Target.getTargets'), 0 if fault == 'early-empty' else 1)
+                self.assertEqual(self.calls[-1], 'Fetch.fulfillRequest' if fault == 'early-empty' else 'Target.getTargets')
                 self.proof.assert_not_called()
 
     def test_no_different_page_context_duplicate_or_return_to_blank(self):
