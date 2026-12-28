@@ -170,7 +170,7 @@ for (const entry of entries) {
     const decision = deferred();
     const ui = mount(entry, { permission: () => decision.promise }); await flush();
     ui.at('approved-read').focus(); ui.at('approved-read').click(); await flush();
-    assert.ok(ui.at('requested-site').textContent.includes(origin));
+    assert.equal(ui.at('requested-site').textContent, origin);
     assert.equal(ui.at('allow-origin').hidden, false);
     const described = (ui.at('allow-origin').getAttribute('aria-describedby') ?? '').split(/\s+/);
     assert.ok(described.includes('requested-site'));
