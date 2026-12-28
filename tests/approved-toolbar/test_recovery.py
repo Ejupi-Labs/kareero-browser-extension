@@ -17,6 +17,7 @@ import browser
 import frames
 import held_reader
 import keyboard
+import presentation
 import recovery
 
 OPEN, STOP = frames.OPEN, frames.STOP
@@ -480,7 +481,15 @@ class InitialObservationTests(unittest.TestCase):
 
 
 class DocumentObservationTests(unittest.TestCase):
-    pair = {'before':'matched', 'after':'matched', 'position':'same'}
+    pair = {'before':'matched', 'after':'matched', 'position':'same',
+            'landmarks':{'before':None,'after':None}}
+
+    def test_native_observation_failures_have_closed_names(self):
+        for reason in (*presentation.FAILURES, 'screen-outside-client'):
+            self.assertEqual(browser.FAILURE_STAGES.count(reason), 1)
+            with self.assertRaisesRegex(browser.BrowserFailure, '^' + reason + '$'):
+                with browser.boundary('popup-screen'):
+                    raise browser.BrowserFailure(reason)
 
     def fixture(self, appearance='dark', owner='', *, overrun=False):
         scale = frames.SCALE[appearance]
@@ -598,7 +607,10 @@ class DocumentObservationTests(unittest.TestCase):
                     keys.verify.side_effect = [None,browser.BrowserFailure('screen-pointer')]
                 windows = ['window','window','changed' if cut=='window' else 'window']
                 samples = [Image.new('RGB',(2,2)) for _ in range(2)]
+                native = Mock(bounds=(100, 100, 628, 669))
                 with patch.object(keyboard,'Display',return_value=keys), \
+                        patch.object(presentation,'baseline',return_value='original') as baseline, \
+                        patch.object(presentation,'present',return_value=native) as present, \
                         patch.object(keyboard,'attach',return_value='listener') as attach, \
                         patch.object(keyboard,'confirm') as confirm, patch.object(recovery,'witness') as witness, \
                         patch.object(browser,'focused_window',side_effect=windows), \
@@ -615,7 +627,11 @@ class DocumentObservationTests(unittest.TestCase):
                         self.assertEqual(reason,'popup-document-padding-overrun')
                         self.assertEqual(observed['boxes'],data['boxes'])
                         self.assertEqual(pair,self.pair)
-                        compare.assert_called_once_with(png,observed,'dark',*samples)
+                        baseline.assert_called_once_with(t)
+                        self.assertEqual(present.call_count, 2)
+                        self.assertEqual(present.call_args_list[0].args, (t, 'original'))
+                        present.assert_called_with(t, 'original', native)
+                        compare.assert_called_once_with(png,observed,'dark',*samples,client=native.bounds)
                     else:
                         with self.assertRaises(browser.BrowserFailure):
                             visit.observe_document()
@@ -639,13 +655,22 @@ class DocumentObservationTests(unittest.TestCase):
         data,raw,image = self.fixture(appearance='light')
         wire = self.encoded(image)
         reason,png = frames.document_pixels(wire,data,'changed','light')
-        for cut in ('before','capture','after','pixels','compare','invalid','intact'):
+        for cut in ('mapped','before','capture','after','stable','pixels','compare','invalid','intact'):
             with self.subTest(cut=cut), tempfile.TemporaryDirectory() as name:
                 t = Mock(revision='changed',popup_session='session')
                 t.live_targets.return_value = {'worker':1,'blank':2}
                 visit = recovery.Visit(t,'light',Path(name))
                 visit.bind_popup = Mock()
+                visit.prior = object()
+                native = Mock(bounds=(20, 20, 372, 396))
                 events, samples = [], []
+
+                def present(toolbar, prior, previous=None):
+                    self.assertIs(toolbar, t)
+                    self.assertIs(prior, visit.prior)
+                    self.assertIs(previous, native if samples else None)
+                    step('stable' if previous is not None else 'mapped')
+                    return native
 
                 def step(label):
                     events.append(label)
@@ -669,7 +694,8 @@ class DocumentObservationTests(unittest.TestCase):
                     step('pixels')
                     return reason,png
 
-                def compare(clean,observed,appearance,before,after):
+                def compare(clean,observed,appearance,before,after,*,client):
+                    self.assertEqual(client, native.bounds)
                     step('compare')
                     self.assertIs(clean,png)
                     self.assertEqual((observed,appearance),(data,'light'))
@@ -681,7 +707,8 @@ class DocumentObservationTests(unittest.TestCase):
                 visit.document_state = state
                 t.client.request.side_effect = capture
                 with patch.object(keyboard,'Display') as display, patch.object(frames,'private_screen',grab), \
-                        patch.object(frames,'document_pixels',pixels), patch.object(frames,'compare_display_pair',compare):
+                        patch.object(presentation,'present',present), patch.object(frames,'document_pixels',pixels), \
+                        patch.object(frames,'compare_display_pair',compare):
                     if cut=='intact':
                         self.assertEqual(visit.observe_document(),('popup-document-only',data,png,self.pair))
                     else:
@@ -689,7 +716,7 @@ class DocumentObservationTests(unittest.TestCase):
                             visit.observe_document()
                     display.return_value.close.assert_called_once_with()
                     display.return_value.press.assert_not_called()
-                order = ['owner','before','capture','after','owner','pixels','compare']
+                order = ['owner','mapped','before','capture','after','stable','owner','pixels','compare']
                 self.assertEqual(events,order[:order.index(cut)+1] if cut in order else order)
                 for sample in samples:
                     with self.assertRaises(ValueError):
@@ -742,6 +769,7 @@ class DocumentObservationTests(unittest.TestCase):
                 observed['frames']['initial']['physical'] = pair
                 self.assertEqual(output(observed),(observed,{'initial.png':png}))
             for pair in (None, {}, dict(self.pair,position='unverified'),dict(self.pair,after='duplicate'),
+                         {key:value for key,value in self.pair.items() if key != 'landmarks'},
                          dict(self.pair,before='unknown',position='unverified'),dict(self.pair,x=3)):
                 altered = copy.deepcopy(proof)
                 if pair is None:

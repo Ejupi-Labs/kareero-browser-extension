@@ -514,15 +514,66 @@ _ABSENT = {mask: 'absent-' + '-'.join(name for i, name in enumerate(_PATCH_NAMES
 _DISPLAY_LABELS = {'matched', 'ambiguous', *_DISPLAY_REFUSALS.values(), *_ABSENT.values()}
 
 
-def validate_display_pair(value):
-    require(type(value) is dict and set(value) == {'before', 'after', 'position'})
+def validate_display_pair(value, *, native=False):
+    fields = {'before', 'after', 'position'}
+    if native:
+        fields.add('landmarks')
+    require(type(value) is dict and set(value) == fields)
     require(all(type(value[key]) is str and value[key] in _DISPLAY_LABELS for key in ('before', 'after')))
     both = value['before'] == value['after'] == 'matched'
     positions = ('same', 'moved') if both else ('unverified',)
     require(type(value['position']) is str and value['position'] in positions)
+    if native:
+        marks = value['landmarks']
+        require(type(marks) is dict and set(marks) == {'before', 'after'})
+        for sample, pair in marks.items():
+            if value[sample] not in _ABSENT.values():
+                require(pair is None)
+                continue
+            require(type(pair) is dict and set(pair) == {'icon', 'edge'})
+            require(all(type(label) is str and label in ('present', 'absent', 'ambiguous', 'displaced')
+                        for label in pair.values()))
 
 
-def _missing_paint(image, screen, data, appearance):
+def _contains(client, bounds):
+    left, top, right, bottom = client
+    x, y, end, base = bounds
+    return left <= x < end <= right and top <= y < base <= bottom
+
+
+def _landmarks(image, data, appearance, raw, budget, client):
+    # Both pinned styles use 18px inline and 16px top padding with the
+    # 32px icon first. The second sample crosses the rounded Open corner.
+    # Neither patch includes lettering or depends on desktop colors.
+    with browser.boundary('screen-patch-geometry'):
+        scale = SCALE[appearance]
+        heading = data['boxes'][0][0]
+        button, lines = data['boxes'][2]
+        require(heading[0] >= 50*64 and 16*64 <= heading[1] < heading[3] <= 48*64
+                and button[0] == 18*64 and button[1] >= 52*64)
+        top = button[1]/64
+        require(all(line[0] >= 30*64 or line[1] >= button[1]+12*64 for line in lines))
+        regions = {'icon': (18, 16, 50, 48), 'edge': (14, top-4, 30, top+12)}
+        labels, origins = {}, {}
+        for name, region in regions.items():
+            box = tuple(round(n*scale) for n in region)
+            require(_contains((0, 0, *image.size), box))
+            with image.crop(box) as patch:
+                require(any(high-low >= 72 for low, high in patch.getextrema()))
+                matches, budget = _patch_matches(patch, raw, 1920, budget)
+            if len(matches) != 1:
+                labels[name] = 'ambiguous' if matches else 'absent'
+                continue
+            x, y = matches[0][0]-box[0], matches[0][1]-box[1]
+            origins[name] = (x, y)
+            labels[name] = 'present' if _contains(client, (x, y, x+image.width, y+image.height)) else 'displaced'
+        # If both placements fit but disagree, neither is a common origin.
+        if len(set(origins.values())) > 1 and 'displaced' not in labels.values():
+            labels = dict.fromkeys(regions, 'displaced')
+        return labels
+
+
+def _missing_paint(image, screen, data, appearance, client):
     raw = screen.tobytes()
     origins = []
     budget = 4096
@@ -532,45 +583,56 @@ def _missing_paint(image, screen, data, appearance):
     require(len(origins) == 3)
     absent = sum(1 << i for i, found in enumerate(origins) if not found)
     if absent:
-        return _ABSENT[absent]
+        marks = _landmarks(image, data, appearance, raw, budget, client) if client is not None else None
+        return _ABSENT[absent], None, marks
     if any(len(found) != 1 for found in origins):
-        return 'ambiguous'
+        return 'ambiguous', None, None
     x, y = origins[0][0]
     if not (origins[0] == origins[1] == origins[2] and 0 <= x <= screen.width-image.width
             and 0 <= y <= screen.height-image.height):
-        return 'displaced'
+        return 'displaced', None, None
     # Agreement on these three patches alone can never establish a match.
-    return 'obscured'
+    return 'obscured', None, None
 
 
-def _display_sample(image, screen, data, appearance):
+def _display_sample(image, screen, data, appearance, client):
     check(isinstance(screen, Image.Image) and screen.mode == 'RGB' and screen.size == (1920, 1350),
           'screen-dimensions')
     try:
         bounds = foreground(image, screen)
+        if client is not None:
+            check(_contains(client, bounds), 'screen-outside-client')
         clear_center(bounds)
     except browser.BrowserFailure as failure:
         reason = str(failure)
-        if reason == 'screen-no-row':
-            return _missing_paint(image, screen, data, appearance), None
-        if reason not in _DISPLAY_REFUSALS:
+        if reason in _DISPLAY_REFUSALS:
+            return _DISPLAY_REFUSALS[reason], None, None
+        if reason != 'screen-no-row':
             raise
-        return _DISPLAY_REFUSALS[reason], None
-    return 'matched', bounds
+    else:
+        return 'matched', bounds, None
+    # Release the full-search traceback before taking the one RGB copy
+    # shared by all five bounded searches on this same sample.
+    return _missing_paint(image, screen, data, appearance, client)
 
 
-def compare_display_pair(png, data, appearance, before, after):
+def compare_display_pair(png, data, appearance, before, after, *, client=None):
     require(before is not after)
+    if client is not None:
+        check(type(client) is tuple and len(client) == 4 and all(type(n) is int for n in client)
+              and _contains((0, 0, 1920, 1350), client), 'screen-patch-geometry')
     with Image.open(BytesIO(png)) as image:
         require(image.format == 'PNG' and image.mode == 'RGB')
         scale = SCALE[appearance]
         capture_size(image.size, data['size'], scale)
         check(image.height == document_extent(data, scale)[0], 'popup-capture-edge')
-        first, start = _display_sample(image, before, data, appearance)
-        second, end = _display_sample(image, after, data, appearance)
+        first, start, first_marks = _display_sample(image, before, data, appearance, client)
+        second, end, second_marks = _display_sample(image, after, data, appearance, client)
     position = 'unverified'
     if start is not None and end is not None:
         position = 'same' if start == end else 'moved'
     result = {'before': first, 'after': second, 'position': position}
-    validate_display_pair(result)
+    if client is not None:
+        result['landmarks'] = {'before': first_marks, 'after': second_marks}
+    validate_display_pair(result, native=client is not None)
     return result

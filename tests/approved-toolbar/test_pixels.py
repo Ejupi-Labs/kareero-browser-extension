@@ -204,11 +204,70 @@ class PatchTests(unittest.TestCase):
         screen.paste(self.action, point)
         return screen
 
-    def compare(self, before, after):
+    def compare(self, before, after, **options):
         encoded = io.BytesIO()
         self.action.save(encoded, 'PNG')
         with patch.object(frames, 'private_screen', side_effect=AssertionError):
-            return frames.compare_display_pair(encoded.getvalue(), self.data, 'dark', before, after)
+            return frames.compare_display_pair(encoded.getvalue(), self.data, 'dark', before, after, **options)
+
+    def test_native_client_must_contain_the_entire_matched_action(self):
+        with self.display() as before, self.display() as after:
+            pair = self.compare(before, after, client=(20, 30, 548, 599))
+            self.assertEqual(pair, dict(before='matched', after='matched', position='same',
+                                        landmarks=dict(before=None, after=None)))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-outside-client$'):
+                self.compare(before, after, client=(21, 30, 548, 599))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-geometry$'):
+                self.compare(before, after, client=(True, 30, 548, 599))
+            with self.assertRaises(browser.BrowserFailure):
+                frames.validate_display_pair(dict(pair, landmarks=dict(before={}, after=None)), native=True)
+
+    def test_missing_text_only_uses_landmarks_to_explain_the_refusal(self):
+        client = (20, 30, 548, 599)
+        self.action.paste('white', self.patches[0])
+        self.data['boxes'][0] = [[60*64, 20*64, 260*64, 44*64], [[60*64, 24*64, 196*64, 40*64]]]
+        self.action.putpixel((105, 42), (1, 2, 3))
+        icon = (27, 24, 75, 72)
+        self.action.paste('red', (33, 30, 68, 61))
+        self.action.paste('blue', (27, 120, 45, 138))
+        with self.display() as before, self.display() as after:
+            for screen in (before, after):
+                screen.putpixel((30, 470), (0, 0, 1))
+                screen.putpixel((125, 72), (0, 0, 0))
+            after.putpixel((53, 60), (255, 0, 1))
+            pair = self.compare(before, after, client=client)
+            self.assertEqual(pair, dict(before='absent-heading', after='absent-heading', position='unverified',
+                                        landmarks=dict(before=dict(icon='present', edge='present'),
+                                                       after=dict(icon='absent', edge='present'))))
+            with self.action.crop(icon) as sample:
+                before.paste(sample, (810, 160))
+                after.paste(sample, (810, 160))
+            changed = self.compare(before, after, client=client)
+            self.assertEqual(changed['landmarks'], dict(before=dict(icon='ambiguous', edge='present'),
+                                                        after=dict(icon='displaced', edge='present')))
+            conflict = self.compare(before, after, client=(20, 30, 1400, 900))
+            self.assertEqual(conflict['landmarks']['after'], dict(icon='displaced', edge='displaced'))
+            for bad in (None, {}, dict(icon='present', edge='matched'), dict(icon='present', edge='absent', x=0)):
+                with self.assertRaises(browser.BrowserFailure):
+                    frames.validate_display_pair(dict(pair, landmarks=dict(before=bad, after=bad)), native=True)
+
+    def test_light_landmarks_share_the_search_limit_and_require_contrast(self):
+        raw = initial()
+        raw.update(scale=1, dark=False, size=[352, 380])
+        raw['viewport']['height'] = 380
+        data = frames.inspect(raw, 'original', 'light', 'initial', '', diagnostic=True)
+        data['boxes'][0] = [[60*64, 20*64, 260*64, 44*64], [[60*64, 24*64, 196*64, 40*64]]]
+        with Image.new('RGB', (352, 380), 'white') as image:
+            image.paste('green', (21, 20, 45, 41))
+            image.paste('red', (18, 80, 30, 92))
+            client = (0, 0, 352, 380)
+            self.assertEqual(frames._landmarks(image, data, 'light', b'', 2, client),
+                             dict(icon='absent', edge='absent'))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-limit$'):
+                frames._landmarks(image, data, 'light', b'', 1, client)
+            image.paste('white', (18, 80, 30, 92))
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-patch-geometry$'):
+                frames._landmarks(image, data, 'light', b'', 2, client)
 
     def test_exact_display_pair_requires_two_unique_pointer_clear_positions(self):
         with self.display() as before, self.display() as after:

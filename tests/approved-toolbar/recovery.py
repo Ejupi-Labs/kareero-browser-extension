@@ -12,6 +12,7 @@ from browser import boundary, require
 import frames
 from frames import OPEN, STOP
 import keyboard
+import presentation
 
 STAGES = ('browser-ready', 'initial', 'checking', 'dismissed', 'reopened', 'confirmed', 'ended', 'retired')
 HELD = {'entered','hello'}
@@ -96,6 +97,8 @@ class Visit:
 
     def bind_popup(self, label, *, document=False):
         self.inventory(False)
+        if document:
+            self.prior = presentation.baseline(self.t)
         self.t.open()
         self.t.first_diagnostic = False
         self.await_state(label)
@@ -174,6 +177,7 @@ class Visit:
                 self.bind_popup('initial', document=True)
             data, initial = self.document_state()
             with boundary('popup-screen'), ExitStack() as samples:
+                native = presentation.present(self.t, self.prior)
                 before = samples.enter_context(closing(frames.private_screen()))
                 require(before.mode == 'RGB')
                 with boundary('popup-view-capture'):
@@ -181,6 +185,7 @@ class Visit:
                         {'format':'png','fromSurface':True,'captureBeyondViewport':False},session=self.t.popup_session)
                 after = samples.enter_context(closing(frames.private_screen()))
                 require(after.mode == 'RGB')
+                presentation.present(self.t, self.prior, native)
                 with boundary('popup-view-capture'):
                     scale = frames.SCALE[self.appearance]
                     encoded = reply['data']
@@ -195,8 +200,9 @@ class Visit:
                 with boundary('screenshot'):
                     reason, png = frames.document_pixels(raw, data, self.revision, self.appearance)
                     require(0 < len(png) <= browser.PNG_LIMIT)
-                physical = frames.compare_display_pair(png, data, self.appearance, before, after)
-                frames.validate_display_pair(physical)
+                physical = frames.compare_display_pair(png, data, self.appearance, before, after,
+                                                       client=native.bounds)
+                frames.validate_display_pair(physical, native=True)
             return reason, data, png, physical
         finally:
             self.display.close()
@@ -479,7 +485,7 @@ def validate_document(report, appearance, revision):
     require(type(report['frames']) is dict and set(report['frames']) == {'initial'})
     record = report['frames']['initial']
     require(type(record) is dict and set(record) == {'display','hash','physical'})
-    frames.validate_display_pair(record['physical'])
+    frames.validate_display_pair(record['physical'], native=True)
     digest = record['hash']
     require(type(digest) is str and len(digest) == 64 and all(n in '0123456789abcdef' for n in digest))
     data = record['display']
