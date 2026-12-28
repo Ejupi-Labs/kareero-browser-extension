@@ -386,6 +386,8 @@ test('only the full Companion separates approved page access from the tab action
   assert.match(block(sharedFocus), /outline:\s*3px solid var\(--focus\);\s*outline-offset:\s*2px;/);
   assert.ok(css.indexOf(fullFocus) > css.indexOf(sharedFocus));
   assert.match(block(fullFocus), /^\s*outline-width:\s*4px;\s*$/);
+  const fullStatus = '.full-companion #status:not(:empty)';
+  assert.match(block(fullStatus), /^\s*margin-top:\s*\.8rem;\s*line-height:\s*1\.6;\s*$/);
   const forced = css.match(/@media \(forced-colors: active\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g);
   assert.ok(forced?.some(rule => /\.site-session button:focus-visible\s*\{\s*outline-color:\s*Highlight;/.test(rule)));
   for (const [, selector, declarations] of rules) {
