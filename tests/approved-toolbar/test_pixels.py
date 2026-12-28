@@ -301,6 +301,17 @@ class PatchTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserFailure):
                 frames.validate_display_pair(dict(pair, landmarks=dict(before={}, after=None)), native=True)
 
+    def test_detached_retires_even_an_unusable_memory_backed_sample(self):
+        encoded = io.BytesIO()
+        with Image.new('RGB', (2, 2)) as source:
+            source.save(encoded, 'PNG')
+        sample = Image.new('RGB', (2, 2))
+        with patch.object(frames, 'private_screen', return_value=sample):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-dimensions$'):
+                frames.detached(encoded.getvalue(), (0, 0, 2, 2), Mock())
+        with self.assertRaises(ValueError):
+            sample.getpixel((0, 0))
+
     def test_only_exact_coincident_samples_allow_detached_readback(self):
         encoded = io.BytesIO()
         self.action.save(encoded, 'PNG')
@@ -318,9 +329,11 @@ class PatchTests(unittest.TestCase):
             with self.display((30, 30)) as shifted, self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
                 frames.keyboard_pair(png, self.data, 'dark', before, shifted, client=native.bounds,
                                      visibility=(native.require_clear, native.require_clear))
-        with patch.object(frames, 'private_screen', side_effect=self.display):
+        with patch.object(frames, 'private_screen', return_value=self.display()) as grab:
             frames.detached(png, bounds, native)
             native.require_clear.assert_called_with(expected)
+            with self.assertRaises(ValueError):
+                grab.return_value.getpixel((0, 0))
         with patch.object(frames, 'private_screen', return_value=self.display((21, 30))) as grab:
             with self.assertRaisesRegex(browser.BrowserFailure, '^screen-unverified$'):
                 frames.detached(png, bounds, native)

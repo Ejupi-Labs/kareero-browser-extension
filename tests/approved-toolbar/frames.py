@@ -1,5 +1,6 @@
 """Read the actual foreground Companion controls. Only closed evidence leaves the display."""
 from io import BytesIO
+from contextlib import closing
 from collections import Counter
 import math
 from pathlib import Path
@@ -672,7 +673,7 @@ def keyboard_pair(png, data, appearance, before, after, *, client, visibility):
 
 def detached(png, bounds, native):
     # Escape must still address this same foreground even without a popup session.
-    with Image.open(BytesIO(png)) as image, private_screen() as screen:
+    with Image.open(BytesIO(png)) as image, closing(private_screen()) as screen:
         require(image.format == 'PNG' and image.mode == 'RGB')
         check(screen.mode == 'RGB' and screen.size == (1920, 1350), 'screen-dimensions')
         actual = foreground(image, screen)
