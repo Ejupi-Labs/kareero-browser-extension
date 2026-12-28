@@ -165,12 +165,19 @@ class Native:
                                           'INVALID', 'UNKNOWN', 'ALERT', 'FRAME', 'WINDOW')
                          if observed == getattr(roles, name, None)), 'OTHER')
             flags = bus.accessible(item, 'GetState', '(au)', reason='state-read')
-            guard(prefix, len(flags) == 2 and role not in ('INVALID', 'UNKNOWN', 'ALERT'), 'state')
+            context = 'menu' if bubble else 'toolbar' if toolbar else 'root' if len(path) == 1 else 'other'
+            reason = 'state-' + context + '-'
+            guard(prefix, type(flags) is list and len(flags) == 2 and
+                  all(type(word) is int and 0 <= word < 2**32 for word in flags), reason + 'malformed')
 
             def has(flag):
                 return bool(flags[int(flag) // 32] & (1 << (int(flag) % 32)))
 
-            guard(prefix, not has(state.DEFUNCT), 'state')
+            guard(prefix, not has(state.DEFUNCT), reason + 'defunct')
+            if role in ('INVALID', 'UNKNOWN', 'ALERT'):
+                visibility = ('visible' if has(state.SHOWING) and has(state.VISIBLE)
+                              else 'hidden-focus' if has(state.FOCUSED) else 'hidden')
+                guard(prefix, False, reason + role.lower() + '-' + visibility)
             if item in seen:
                 guard(prefix, role == 'DIALOG' and item in dialogs and seen[item] == (role, flags)
                       and not bubble and len(parents[item]) == 1 and path[-1] not in parents[item], 'repeat')

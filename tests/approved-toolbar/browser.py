@@ -96,7 +96,11 @@ FAILURE_STAGES = (*FIXTURE_TARGET_FAILURES, 'fixture-target-command', 'fixture-t
 NATIVE_ROLES = ('PUSH_BUTTON', 'MENU_ITEM', 'PUSH_BUTTON_MENU', 'TOGGLE_BUTTON', 'ENTRY', 'TEXT',
                 'COMBO_BOX', 'PAGE_TAB', 'RADIO_BUTTON', 'DOCUMENT_WEB', 'TOOL_BAR', 'MENU', 'DIALOG',
                 'FRAME', 'WINDOW', 'OTHER')
-NATIVE_REASONS = ('bus', 'deadline', 'window', 'tree', 'state', 'hidden', 'repeat', 'dialog',
+NATIVE_STATE_FAILURES = tuple(
+    f'state-{context}-{reason}' for context in ('root', 'toolbar', 'menu', 'other')
+    for reason in ('malformed', 'defunct', *(f'{role}-{visibility}'
+        for role in ('invalid', 'unknown', 'alert') for visibility in ('visible', 'hidden', 'hidden-focus'))))
+NATIVE_REASONS = ('bus', 'deadline', 'window', 'tree', 'state', *NATIVE_STATE_FAILURES, 'hidden', 'repeat', 'dialog',
                   'document-count', 'title', 'uri', 'extent', 'focus-count', 'menu-identity',
                   'title-read', 'uri-read', 'extent-read', 'state-read',
                   'action-identity', 'revisited', 'exhausted', 'changed',

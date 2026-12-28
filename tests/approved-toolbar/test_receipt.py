@@ -559,7 +559,7 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 ('title-read', 'initial-title-read'), ('uri-read', 'initial-uri-read'),
                 ('box', 'initial-extent'), ('name', 'initial-focus-document-web'),
                 ('bus', 'initial-bus'), ('window', 'initial-window'), ('missing', 'initial-document-count'),
-                ('dialog', 'initial-dialog'), ('hidden', 'initial-hidden'), ('dead', 'initial-state'),
+                ('dialog', 'initial-dialog'), ('hidden', 'initial-hidden'), ('dead', 'initial-state-root-defunct'),
                 ('repeated', 'initial-repeat'), ('foreign', 'initial-tree'), ('both', 'initial-focus-count'),
                 ('unknown', 'traverse-focus-other'), ('still', 'traverse-focus-document-web')):
             reader = object.__new__(native.Native)
@@ -615,6 +615,52 @@ const exact = JSON.parse(require('fs').readFileSync(0, 'utf8'));
                 self.assertLess(len(marker), 64)
                 with patch.object(review, 'read', return_value=(marker + '\n').encode()):
                     self.assertEqual(review.failure_boundary(Path('.'), ValueError()), marker)
+
+    def test_refused_native_states_stop_before_any_node_details_or_key(self):
+        roles = IntEnum('Role', 'INVALID UNKNOWN ALERT FRAME TOOL_BAR DIALOG PUSH_BUTTON')
+        states = IntEnum('State', dict(SHOWING=1, VISIBLE=2, FOCUSED=3, DEFUNCT=35))
+        app, parent, node = [('app', part) for part in ('root', 'parent', 'node')]
+        samples = [(roles.PUSH_BUTTON, flags, 'malformed') for flags in (
+            None, (6, 0), [], [6], [6, 0, 0], [False, 0], [6, -1], [6, 2**32], [6, 'private'])]
+        samples.append((roles.UNKNOWN, [6, 8], 'defunct'))
+        for role in (roles.INVALID, roles.UNKNOWN, roles.ALERT):
+            for word, visibility in ((6, 'visible'), (14, 'visible'), (0, 'hidden'), (2, 'hidden'), (4, 'hidden'),
+                                     (8, 'hidden-focus'), (10, 'hidden-focus'), (12, 'hidden-focus')):
+                samples.append((role, [word, 0], role.name.lower() + '-' + visibility))
+        for context, ancestor in (('root', None), ('toolbar', roles.TOOL_BAR),
+                                  ('menu', roles.DIALOG), ('other', roles.FRAME)):
+            for role, flags, reason in samples:
+                reader = object.__new__(native.Native)
+                reader.atspi = Mock(Role=roles, StateType=states)
+                reader.app, reader.toolbar, reader.session, reader.bus = app, Mock(), Mock(), Mock()
+                reader.toolbar.client.deadline = 100
+                reader.owners = Mock()
+                reader.bus.children.side_effect = lambda item, *args, **kw: (
+                    [parent] if item == app and ancestor else [node])
+
+                def accessible(item, method, *args, **kw):
+                    if item == node:
+                        return {'GetRole': role, 'GetState': flags}[method]
+                    return {'GetRole': ancestor, 'GetState': [6, 0], 'Get': native.MENU}[method]
+
+                reader.bus.accessible.side_effect = accessible
+                phase = {'root': 'initial', 'menu': 'menu'}.get(context, 'traverse')
+                marker = f'native-{phase}-state-{context}-{reason}'
+                with (self.subTest(marker=marker, flags=flags), patch.object(native, 'Native', return_value=reader),
+                      patch.object(browser, 'focused_window', return_value=1),
+                      patch.object(native, 'press') as press, self.assertRaises(browser.BrowserFailure) as refusal):
+                    if phase == 'initial':
+                        native.invoke(reader.toolbar, Mock())
+                    else:
+                        reader.read(menu=phase == 'menu')
+                self.assertEqual(str(refusal.exception), marker)
+                self.assertIn(marker, browser.FAILURE_STAGES)
+                self.assertIn(marker, review.CHECKPOINTS)
+                self.assertLess(len(marker), 64)
+                self.assertEqual([call.args[1] for call in reader.bus.accessible.call_args_list
+                                  if call.args[0] == node], ['GetRole', 'GetState'])
+                self.assertNotIn(node, [call.args[0] for call in reader.bus.children.call_args_list])
+                press.assert_not_called()
 
     def test_no_native_input_after_competing_or_exhausted_sample(self):
         toolbar = Mock()
