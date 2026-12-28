@@ -111,11 +111,71 @@ class EvidenceTests(unittest.TestCase):
         original = screen.getpixel(point)
         covered.putpixel(point, tuple(255 - channel for channel in original))
         self.assertNotEqual(covered.getpixel(point), original)
-        with self.assertRaises(browser.BrowserFailure):
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-missing$'):
             frames.foreground(popup,covered)
         screen.paste(popup,(450,70))
-        with self.assertRaises(browser.BrowserFailure):
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-duplicate$'):
             frames.foreground(popup,screen)
+
+    def test_only_a_complete_unique_match_clear_of_center_at_either_scale(self):
+        for width, height in ((352, 320), (528, 480)):
+            popup = Image.new('RGB', (width, height), 'white')
+            draw = ImageDraw.Draw(popup)
+            for x in range(32):
+                draw.line((x+15,20,x+15,75), fill=(x,30,50))
+            screen = Image.new('RGB', (width+64, height+64), 'black')
+            screen.paste(popup, (20, 30))
+            self.assertEqual(frames.foreground(popup, screen), (20, 30, width+20, height+30))
+            frames.clear_center((961, 400, 961+width, 400+height))
+            frames.clear_center((960-width, 400, 960, 400+height))
+            for left, top in ((960, 675), (960-width+1, 675-height+1), (840, 420)):
+                with self.assertRaisesRegex(browser.BrowserFailure, '^screen-pointer$'):
+                    frames.clear_center((left, top, left+width, top+height))
+
+    def test_moved_pointer_stops_before_a_physical_edge(self):
+        display = object.__new__(keyboard.Display)
+        display.x, display.test, display.display = Mock(), Mock(), 123
+        display.x.XKeysymToKeycode.return_value = 36
+        def pointer(_display, _root, _parent, _child, x, y, *_unused):
+            x._obj.value = 961
+            y._obj.value = 675
+            return 1
+        display.x.XQueryPointer.side_effect = pointer
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-pointer$'):
+            display.press('Enter', float('inf'))
+        display.test.XTestFakeKeyEvent.assert_not_called()
+
+    def test_preflight_has_no_capture_fallback(self):
+        with patch.object(frames.Image.core, 'HAVE_XCB', False, create=True):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^screen-xcb$'):
+                frames.preflight()
+        for size, reason in ((None, 'screen-capture'), ((1920, 1300), 'screen-dimensions'),
+                             ((1920, 1350), None)):
+            screen = Mock(size=size, mode='RGB')
+            screen.__enter__ = Mock(return_value=screen)
+            screen.__exit__ = Mock(return_value=False)
+            grab = Mock(return_value=screen, side_effect=OSError if size is None else None)
+            with patch.object(frames, 'screen_reader', return_value=grab):
+                if reason:
+                    with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'):
+                        frames.preflight()
+                else:
+                    frames.preflight()
+                    screen.load.assert_called_once_with()
+                grab.assert_called_once_with(xdisplay=':87')
+
+    def test_exhausted_search_never_authorizes_input(self):
+        popup = Image.new('RGB', (180, 80), 'white')
+        draw = ImageDraw.Draw(popup)
+        for x in range(32):
+            draw.line((x+15,0,x+15,79), fill=(x,30,50))
+        screen = Image.new('RGB', (180, 200), 'white')
+        for top in (0, 80, 160):
+            screen.paste(popup, (0, top))
+        # Both sample rows match repeatedly but the middle differs.
+        draw.line((0, 40, 179, 40), fill='white')
+        with self.assertRaisesRegex(browser.BrowserFailure, '^screen-search-limit$'):
+            frames.foreground(popup, screen)
 
     def test_ambiguous_flat_or_missing_view_cannot_authorize_input(self):
         image = Image.new('RGB',(352,320),'white')
@@ -131,13 +191,19 @@ class EvidenceTests(unittest.TestCase):
     def test_report_refuses_another_identity_or_covered_control(self):
         data = display('reopened')
         rows,_ = frames.expected('changed','reopened')
-        raw = {'ready':True,'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],
+        raw = {'ready':True,'focused':True,'fits':True,'hover':False,
+               'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],
                'controls':data['controls'],'ring':'rgb(21, 78, 117)',
                'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)']
                            for row,box in zip(rows,data['boxes'])]}
         frames.inspect(raw,'changed','light','reopened',STOP)
-        for change in ({'ready':False},{'scale':1.5},{'dark':True},{'active':OPEN},{'ring':''}):
-            with self.assertRaises(browser.BrowserFailure):
+        frames.inspect({**raw,'scale':1.5,'dark':True,'ring':'rgb(137, 200, 242)'},
+                       'changed','dark','reopened',STOP)
+        for change, reason in (({'ready':False}, 'popup-content'), ({'scale':1.5}, 'popup-scale'),
+                               ({'dark':True}, 'popup-theme'), ({'active':OPEN}, 'popup-focus'),
+                               ({'ring':''}, 'popup-focus'), ({'focused':False}, 'popup-focus'),
+                               ({'hover':True}, 'popup-hover'), ({'fits':False}, 'popup-geometry')):
+            with self.assertRaisesRegex(browser.BrowserFailure, '^'+reason+'$'), browser.boundary('popup-content'):
                 frames.inspect({**raw,**change},'changed','light','reopened',STOP)
         for field,value in ((2,'different'),(5,False)):
             changed = copy.deepcopy(raw)

@@ -2,6 +2,7 @@
 from io import BytesIO
 from collections import Counter
 import math
+from pathlib import Path
 import struct
 from PIL import Image, ImageChops
 
@@ -42,18 +43,20 @@ READ = r"""(() => {
   });
   const a = d.activeElement, s = getComputedStyle(a);
   const active = a===d.body ? '' : controls.includes(a) ? a.id : 'other';
-  const ready = window===top && d.hasFocus() && d.visibilityState==='visible' && getSelection().isCollapsed &&
+  const focused = d.hasFocus() && d.visibilityState==='visible' && getSelection().isCollapsed;
+  const fits = root.scrollWidth===innerWidth && root.scrollHeight===innerHeight && !scrollX && !scrollY &&
+    surface.clientWidth===352 && getComputedStyle(root).fontSize==='15px';
+  const hover = controls.some(el=>el.matches(':hover'));
+  const ready = window===top && focused && fits &&
     location.href===chrome.runtime.getURL('browser-session.html') &&
     chrome.extension.getViews({type:'popup'}).length===1 && chrome.extension.getViews({type:'popup'})[0]===window &&
     d.title==='Kareero Companion' && d.querySelectorAll('main').length===1 &&
-    root.scrollWidth===innerWidth && root.scrollHeight===innerHeight && !scrollX && !scrollY &&
-    surface.clientWidth===352 && getComputedStyle(root).fontSize==='15px' &&
     d.querySelector('#status').getAttribute('role')==='status' &&
     d.querySelector('img').complete && d.querySelector('img').naturalWidth===32 && clear &&
     !d.querySelector('iframe,input,textarea,select,dialog,a,[contenteditable]') &&
     d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
       nodes.map(el=>el.textContent).filter(Boolean).join('\n');
-  return {ready,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+  return {ready,focused,fits,hover,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
     size:[innerWidth,innerHeight],measured,ring:a.matches(':focus-visible') && s.outlineStyle==='solid' &&
       s.outlineWidth==='3px' && s.outlineOffset==='2px' ? s.outlineColor : '',
     controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
@@ -125,16 +128,33 @@ def layout(data, revision, appearance, label, owner):
 
 def inspect(raw, revision, appearance, label, owner):
     rows, busy = expected(revision, label)
-    require(raw['ready'] is True and raw['dark'] is (appearance == 'dark') and raw['scale'] == SCALE[appearance])
+    with browser.boundary('popup-theme'):
+        require(raw['dark'] is (appearance == 'dark'))
+    with browser.boundary('popup-scale'):
+        require(type(raw['scale']) in (int,float) and raw['scale'] == SCALE[appearance])
+    with browser.boundary('popup-focus'):
+        require(raw['focused'] is True and raw['active'] == owner and owner in ('', *CONTROLS))
+    with browser.boundary('popup-hover'):
+        require(raw['hover'] is False)
+    with browser.boundary('popup-geometry'):
+        require(raw['fits'] is True)
+    require(raw['ready'] is True)
     require(type(raw['epoch']) in (int,float) and math.isfinite(raw['epoch']) and raw['epoch'] > 0)
     require([tuple(row[:3]) for row in raw['measured']] == rows)
     ring = 'rgb(137, 200, 242)' if appearance == 'dark' else 'rgb(21, 78, 117)'
-    require(not owner or raw['ring'] == ring)
-    require(all(row[5] is True for row in raw['measured']))
+    with browser.boundary('popup-focus'):
+        require(not owner or raw['ring'] == ring)
+    with browser.boundary('popup-hit'):
+        require(all(row[5] is True for row in raw['measured']))
+    require(raw['controls'] == controls(busy))
+    with browser.boundary('popup-contrast'):
+        ratios = [contrast(row[6],row[7]) for row in raw['measured']]
+        require(all(450 <= ratio <= 2100 for ratio in ratios))
     result = {'size': raw['size'], 'boxes': [row[3:5] for row in raw['measured']],
-              'contrast': [contrast(row[6],row[7]) for row in raw['measured']],
+              'contrast': ratios,
               'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner)}
-    layout(result, revision, appearance, label, owner)
+    with browser.boundary('popup-geometry'):
+        layout(result, revision, appearance, label, owner)
     return result
 
 
@@ -171,19 +191,22 @@ def foreground(image, screen):
     counts = Counter(rows)
     candidates = [(counts[line], -len(set(line)), line) for line in counts]
     candidates = [item for item in candidates if item[1] < -6]
-    require(candidates)
+    with browser.boundary('screen-missing'):
+        require(candidates)
     sample = min(candidates)[2]
     first = rows.index(sample)
     last = len(rows)-1-rows[::-1].index(sample)
     # Test the ends of the repeated pattern before doing any full image comparisons.
     probes = sorted({0, max(0,first-1), last, min(last+1,len(rows)-1), len(rows)-1})
     raw = screen.tobytes()
-    offset = checks = matches = 0
+    offset = checks = 0
+    match = None
     for _ in range(4096):
         at = raw.find(sample, offset)
         if at < 0:
-            require(matches == 1)
-            return
+            with browser.boundary('screen-missing'):
+                require(match is not None)
+            return match
         offset = at+1
         if at % 3:
             continue
@@ -194,19 +217,55 @@ def foreground(image, screen):
         if not all(raw.startswith(rows[i], ((y+i)*screen.width+x)*3) for i in probes):
             continue
         checks += 1
-        require(checks <= 32)
+        with browser.boundary('screen-search-limit'):
+            require(checks <= 32)
         area = screen.crop((x,y,x+interior.width,y+interior.height))
         if not ImageChops.difference(interior, area).getbbox():
-            matches += 1
-            require(matches == 1 and x >= border and y >= border and
-                    x+interior.width+border <= screen.width and y+interior.height+border <= screen.height)
-    require(False)
+            with browser.boundary('screen-duplicate'):
+                require(match is None)
+            with browser.boundary('screen-dimensions'):
+                require(x >= border and y >= border and x+interior.width+border <= screen.width
+                        and y+interior.height+border <= screen.height)
+            match = (x-border, y-border, x+interior.width+border, y+interior.height+border)
+    raise browser.BrowserFailure('screen-search-limit')
+
+
+def screen_reader():
+    with browser.boundary('screen-xcb'):
+        from PIL import ImageGrab
+        system = Path('/usr/lib/python3/dist-packages/PIL')
+        require(all(Path(module.__file__).resolve(strict=True).parent == system
+                    for module in (Image, Image.core, ImageGrab)))
+        require(getattr(Image.core, 'HAVE_XCB', False) and callable(getattr(Image.core, 'grabscreen_x11', None)))
+        return ImageGrab.grab
+
+
+def private_screen():
+    grab = screen_reader()
+    with browser.boundary('screen-capture'):
+        screen = grab(xdisplay=':87')
+        try:
+            with browser.boundary('screen-dimensions'):
+                require(screen.size == (1920,1350))
+            screen.load()
+            return screen
+        except Exception:
+            screen.close()
+            raise
+
+
+def preflight():
+    with private_screen() as screen, browser.boundary('screen-capture'):
+        require(screen.mode == 'RGB')
+
+
+def clear_center(bounds):
+    left, top, right, bottom = bounds
+    with browser.boundary('screen-pointer'):
+        require(not (left <= 960 < right and top <= 675 < bottom))
 
 
 def observe_screen(png):
     # Only an in-memory comparison inside the isolated display. No desktop output.
-    from PIL import ImageGrab
-    require(getattr(Image.core, 'HAVE_XCB', False) and callable(getattr(Image.core, 'grabscreen_x11', None)))
-    with Image.open(BytesIO(png)) as image, ImageGrab.grab(xdisplay=':87') as screen:
-        require(screen.size == (1920,1350))
-        foreground(image.convert('RGB'), screen.convert('RGB'))
+    with Image.open(BytesIO(png)) as image, private_screen() as screen:
+        clear_center(foreground(image.convert('RGB'), screen.convert('RGB')))

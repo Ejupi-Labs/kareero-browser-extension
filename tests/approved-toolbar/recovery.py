@@ -264,8 +264,17 @@ def run(appearance,revision,folder):
     browser.namespace_probe()
     browser.namespace_probe(combined=True)
     targets = browser.Targets('full')
+    deadline = time.monotonic()+85
+    with boundary('popup-preflight'):
+        frames.preflight()
+        display = keyboard.Display()
+        try:
+            display.verify([], False)
+        finally:
+            display.close()
     with boundary('startup'):
-        pid,client = browser.launch(environment,targets,time.monotonic()+85,appearance)
+        require(time.monotonic() < deadline)
+        pid,client = browser.launch(environment,targets,deadline,appearance)
     failure = None
     try:
         with boundary('browser-version'):

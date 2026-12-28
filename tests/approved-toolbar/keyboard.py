@@ -76,9 +76,11 @@ class Display:
     def verify(self, codes, shift):
         bits = c.create_string_buffer(32)
         values = [c.c_ulong() for _ in range(2)] + [c.c_int() for _ in range(5)]
-        require(self.x.XQueryKeymap(self.display,bits) and
-                self.x.XQueryPointer(self.display, self.x.XDefaultRootWindow(self.display),
-                                     *(c.byref(item) for item in values)))
+        require(self.x.XQueryKeymap(self.display,bits))
+        with browser.boundary('screen-pointer'):
+            require(self.x.XQueryPointer(self.display, self.x.XDefaultRootWindow(self.display),
+                                         *(c.byref(item) for item in values)))
+            require((values[2].value, values[3].value) == (960, 675))
         require(int.from_bytes(bits.raw,'little') == sum(1 << key for key in codes)
                 and values[-1].value == int(shift))
 

@@ -37,6 +37,9 @@ FAILURE_STAGES = ('native-owner', 'native-key', 'native-entry', 'native-live', '
                   'popup-binding', 'popup-identity', 'popup-edges', 'popup-focus', 'popup-content',
                   'popup-visual', 'popup-dismissal', 'popup-recovery', 'popup-ended', 'popup-owner',
                   'popup-preflight', 'popup-deadline', 'popup-grant', 'popup-frame', 'popup-screen',
+                  'popup-theme', 'popup-scale', 'popup-geometry', 'popup-hover', 'popup-hit', 'popup-contrast',
+                  'screen-xcb', 'screen-capture', 'screen-dimensions', 'screen-pointer',
+                  'screen-missing', 'screen-duplicate', 'screen-search-limit',
                   'admission', 'startup', 'sandbox', 'exact-worker', 'action-target',
                   'focus', 'screenshot', 'protocol', 'browser-retirement',
                   'resource-browser', 'resource-helper', 'resource-packs', 'resource-locale',
@@ -878,6 +881,7 @@ def launch(environment, targets, deadline, appearance):
                  '--disable-component-update', '--disable-sync', '--disable-default-apps',
                  '--disable-component-extensions-with-background-pages',
                  '--force-renderer-accessibility', '--lang=en-US', '--window-size=960,800',
+                 '--window-position=240,24' if appearance == 'dark' else '--window-position=840,24',
                  *(('--force-device-scale-factor=1.5', '--force-dark-mode') if appearance == 'dark'
                    else ('--force-device-scale-factor=1',)), 'about:blank')
         with boundary('pipe-setup'):
