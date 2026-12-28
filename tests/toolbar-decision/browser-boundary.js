@@ -65,13 +65,16 @@
     const page = frame.contentDocument;
     requireCondition(!!page?.body && page.URL === 'about:blank');
     const header = page.createElement('header');
-    header.className = 'posting-headline';
+    header.className = 'posting-header';
+    const headline = page.createElement('div');
+    headline.className = 'posting-headline';
     const heading = page.createElement('h1');
     heading.textContent = fixture.title;
     const link = page.createElement('a');
     link.setAttribute('href', fixture.url + '/apply');
     link.textContent = 'Apply for this job';
-    header.append(heading, link);
+    headline.append(heading);
+    header.append(headline, link);
     page.body.append(header);
     synthetic = {frame, page};
   }

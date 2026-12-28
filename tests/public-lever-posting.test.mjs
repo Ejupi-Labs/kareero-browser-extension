@@ -30,7 +30,7 @@ const refused = [
 
 function read({ page = url, expected = url, title = job.title, link = page + '/apply', base = page, hidden = false,
   editable = false, ambiguous = false, hiddenLink = false, visibilityState = 'visible', extraLink = false,
-  nested = false, form = false, missing = false, timestamp = job.observedAt } = {}) {
+  nested = false, form = false, missing = false, headlines = 1, headers = 1, timestamp = job.observedAt } = {}) {
   const saved = ['document', 'location', 'getComputedStyle'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
   const element = (tagName, parentElement = null, attrs = {}) => ({
     nodeType: 1, tagName, parentElement, hidden: false, isContentEditable: false, childNodes: [],
@@ -38,24 +38,31 @@ function read({ page = url, expected = url, title = job.title, link = page + '/a
     getClientRects: () => [{ width: 280, height: 36 }],
   });
   const header = element('DIV', form ? element('FORM') : null);
-  const titleNode = element('H2', header);
+  // A hosted posting keeps the title in the headline and the application link in the block beside it.
+  const headline = element('DIV', header), buttons = element('DIV', header);
+  const titleNode = element('H2', headline);
   titleNode.hidden = hidden;
   titleNode.isContentEditable = editable;
   const text = { nodeType: 3, nodeValue: title };
   titleNode.childNodes = nested ? [Object.assign(element('BUTTON', titleNode), { childNodes: [text] })] : [text];
-  const apply = element('A', header, { href: link });
+  const apply = element('A', buttons, { href: link });
   Object.defineProperty(apply, 'href', { get: () => new URL(link, base).href });
   apply.hidden = hiddenLink;
-  const headings = ambiguous ? [titleNode, element('H2', header)] : [titleNode];
-  const links = extraLink ? [apply, element('A', header, { href: unrelated + '/apply' })] : [apply];
+  const headings = ambiguous ? [titleNode, element('H2', headline)] : [titleNode];
+  const links = extraLink ? [apply, element('A', buttons, { href: unrelated + '/apply' })] : [apply];
   header.querySelectorAll = selector => {
-    if (selector === 'h1, h2') return headings;
+    if (selector === '.posting-headline') return Array(headlines).fill(headline);
     if (selector === 'a[href]') return links;
     throw new Error('Unrelated content inspected');
   };
+  headline.querySelectorAll = selector => {
+    if (selector === 'h1, h2') return headings;
+    if (selector === 'a[href]') return [];
+    throw new Error('Unrelated content inspected');
+  };
   const doc = { visibilityState, querySelectorAll(selector) {
-    assert.equal(selector, '.posting-headline');
-    return missing ? [] : [header];
+    assert.equal(selector, '.posting-header');
+    return missing ? [] : Array(headers).fill(header);
   } };
   try {
     Object.assign(globalThis, { document: doc, location: { href: page },
@@ -88,7 +95,8 @@ test('withholds applications, private address components and ambiguous headings'
   for (const page of refused) assert.notEqual(read({ page, expected: page }).kind, 'preview', page);
   for (const options of [{ hidden: true }, { hiddenLink: true }, { ambiguous: true }, { missing: true }, { editable: true },
     { title: '' }, { title: 'a'.repeat(201) }, { title: 'A\u202eB' }, { title: 'A\ud800' }, { nested: true }, { form: true },
-    { link: unrelated + '/apply' }, { link: url + '/apply?other' }, { extraLink: true }, { visibilityState: 'hidden' }]) {
+    { link: unrelated + '/apply' }, { link: url + '/apply?other' }, { extraLink: true }, { headlines: 0 }, { headlines: 2 },
+    { headers: 2 }, { visibilityState: 'hidden' }]) {
     assert.equal(read(options).kind, 'unverifiable', JSON.stringify(options));
   }
 });

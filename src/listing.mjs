@@ -58,9 +58,12 @@ export function extractListing(expectedUrl, observedAt, requireVisible = false) 
       if (!match || match[1] === '00000000-0000-0000-0000-000000000000') return {kind: 'changed'};
       if (observedAt.length !== 24 || observedAt.startsWith('0000') ||
           new Date(observedAt).toISOString() !== observedAt) return {kind: 'unverifiable'};
-      const headers = document.querySelectorAll('.posting-headline');
+      // Lever places the application link beside the headline, inside the same header.
+      const headers = document.querySelectorAll('.posting-header');
       if (headers.length !== 1) return {kind: 'unverifiable'};
-      const header = headers[0], headings = header.querySelectorAll('h1, h2');
+      const header = headers[0], headlines = header.querySelectorAll('.posting-headline');
+      if (headlines.length !== 1) return {kind: 'unverifiable'};
+      const headings = headlines[0].querySelectorAll('h1, h2');
       if (headings.length !== 1 || !visible(headings[0])) return {kind: 'unverifiable'};
       for (let node = headings[0]; node; node = node.parentElement) {
         if (node.isContentEditable || node.hasAttribute('contenteditable') ||
