@@ -11,6 +11,9 @@ let dismissed = false;
 let offer = null;
 const unconfirmed = 'Site access was not confirmed. End this session, then return to Kareero to request the page again.';
 const unavailable = 'Kareero could not confirm the browser session. Choose End session before trying again.';
+const clock = () => performance.timeOrigin + performance.now();
+const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 
 function current(turn) {
   return !dismissed && turn === version;
@@ -245,26 +248,40 @@ action(allow, async turn => {
   show(unconfirmed);
 });
 
+const endUnconfirmed = 'The session end was not confirmed. Choose End session again.';
+let stateTimer;
+
+async function sessionState(type, turn) {
+  clearTimeout(stateTimer);
+  const deadline = clock() + 5000;
+  stateTimer = setTimeout(() => {
+    if (!current(turn)) return;
+    version++;
+    show(type === 'end' ? endUnconfirmed : unavailable);
+  }, 5000);
+  try {
+    const reply = await chrome.runtime.sendMessage({ type });
+    if (current(turn) && clock() < deadline && exact(reply, ['state'])) return reply.state;
+  } catch { /* Missing confirmation keeps the starters unavailable. */ }
+  finally { if (current(turn)) clearTimeout(stateTimer); }
+}
+
 action(stop, async turn => {
   attachment?.dispose();
   clearReceipt();
   retireOpening();
   clearOffer();
   show('Ending the browser session…', { ending: true });
-  try {
-    const reply = await chrome.runtime.sendMessage({ type: 'end' });
-    if (!current(turn)) return;
-    if (reply?.state === 'ended') {
-      show('Browser session ended.', { idle: true });
-      return;
-    }
-  } catch { if (!current(turn)) return; }
-  show('The session end was not confirmed. Choose End session again.');
+  const state = await sessionState('end', turn);
+  if (!current(turn)) return;
+  if (state === 'ended') show('Browser session ended.', { idle: true });
+  else show(endUnconfirmed);
 });
 
 window.addEventListener('pagehide', () => {
   dismissed = true;
   version++;
+  clearTimeout(stateTimer);
   attachment?.dispose();
   clearReceipt();
   retireOpening();
@@ -273,15 +290,14 @@ window.addEventListener('pagehide', () => {
 
 async function recover(turn) {
   show('');
-  try {
-    const reply = await chrome.runtime.sendMessage({ type: 'approved_read_recovery' });
-    if (!current(turn)) return;
-    if (reply?.state === 'none') show('', { idle: true });
-    else if (reply?.state === 'access_unconfirmed') show(unconfirmed);
-    else if (reply?.state === 'permission_pending') {
-      show('A previous site request is unfinished. End this session before asking Kareero to open a page again.');
-    } else show(unavailable);
-  } catch { if (current(turn)) show(unavailable); }
+  const state = await sessionState('approved_read_recovery', turn);
+  if (!current(turn)) return;
+  if (state === 'none') show('', { idle: true });
+  else if (state === 'in_use') show('A browser session is in use. Choose End session to start another.');
+  else if (state === 'access_unconfirmed') show(unconfirmed);
+  else if (state === 'permission_pending') {
+    show('A previous site request is unfinished. End this session before asking Kareero to open a page again.');
+  } else show(unavailable);
 }
 
 const attach = document.querySelector('#attachment');
@@ -297,10 +313,7 @@ const cancelReceipt = document.querySelector('#cancel-receipt');
 const declined = 'Receipt verification is off. This tab is unattached. Choose Attach this tab to continue without verification.';
 const lost = 'Kareero could not confirm the tab. Return to the tab you want and start again.';
 const ineligible = 'Open a Lever application form to verify a receipt. You can also choose Attach this tab without verification.';
-const clock = () => performance.timeOrigin + performance.now();
 const validId = id => Number.isSafeInteger(id) && id >= 0;
-const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
-  Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 let attachment = null;
 let retainedDetails = false;
 let retiredControl = null;

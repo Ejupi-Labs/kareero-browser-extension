@@ -626,6 +626,8 @@ test('only the Browser Session popup may ask for passive site decision recovery'
     { ...popup, id: 'foreign-extension' },
     { ...popup, url: getURL('approved-reader.html') },
     { ...popup, tab: { id: 8 } },
+    { ...popup, frameId: 1 },
+    { ...popup, origin: 'https://workshop.example' },
   ]) assert.equal(dispatch(message, sender, assert.fail), false);
   assert.equal(dispatch({ ...message, readId: 'untrusted' }, popup, assert.fail), false);
   assert.equal(dispatch({ type: 'start_approved_read' }, popup, assert.fail), false);
@@ -642,4 +644,105 @@ test('only the Browser Session popup may ask for passive site decision recovery'
       onMessage: { addListener: assert.fail } });
     assert.equal(closed, 1);
   }
+});
+
+// Use the full worker's own message and port listeners. Only browser endpoints
+// and the native side of the connection are supplied by the fixture.
+async function recoveryWorker() {
+  const f = fixture();
+  const { api } = f;
+  const id = 'example';
+  const getURL = path => 'chrome-extension://' + id + '/' + path;
+  const sender = { id, url: getURL('browser-session.html'), frameId: 0, origin: 'chrome-extension://' + id };
+  const samples = [], messages = [];
+  const client = { id: 'popup', url: sender.url, focused: true, frameType: 'top-level',
+    visibilityState: 'visible', postMessage: value => samples.push(value) };
+  const query = api.tabs.query;
+  api.tabs.query = async options => (await query(options)).map(tab => ({ ...tab, incognito: false }));
+  api.windows.getLastFocused = async () => ({ id: 2, type: 'normal', incognito: false, focused: false });
+  api.windows.onRemoved = listeners();
+  api.permissions = { contains: async () => false, onRemoved: listeners() };
+  Object.assign(api.runtime, { id, getURL, onMessage: listeners(), onConnect: listeners() });
+  const before = { chrome: globalThis.chrome, clients: globalThis.clients };
+  try {
+    globalThis.chrome = api;
+    globalThis.clients = { matchAll: async () => [client] };
+    await import('../src/browser-session.mjs?recovery=' + randomUUID());
+  } finally {
+    Object.assign(globalThis, before);
+  }
+  function send(type, fields = {}) {
+    const replies = [];
+    api.runtime.onMessage.fire({ type, ...fields }, sender, reply => replies.push(reply));
+    return replies;
+  }
+  const check = state => assert.deepEqual(send('approved_read_recovery'), [{ state }]);
+  const end = () => assert.deepEqual(send('end'), [{ state: 'ended' }]);
+  function connect(name) {
+    const port = { name, sender, onMessage: listeners(), onDisconnect: listeners(),
+      postMessage: value => messages.push(value), disconnect: () => port.onDisconnect.fire() };
+    api.runtime.onConnect.fire(port);
+    return port;
+  }
+  async function begin(reader) {
+    const port = connect(reader ? 'approved_read_open' : 'attach_chosen_tab');
+    check('in_use');
+    const scope = { windowId: 2, tabId: 8, expiresAt: Math.floor(performance.timeOrigin + performance.now()) + 5000 };
+    port.onMessage.fire(reader ? { type: 'start_approved_read', ...scope } : { type: 'choose_tab', receipt: false, ...scope });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(samples.length, 1);
+    check('in_use');
+    assert.deepEqual(f.posted, []);
+    port.onMessage.fire({ type: reader ? 'approved_popup_checked' : 'attachment_popup_checked',
+      sample: samples[0].sample, focused: true });
+    await new Promise(resolve => setImmediate(resolve));
+    check('in_use');
+  }
+  return { ...f, messages, check, send, end, connect, begin };
+}
+
+test('passive recovery follows acquisition, live attachment, loss and End without another hello', async () => {
+  for (const loss of ['disconnect', 'End']) {
+    const worker = await recoveryWorker();
+    try {
+      worker.check('none');
+      const abandoned = worker.connect('attach_chosen_tab');
+      worker.check('in_use');
+      abandoned.disconnect();
+      worker.check('none');
+      await worker.begin(false);
+      worker.port.onMessage.fire(attached);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(worker.messages, [{ state: 'attached' }]);
+      worker.check('in_use');
+      assert.equal(worker.disconnects(), 0);
+      assert.deepEqual(worker.posted, [hello]);
+      if (loss === 'End') worker.end();
+      else worker.port.disconnect();
+      worker.check('none');
+      assert.equal(worker.disconnects(), 1);
+    } finally { worker.end(); }
+  }
+});
+
+for (const granted of [false, true]) test('approved read recovery after ' + (granted ? 'allowing' : 'declining') + ' site access', async () => {
+  const worker = await recoveryWorker();
+  try {
+    await worker.begin(true);
+    assert.deepEqual(worker.posted, [{ type: 'automatic_reader_hello', version: 2 }]);
+    const readId = randomUUID();
+    worker.port.onMessage.fire({ type: 'automatic_reader_offer', version: 2, readId,
+      goalId: randomUUID(), grantRevision: 1, origin: 'https://workshop.example', selectionDigest: 'a'.repeat(64),
+      expiresAt: Math.floor(Date.now() / 1000) + 60 });
+    await new Promise(resolve => setImmediate(resolve));
+    worker.check('permission_pending');
+    worker.api.permissions.contains = async () => granted;
+    const replies = worker.send('approve_read_origin', { readId, granted });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(replies, [{ state: granted ? 'waiting_for_read' : 'unavailable' }]);
+    worker.check(granted ? 'in_use' : 'access_unconfirmed');
+    assert.equal(worker.posted.length, 2);
+    worker.end();
+    worker.check('none');
+  } finally { worker.end(); }
 });

@@ -265,6 +265,74 @@ for (const entry of entries) {
   });
 }
 
+function assertBlocked(ui) {
+  for (const id of ['approved-read', 'attachment', 'attachment-with-receipt']) {
+    assert.equal(ui.at(id).getAttribute('aria-disabled'), 'true');
+    assert.equal(ui.at(id).tabIndex, -1);
+  }
+  assert.equal(ui.at('stop').getAttribute('aria-disabled'), 'false');
+  assert.equal(ui.at('stop').tabIndex, 0);
+  assert.equal(ui.prompts.length, 0);
+  assert.equal(ui.closed, 0);
+}
+
+test('full Companion enables no starter from a partial, contradictory or wrong-turn answer', async () => {
+  for (const reply of [undefined, null, {}, ['none'], { state: 'unknown' }, { state: 'ended' },
+    { state: 'none', origin }, { state: 'none', busy: true }, { state: 'in_use', readId: offer.readId }]) {
+    const ui = mount(entries[0], { handler: message => message.type === 'end'
+      ? { state: 'ended', origin } : reply });
+    await flush();
+    assertBlocked(ui);
+    assert.match(ui.at('status').textContent, /could not confirm/);
+    ui.at('stop').click();
+    await flush();
+    assertBlocked(ui);
+    assert.match(ui.at('status').textContent, /end was not confirmed/);
+    assert.equal(ui.timers.size, 0);
+  }
+});
+
+test('full Companion keeps the later End result or dismissal when recovery resolves last', async () => {
+  for (const outcome of ['ended', 'unavailable', 'dismissed']) {
+    const prior = deferred();
+    const ui = mount(entries[0], { handler: message => message.type === 'end'
+      ? { state: outcome } : prior.promise });
+    assertBlocked(ui);
+    if (outcome === 'dismissed') ui.pagehide();
+    else ui.at('stop').click();
+    await flush();
+    const status = ui.at('status').textContent;
+    prior.resolve({ state: outcome === 'ended' ? 'in_use' : 'none' });
+    await flush();
+    assert.equal(ui.at('status').textContent, status);
+    assert.equal(ui.timers.size, 0);
+    if (outcome === 'ended') {
+      assert.equal(status, 'Browser session ended.');
+      assert.equal(ui.at('approved-read').tabIndex, 0);
+    } else assertBlocked(ui);
+  }
+});
+
+test('full Companion refuses late idle and End even if the deadline callback has not run', async () => {
+  for (const runTimer of [true, false]) {
+    const recovery = deferred(), end = deferred();
+    const ui = mount(entries[0], { handler: message => message.type === 'end' ? end.promise : recovery.promise });
+    ui.advance(5000, runTimer);
+    if (runTimer) assertBlocked(ui);
+    recovery.resolve({ state: 'none' });
+    await flush();
+    assertBlocked(ui);
+    ui.at('stop').click();
+    ui.advance(5000, runTimer);
+    if (runTimer) assertBlocked(ui);
+    end.resolve({ state: 'ended' });
+    await flush();
+    assertBlocked(ui);
+    assert.equal(ui.timers.size, 0);
+    assert.deepEqual(ui.messages, [{ type: 'approved_read_recovery' }, { type: 'end' }]);
+  }
+});
+
 test('only the full Companion offers and requests the optional receipt permission', async () => {
   const full = mount(entries[0], { permission: () => true }); await flush();
   full.at('attachment-with-receipt').click(); await flush();

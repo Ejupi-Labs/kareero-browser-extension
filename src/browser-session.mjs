@@ -434,7 +434,11 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
     }
     if (sender.id !== api.runtime.id || sender.url !== popup || sender.tab) return false;
     if (exactKeys(message, ['type']) && message.type === 'approved_read_recovery') {
-      respond(automatic.recovery());
+      if (sender.tab !== undefined || (sender.frameId !== undefined && sender.frameId !== 0)
+          || (sender.origin !== undefined && sender.origin !== 'chrome-extension://' + api.runtime.id)) return false;
+      const { state } = automatic.recovery();
+      const occupied = attachment.isOpen() || session.isOpen() || automatic.isOpen();
+      respond({ state: state === 'none' && occupied ? 'in_use' : state });
       return false;
     }
     if (exactKeys(message, ['type']) && message.type === 'end') {

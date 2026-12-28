@@ -10,6 +10,8 @@ To connect the current tab without asking for receipt access, choose **Attach th
 
 If you cancel or decline, the tab stays unattached. You can still choose **Attach this tab**. Keep the chosen page open through the decision. Switching tabs, replacing the page or reloading it ends the attempt. Return to the intended page and start again.
 
+If you reopen Companion while a browser session is in use, you can close the popup and let the session continue or choose **End session**. Wait for confirmation before starting another session. If the session finished elsewhere, reopen Companion to check again.
+
 Build the development-identity Companion ZIP with PowerShell 7 from a new output directory. The package uses the stable extension ID specified by the packager and is separate from the listing preview packages below.
 
 ```powershell

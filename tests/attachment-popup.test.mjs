@@ -21,7 +21,7 @@ const second = '22222222-2222-4222-8222-222222222222';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const plain = value => JSON.parse(JSON.stringify(value));
 
-async function mount() {
+async function mount(worker) {
   const events = [], ports = [], prompts = [], messages = [], timers = new Map();
   let time = 20, closed = 0, selected, focused = true;
   function channel() {
@@ -60,7 +60,7 @@ async function mount() {
   const window = { ...target(), close() { closed++; } };
   window.top = window;
   const serviceWorker = target();
-  const worker = 'browser-session.mjs';
+  const workerScript = 'browser-session.mjs';
   const host = { id: 4, type: 'normal', incognito: false, focused: false };
   const tab = { id: 5, windowId: 4, active: true, incognito: false, url: address(posting) };
   const chrome = {
@@ -72,11 +72,16 @@ async function mount() {
       getURL: name => name,
       async sendMessage(message) {
         messages.push(plain(message));
+        if (worker) return worker.reply(plain(message));
         return { state: message.type === 'end' ? 'ended' : 'none' };
       },
       connect(options) {
         const port = { options: plain(options), onMessage: channel(), onDisconnect: channel(), sent: [],
-          postMessage(value) { assert.ok(!port.closed); port.sent.push(plain(value)); },
+          postMessage(value) {
+            assert.ok(!port.closed);
+            port.sent.push(plain(value));
+            worker?.receive(port, plain(value));
+          },
           disconnect() { if (!port.closed) { port.closed = true; port.onDisconnect.fire(); } } };
         ports.push(port);
         return port;
@@ -92,7 +97,7 @@ async function mount() {
     at(id).focus();
     at(id).fire('click', { isTrusted: true, button: 0, detail: 0, ...options });
   };
-  async function challenge(change = {}, scriptURL = worker) {
+  async function challenge(change = {}, scriptURL = workerScript) {
     serviceWorker.fire('message', { source: { scriptURL }, data: { type: 'check_attachment_popup',
       sample, windowId: 4, tabId: 5, ...change } });
     await flush();
@@ -118,6 +123,75 @@ async function mount() {
     },
   };
 }
+
+test('a second popup sees the same occupied session without replaying the posting or permission', async () => {
+  let state = 'none', connections = 0;
+  const worker = {
+    reply(message) {
+      if (message.type === 'end') {
+        state = 'none';
+        return { state: 'ended' };
+      }
+      assert.deepEqual(message, { type: 'approved_read_recovery' });
+      return { state };
+    },
+    receive(port, message) {
+      if (message.type === 'choose_tab') {
+        assert.equal(state, 'none');
+        state = 'in_use';
+      } else if (message.type === 'attachment_popup_checked') {
+        if (message.sample === sample) port.onMessage.fire(posting);
+        else if (message.sample === second) {
+          connections++;
+          port.onMessage.fire({ state: 'attached' });
+        }
+      }
+    },
+  };
+  const first = await mount(worker);
+  first.click(start);
+  await flush();
+  await first.challenge();
+  first.click(allow);
+  first.prompts[0].resolve(true);
+  await flush();
+  await first.challenge({ sample: second });
+  assert.equal(first.closed, 1);
+  first.window.fire('pagehide');
+  first.retired();
+  const reopened = await mount(worker);
+  assert.equal(reopened.at('status').textContent, 'A browser session is in use. Choose End session to start another.');
+  assert.equal(reopened.at('stop').tabIndex, 0);
+  assert.equal(reopened.at('stop').getAttribute('aria-disabled'), 'false');
+  assert.deepEqual(displayed(reopened), ['', '', '']);
+  for (const id of ['receipt-details', allow, cancel, 'requested-site', 'allow-origin']) {
+    assert.equal(reopened.at(id).hidden, true);
+  }
+  const starters = ['approved-read', 'attachment', start];
+  for (const id of starters) {
+    assert.equal(reopened.at(id).tabIndex, -1);
+    assert.equal(reopened.at(id).getAttribute('aria-disabled'), 'true');
+    reopened.click(id);
+  }
+  reopened.click(allow);
+  assert.equal(first.prompts.length, 1);
+  assert.equal(reopened.prompts.length, 0);
+  assert.equal(connections, 1);
+  assert.deepEqual(reopened.messages, [{ type: 'approved_read_recovery' }]);
+  reopened.click('stop');
+  await flush();
+  assert.deepEqual(reopened.messages, [{ type: 'approved_read_recovery' }, { type: 'end' }]);
+  assert.equal(reopened.document.activeElement, reopened.at('stop'));
+  assert.equal(reopened.at('status').textContent, 'Browser session ended.');
+  for (const id of starters) assert.equal(reopened.at(id).tabIndex, 0);
+  assert.equal(reopened.ports.length, 0);
+  reopened.click('attachment');
+  await flush();
+  assert.equal(reopened.ports.length, 1);
+  assert.equal(reopened.port.sent[0].receipt, false);
+  reopened.window.fire('pagehide');
+  reopened.retired();
+});
 
 test('ordinary keyboard and pointer choices use one bound port and never prompt', async () => {
   for (const state of ['attached', 'reader_attached', 'portal_attached']) {
