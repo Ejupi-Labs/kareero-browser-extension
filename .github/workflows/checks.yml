@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verified_revision:
+        description: Exact reviewed recovery verifier commit for the dedicated comparison branch
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -51,3 +57,110 @@ jobs:
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:javascript-typescript
+
+  toolbar-controls:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Ejupi-Labs/kareero-browser-extension' &&
+      github.repository_owner == 'Ejupi-Labs' &&
+      github.ref == 'refs/heads/check-the-reopened-session-from-the-installed-action' &&
+      github.actor == github.triggering_actor &&
+      github.workflow_sha == github.sha &&
+      github.run_attempt == 1 && inputs.verified_revision == github.sha
+    name: Verify the offline toolbar controls
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the reviewed sources and scoped request
+        run: /usr/bin/python3 -Bs tests/approved-toolbar/check.py identity
+      - name: Prepare the bounded image checks
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(grep -x 'ID=.*' /etc/os-release)" = 'ID=ubuntu'
+          test "$(grep -x 'VERSION_ID=.*' /etc/os-release)" = 'VERSION_ID="22.04"'
+          echo 'Verified stock Ubuntu 22.04 x86-64'
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends python3-pil
+      - name: Exercise the refusal and output checks without starting Chrome
+        run: |
+          bash -n tests/approved-toolbar/scope.sh
+          bash -n tests/approved-toolbar/display.sh
+          /usr/bin/python3 -Bs tests/approved-toolbar/check.py controls
+
+  toolbar:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Ejupi-Labs/kareero-browser-extension' &&
+      github.repository_owner == 'Ejupi-Labs' &&
+      github.ref == 'refs/heads/check-the-reopened-session-from-the-installed-action' &&
+      github.actor == github.triggering_actor &&
+      github.workflow_sha == github.sha &&
+      github.run_attempt == 1 && inputs.verified_revision == github.sha
+    needs: [source-tests, codeql, toolbar-controls]
+    name: Inspect the ${{ matrix.revision }} ${{ matrix.appearance }} toolbar
+    runs-on: ubuntu-22.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        revision: [original, changed]
+        appearance: [light, dark]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the same approved product and verifier
+        run: /usr/bin/python3 -Bs tests/approved-toolbar/check.py identity
+      - name: Prepare the private virtual display and browser dependencies
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(grep -x 'ID=.*' /etc/os-release)" = 'ID=ubuntu'
+          test "$(grep -x 'VERSION_ID=.*' /etc/os-release)" = 'VERSION_ID="22.04"'
+          echo 'Verified stock Ubuntu 22.04 x86-64'
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends \
+            python3-pil python3-gi gir1.2-atspi-2.0 at-spi2-core acl dbus dbus-x11 \
+            xvfb xauth xdotool x11-utils x11-xkb-utils xkb-data xfonts-base \
+            openbox fonts-liberation fontconfig \
+            libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdrm2 \
+            libgbm1 libgtk-3-0 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2
+      - name: Fetch the pinned Linux Chrome for Testing archive
+        run: |
+          umask 077
+          set -C
+          curl --proto '=https' --fail --silent --show-error --max-filesize 209036698 --max-time 120 \
+            'https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/linux64/chrome-linux64.zip' \
+            >"$RUNNER_TEMP/toolbar-browser.zip"
+      - name: Inspect one package and retire the entire private display
+        env:
+          APPEARANCE: ${{ matrix.appearance }}
+          REVISION: ${{ matrix.revision }}
+        run: /usr/bin/python3 -Bs tests/approved-toolbar/review.py "$REVISION" "$APPEARANCE"
+      - name: Retain the verified synthetic viewport and stage summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: approved-toolbar-${{ matrix.revision }}-${{ matrix.appearance }}-${{ github.sha }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/approved-toolbar/summary.json
+            ${{ runner.temp }}/approved-toolbar/*.png
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Require the complete keyboard recovery
+        run: |
+          /usr/bin/python3 -BIS - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "approved-toolbar" / "summary.json"
+          report = json.loads(path.read_bytes())
+          if report["complete"] is not True:
+              raise SystemExit("Partial toolbar evidence retained. No complete recovery proof.")
+          PY

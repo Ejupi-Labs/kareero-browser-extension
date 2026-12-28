@@ -1,0 +1,215 @@
+"""Inert controls for the read-only evidence and the held synthetic greeting."""
+import copy
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image, ImageDraw
+
+import browser
+import frames
+import held_reader
+import keyboard
+import recovery
+
+OPEN, STOP = frames.OPEN, frames.STOP
+
+
+def display(label, revision='changed'):
+    rows, busy = frames.expected(revision,label)
+    boxes = []
+    top = 14
+    for tag,key,text in rows:
+        height = 44 if tag == 'button' else 24 if text else 0
+        box = [18,top,334,top+height]
+        lines = [[20*64,(top+3)*64,260*64,(top+19)*64]] if text else []
+        boxes.append([[n*64 for n in box],lines])
+        top += height+14
+    return {'size':[352,top], 'boxes':boxes,'contrast':[520]*8,'ring':True,
+            'focus':frames.FOCUS[label],'controls':frames.controls(busy)}
+
+
+def report(revision='changed'):
+    keys = [['Tab','',OPEN],['Enter',OPEN,OPEN],['Escape',OPEN,'']]
+    if revision == 'original':
+        keys.extend([['Tab','',OPEN],['Tab',OPEN,STOP]])
+    else:
+        keys.append(['Tab','',STOP])
+    keys.extend([['Enter',STOP,STOP],['Reverse',STOP,OPEN]])
+    records = {}
+    for name,count in zip(frames.FOCUS,(1,2,len(keys)-2,len(keys))):
+        records[name] = {'keys':count,'display':display(name,revision),'hash':'a'*64,'us':count*100+10}
+    return {'native':{'entries':1,'messages':1,'grants':0,'hello':204,
+                      'live':(len(keys)-2)*100+30,'eof':(len(keys)-1)*100+7},
+            'stages':list(recovery.STAGES), 'revision':revision, 'appearance':'light',
+            'frames':records, 'keys':[[*key,i*100-20,i*100] for i,key in enumerate(keys,1)],
+            'complete':True,'failure':None,'confirmedUs':(len(keys)-1)*100+15}
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_exact_recovery_including_the_disabled_start_and_busy_tab_order(self):
+        for revision in ('original','changed'):
+            proof = report(revision)
+            recovery.validate(proof,'light',revision)
+            other = 'changed' if revision == 'original' else 'original'
+            proof['frames']['reopened']['display'] = display('reopened',other)
+            with self.assertRaises(browser.BrowserFailure):
+                recovery.validate(proof,'light',revision)
+
+    def test_lost_or_substituted_and_incomplete_evidence(self):
+        for mutate in (
+                lambda r:r['stages'].pop(),
+                lambda r:r['native'].update(eof=460),
+                lambda r:r['native'].update(entries=2),
+                lambda r:r['native'].update(grants=1),
+                lambda r:r.update(confirmedUs=40_001_000),
+                lambda r:r.update(failure='untrusted'),
+                lambda r:r['keys'][4].__setitem__(1,OPEN),
+                lambda r:r['keys'][5].__setitem__(0,'Tab'),
+                lambda r:r['frames']['checking'].update(keys=1),
+                lambda r:r['frames']['ended']['display'].update(ring=False),
+                lambda r:r['frames']['reopened']['display'].update(focus=OPEN),
+                lambda r:r['frames']['initial']['display']['controls'][0].__setitem__(2,True),
+                lambda r:r['frames']['initial']['display']['boxes'][2][0].__setitem__(2,400*64),
+                lambda r:r['frames']['initial']['display']['contrast'].__setitem__(0,449)):
+            proof = report()
+            mutate(proof)
+            with self.assertRaises(browser.BrowserFailure):
+                recovery.validate(proof,'light','changed')
+
+    def test_only_a_closed_failure_with_a_verified_prefix(self):
+        proof = report()
+        proof.update(native=None, stages=proof['stages'][:3], complete=False, failure='popup-dismissal',
+                     keys=proof['keys'][:2],confirmedUs=None)
+        del proof['frames']['reopened'],proof['frames']['ended']
+        recovery.validate(proof,'light','changed')
+        proof['failure']='private'
+        with self.assertRaises(browser.BrowserFailure):
+            recovery.validate(proof,'light','changed')
+
+    def test_no_other_surface_can_cover_or_duplicate_the_foreground(self):
+        popup = Image.new('RGB',(352,320),'white')
+        draw = ImageDraw.Draw(popup)
+        for i in range(32):
+            draw.line((i+15,20,i+15,75),fill=(i,30,50))
+        screen = Image.new('RGB',(900,600),'black')
+        screen.paste(popup,(45,70))
+        frames.foreground(popup,screen)
+        # Keep the repetitive header as a regression and add distinct action rows.
+        draw.text((64,28),'Kareero Companion',fill='black')
+        for y,label in ((90,'Open approved page'),(166,'End session'),(230,'Attach this tab')):
+            draw.rectangle((18,y,334,y+44),outline='black')
+            draw.text((76,y+12),label,fill='black')
+        screen.paste(popup,(45,70))
+        frames.foreground(popup,screen)
+        covered = screen.copy()
+        point = (200, 160)
+        original = screen.getpixel(point)
+        covered.putpixel(point, tuple(255 - channel for channel in original))
+        self.assertNotEqual(covered.getpixel(point), original)
+        with self.assertRaises(browser.BrowserFailure):
+            frames.foreground(popup,covered)
+        screen.paste(popup,(450,70))
+        with self.assertRaises(browser.BrowserFailure):
+            frames.foreground(popup,screen)
+
+    def test_ambiguous_flat_or_missing_view_cannot_authorize_input(self):
+        image = Image.new('RGB',(352,320),'white')
+        screen = Image.new('RGB',(900,600),'white')
+        with self.assertRaises(browser.BrowserFailure):
+            frames.foreground(image,screen)
+        draw = ImageDraw.Draw(image)
+        for i in range(32):
+            draw.line((i+15,20,i+15,75),fill=(i,30,50))
+        with self.assertRaises(browser.BrowserFailure):
+            frames.foreground(image,screen)
+
+    def test_report_refuses_another_identity_or_covered_control(self):
+        data = display('reopened')
+        rows,_ = frames.expected('changed','reopened')
+        raw = {'ready':True,'scale':1,'dark':False,'active':STOP,'epoch':10,'size':data['size'],
+               'controls':data['controls'],'ring':'rgb(21, 78, 117)',
+               'measured':[[*row,*box,True,'rgb(0, 0, 0)','rgb(255, 255, 255)']
+                           for row,box in zip(rows,data['boxes'])]}
+        frames.inspect(raw,'changed','light','reopened',STOP)
+        for change in ({'ready':False},{'scale':1.5},{'dark':True},{'active':OPEN},{'ring':''}):
+            with self.assertRaises(browser.BrowserFailure):
+                frames.inspect({**raw,**change},'changed','light','reopened',STOP)
+        for field,value in ((2,'different'),(5,False)):
+            changed = copy.deepcopy(raw)
+            changed['measured'][4][field] = value
+            with self.assertRaises(browser.BrowserFailure):
+                frames.inspect(changed,'changed','light','reopened',STOP)
+
+    def test_previous_owner_cannot_be_substituted_or_reactivated(self):
+        self.assertEqual(len(keyboard.expected('Reverse',STOP,OPEN)),5)
+        for key,before,after in (('Reverse',OPEN,STOP),('Tab',STOP,OPEN),('Enter',OPEN,STOP)):
+            with self.assertRaises(browser.BrowserFailure):
+                keyboard.expected(key,before,after)
+        t = Mock()
+        history = keyboard.expected('Reverse',STOP,OPEN)
+        for crossed in (history[:-1], [*history,['click','','',OPEN,False]], [['invalid']], history[::-1]):
+            t.client.request.return_value = {'result':{'value':crossed}}
+            with self.assertRaises(browser.BrowserFailure):
+                keyboard.confirm(t,'handle',history)
+
+    def test_grants_and_changed_tabs_stop_the_worker_probe(self):
+        for value in ([True,[[4,7]],[]],[False,[[4,7]],['https://example.invalid/*']],
+                      [False,[[4,8]],[]],[False,[[4,7],[5,7]],[]],False):
+            t = browser.Toolbar(Mock(),None,'full','changed',{},1)
+            t.tab = (4,7)
+            from contextlib import nullcontext
+            with patch.object(t,'worker',return_value=nullcontext('session')), patch.object(browser,'evaluate',return_value=value):
+                with self.assertRaises(browser.BrowserFailure):
+                    t.guard_no_grant()
+
+    def test_disabled_or_missing_owner_stops_before_input(self):
+        visit = object.__new__(recovery.Visit)
+        visit.keys,visit.owner,visit.display = [],OPEN,Mock()
+        visit.foreground = Mock(side_effect=browser.BrowserFailure('popup-screen'))
+        with self.assertRaises(browser.BrowserFailure):
+            visit.press('Enter',OPEN)
+        visit.display.press.assert_not_called()
+
+
+class GreetingTests(unittest.TestCase):
+    def test_one_exact_greeting(self):
+        self.assertTrue(held_reader.exact(held_reader.decode(json.dumps(held_reader.HELLO).encode()),held_reader.HELLO))
+        for value in ({}, {'type':'hello','version':2},{**held_reader.HELLO,'version':2.0},
+                      {**held_reader.HELLO,'extra':True}):
+            self.assertFalse(held_reader.exact(value,held_reader.HELLO))
+        with self.assertRaises(ValueError):
+            held_reader.decode(b'{"type":"automatic_reader_hello","version":2,"version":2}')
+        self.assertFalse(held_reader.valid_origin('chrome-extension://other/',browser.EXTENSION))
+
+    def test_truncated_extra_and_premature_eof_are_refused(self):
+        payload = json.dumps(held_reader.HELLO).encode()
+        message = struct.pack('<I',len(payload))+payload
+        for data in (b'',message[:-1],message,message+message,message+b'!'):
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root/'input'
+                source.write_bytes(data)
+                directory = os.open(root,os.O_DIRECTORY|os.O_RDONLY)
+                try:
+                    self.assertTrue(held_reader.enter(directory))
+                    with source.open('rb') as stream:
+                        held_reader.serve(stream.fileno(),directory,browser.EXTENSION,browser.EXTENSION)
+                    self.assertTrue((root/'refused').exists())
+                    self.assertFalse((root/'closed').exists())
+                    self.assertFalse(held_reader.enter(directory))
+                    self.assertTrue((root/'duplicate').exists())
+                finally:
+                    os.close(directory)
+
+    def test_only_live_probe_then_clean_eof(self):
+        with patch.object(held_reader,'read_frame',return_value=held_reader.HELLO), \
+             patch.object(held_reader.select,'select',side_effect=[([],[],[]),([0],[],[])]), \
+             patch.object(held_reader.os.path,'exists',return_value=True), \
+             patch.object(held_reader.os,'read',return_value=b''), patch.object(held_reader,'marker') as marker:
+            held_reader.serve(0,9,browser.EXTENSION,browser.EXTENSION)
+            self.assertEqual([call.args[1] for call in marker.call_args_list],['hello','live','closed'])

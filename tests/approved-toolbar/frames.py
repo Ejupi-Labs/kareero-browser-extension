@@ -1,0 +1,212 @@
+"""Read the actual foreground Companion controls. Only closed evidence leaves the display."""
+from io import BytesIO
+from collections import Counter
+import math
+import struct
+from PIL import Image, ImageChops
+
+import browser
+from browser import require
+import pixels
+
+OPEN, STOP = 'approved-read', 'stop'
+CONTROLS = (OPEN, STOP, 'attachment', 'attachment-with-receipt')
+FOCUS = {'initial': OPEN, 'checking': OPEN, 'reopened': STOP, 'ended': OPEN}
+CHECKING = 'Checking the approved page…'
+BUSY = 'A browser session is in use. Choose End session to start another.'
+ENDED = 'Browser session ended.'
+SCALE = {'light': 1, 'dark': 1.5}
+READ = r"""(() => {
+  const d = document, root = d.documentElement, surface = d.querySelector('main.site-session');
+  const nodes = [...d.querySelectorAll('h1, .prompt, #approved-read, #status, #stop, h2, #attachment, #attachment-with-receipt')];
+  const visible = el => !!el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  const controls = [...d.querySelectorAll('button')].filter(visible);
+  const hidden = ['requested-site','allow-origin','receipt-details','allow-receipt','cancel-receipt'];
+  const clear = hidden.every(id => {
+    const el = d.getElementById(id);
+    return el.hidden && !visible(el) && [...el.querySelectorAll('*')].every(e=>!visible(e));
+  }) && ['requested-site','receipt-origin','receipt-employer','receipt-posting'].every(id=>!d.getElementById(id).textContent);
+  const rect = r => [r.left,r.top,r.right,r.bottom].map(n=>Math.round(n*64));
+  const measured = nodes.map(el => {
+    const box = el.getBoundingClientRect(), style = getComputedStyle(el);
+    const range = d.createRange();
+    range.selectNodeContents(el);
+    const lines = [...range.getClientRects()];
+    const hits = r => [.1,.5,.9].every(x=>[.15,.5,.85].every(y=>
+      d.elementFromPoint(r.left+x*r.width,r.top+y*r.height)===el));
+    const ink = style.backgroundColor==='rgba(0, 0, 0, 0)' ? getComputedStyle(surface).backgroundColor : style.backgroundColor;
+    return [el.localName,el.id,el.textContent,rect(box),lines.map(rect),visible(el) &&
+      el.children.length===0 && el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight &&
+      style.opacity==='1' && style.filter==='none' && style.textOverflow!=='ellipsis' &&
+      (!el.textContent || (hits(box)&&lines.every(hits))),style.color,ink];
+  });
+  const a = d.activeElement, s = getComputedStyle(a);
+  const active = a===d.body ? '' : controls.includes(a) ? a.id : 'other';
+  const ready = window===top && d.hasFocus() && d.visibilityState==='visible' && getSelection().isCollapsed &&
+    location.href===chrome.runtime.getURL('browser-session.html') &&
+    chrome.extension.getViews({type:'popup'}).length===1 && chrome.extension.getViews({type:'popup'})[0]===window &&
+    d.title==='Kareero Companion' && d.querySelectorAll('main').length===1 &&
+    root.scrollWidth===innerWidth && root.scrollHeight===innerHeight && !scrollX && !scrollY &&
+    surface.clientWidth===352 && getComputedStyle(root).fontSize==='15px' &&
+    d.querySelector('#status').getAttribute('role')==='status' &&
+    d.querySelector('img').complete && d.querySelector('img').naturalWidth===32 && clear &&
+    !d.querySelector('iframe,input,textarea,select,dialog,a,[contenteditable]') &&
+    d.body.innerText.trim().split(/\n+/).map(x=>x.trim()).filter(Boolean).join('\n')===
+      nodes.map(el=>el.textContent).filter(Boolean).join('\n');
+  return {ready,active,epoch:performance.timeOrigin,scale:devicePixelRatio,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+    size:[innerWidth,innerHeight],measured,ring:a.matches(':focus-visible') && s.outlineStyle==='solid' &&
+      s.outlineWidth==='3px' && s.outlineOffset==='2px' ? s.outlineColor : '',
+    controls:controls.map(el=>[el.id,el.tabIndex,el.disabled,el.getAttribute('aria-disabled')])};
+})()"""
+
+
+def expected(revision, label):
+    status = {'initial': '', 'checking': CHECKING, 'reopened': BUSY if revision == 'changed' else '',
+              'ended': ENDED}[label]
+    rows = [('h1', '', 'Kareero Companion'), ('p', '', 'Open the page you approved in Kareero.'),
+            ('button', OPEN, 'Open approved page'), ('p', 'status', status), ('button', STOP, 'End session'),
+            ('h2', 'attach-title', 'Use the current tab'), ('button', CONTROLS[2], 'Attach this tab'),
+            ('button', CONTROLS[3], 'Attach and verify a Lever receipt')]
+    return rows, status in (CHECKING, BUSY)
+
+
+def controls(busy):
+    return [[key, -1, False, 'true'] if busy and key != STOP else [key, 0, False, 'false'] for key in CONTROLS]
+
+
+def rgb(value):
+    import re
+    match = re.fullmatch(r'rgb\((\d{1,3}), (\d{1,3}), (\d{1,3})\)', value)
+    require(match)
+    result = tuple(map(int, match.groups()))
+    require(max(result) <= 255)
+    return result
+
+
+def contrast(ink, paper):
+    def luminance(color):
+        values = [n / 255 for n in rgb(color)]
+        return .05 + sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                         for w, v in zip((.2126, .7152, .0722), values))
+    a, b = luminance(ink), luminance(paper)
+    return int(100 * max(a, b) / min(a, b))
+
+
+def layout(data, revision, appearance, label, owner):
+    require(type(data) is dict and set(data) == {'size','boxes','contrast','ring','focus','controls'})
+    width, height = data['size']
+    require(type(width) is int and width == 352 and type(height) is int and 200 <= height <= 600)
+    expected_rows, busy = expected(revision, label)
+    require(data['focus'] == owner and owner in ('', *CONTROLS))
+    require(data['controls'] == controls(busy) and all(type(row[1]) is int and row[2] is False for row in data['controls']))
+    require(len(data['boxes']) == len(expected_rows) == len(data['contrast']))
+    require(type(data['ring']) is bool and data['ring'] is bool(owner))
+    previous = 0
+    for (tag, key, text), (box, lines), ratio in zip(expected_rows, data['boxes'], data['contrast']):
+        require(type(ratio) is int and 450 <= ratio <= 2100 and type(lines) is list)
+        require(type(box) is list and all(type(n) is int for n in box))
+        left, top, right, bottom = box
+        margin = 5 * 64 if key == owner and owner else 0
+        require(8*64 <= left-margin < right+margin <= (width-8)*64 and
+                8*64 <= top-margin <= bottom+margin <= (height-8)*64)
+        if not text:
+            require(key == 'status' and not lines and top == bottom)
+            continue
+        require(previous <= top-margin)
+        previous = bottom+margin
+        require(1 <= len(lines) <= 6 and right > left and bottom-top >= (44 if tag == 'button' else 12)*64)
+        end = top
+        for line in lines:
+            require(type(line) is list and all(type(n) is int for n in line))
+            x, y, r, b = line
+            require(left <= x < r <= right and end <= y < b <= bottom)
+            end = b
+
+
+def inspect(raw, revision, appearance, label, owner):
+    rows, busy = expected(revision, label)
+    require(raw['ready'] is True and raw['dark'] is (appearance == 'dark') and raw['scale'] == SCALE[appearance])
+    require(type(raw['epoch']) in (int,float) and math.isfinite(raw['epoch']) and raw['epoch'] > 0)
+    require([tuple(row[:3]) for row in raw['measured']] == rows)
+    ring = 'rgb(137, 200, 242)' if appearance == 'dark' else 'rgb(21, 78, 117)'
+    require(not owner or raw['ring'] == ring)
+    require(all(row[5] is True for row in raw['measured']))
+    result = {'size': raw['size'], 'boxes': [row[3:5] for row in raw['measured']],
+              'contrast': [contrast(row[6],row[7]) for row in raw['measured']],
+              'focus': raw['active'], 'controls': raw['controls'], 'ring': bool(owner)}
+    layout(result, revision, appearance, label, owner)
+    return result
+
+
+def verify_pixels(png, data, appearance):
+    scale = SCALE[appearance]
+    width, height = struct.unpack_from('>II', png, 16)
+    require(width == data['size'][0]*scale and abs(height-data['size'][1]*scale) < 1)
+    safe = pixels.sanitize(png, width, height)
+    with Image.open(BytesIO(safe)) as image:
+        for index, (box, lines) in enumerate(data['boxes']):
+            for line in lines:
+                crop = image.crop(tuple(round(n*scale/64) for n in line))
+                require(any(high-low >= 72 for low, high in crop.getextrema()))
+            if data['focus'] and index in (2,4,6,7) and CONTROLS[(2,4,6,7).index(index)] == data['focus']:
+                color = (137,200,242) if appearance == 'dark' else (21,78,117)
+                left, top, right, bottom = [n*scale/64 for n in box]
+                require(all(image.getpixel((round((left+right)/2),round(y))) == color
+                            for y in (top-3.5*scale,bottom+3.5*scale)))
+    return safe
+
+
+def foreground(image, screen):
+    # A header or icon can repeat the very same scanline dozens of times.
+    # Choose a distinctive, infrequent row anywhere in the painted interior.
+    require(image.mode == screen.mode == 'RGB')
+    width, height = image.size
+    border = 8
+    require(180 <= width <= min(800, screen.width) and 80 <= height <= min(900, screen.height))
+    require(screen.width <= 1920 and screen.height <= 1350)
+    interior = image.crop((border, border, width-border, height-border))
+    data = interior.tobytes()
+    stride = interior.width*3
+    rows = [data[i:i+stride] for i in range(0,len(data),stride)]
+    counts = Counter(rows)
+    candidates = [(counts[line], -len(set(line)), line) for line in counts]
+    candidates = [item for item in candidates if item[1] < -6]
+    require(candidates)
+    sample = min(candidates)[2]
+    first = rows.index(sample)
+    last = len(rows)-1-rows[::-1].index(sample)
+    # Test the ends of the repeated pattern before doing any full image comparisons.
+    probes = sorted({0, max(0,first-1), last, min(last+1,len(rows)-1), len(rows)-1})
+    raw = screen.tobytes()
+    offset = checks = matches = 0
+    for _ in range(4096):
+        at = raw.find(sample, offset)
+        if at < 0:
+            require(matches == 1)
+            return
+        offset = at+1
+        if at % 3:
+            continue
+        y,x = divmod(at//3,screen.width)
+        y -= first
+        if x+interior.width > screen.width or y < 0 or y+interior.height > screen.height:
+            continue
+        if not all(raw.startswith(rows[i], ((y+i)*screen.width+x)*3) for i in probes):
+            continue
+        checks += 1
+        require(checks <= 32)
+        area = screen.crop((x,y,x+interior.width,y+interior.height))
+        if not ImageChops.difference(interior, area).getbbox():
+            matches += 1
+            require(matches == 1 and x >= border and y >= border and
+                    x+interior.width+border <= screen.width and y+interior.height+border <= screen.height)
+    require(False)
+
+
+def observe_screen(png):
+    # Only an in-memory comparison inside the isolated display. No desktop output.
+    from PIL import ImageGrab
+    require(getattr(Image.core, 'HAVE_XCB', False) and callable(getattr(Image.core, 'grabscreen_x11', None)))
+    with Image.open(BytesIO(png)) as image, ImageGrab.grab(xdisplay=':87') as screen:
+        require(screen.size == (1920,1350))
+        foreground(image.convert('RGB'), screen.convert('RGB'))
