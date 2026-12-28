@@ -163,7 +163,7 @@ if ($FirefoxDelivery) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $leaf) -PathType Leaf)) { throw "Missing runtime file: $leaf" }
   }
 }
-$sessionLeaves = @('browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs',
+$sessionLeaves = @('browser-session.html', 'browser-session-popup.mjs', 'browser-session.mjs', 'browser-session-attachment.mjs',
   'browser-session-page.mjs', 'browser-session-wire.mjs', 'browser-session-portal.mjs',
   'browser-configured-reader.mjs', 'browser-reader-page.mjs', 'browser-automatic-reader.mjs',
   'browser-application-form.mjs', 'browser-hosted-application.mjs', 'browser-lever-receipt.mjs', 'popup.css',

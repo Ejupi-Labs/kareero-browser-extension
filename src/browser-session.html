@@ -23,6 +23,12 @@
       <h2 id="attach-title">Use the current tab</h2>
       <button id="attachment" type="button" class="secondary" aria-disabled="true">Attach this tab</button>
       <button id="attachment-with-receipt" type="button" class="secondary" aria-disabled="true">Attach and verify a Lever receipt</button>
+      <div id="receipt-details" hidden>
+        <p><strong id="receipt-origin" dir="ltr"></strong></p>
+        <p id="receipt-scope">Chrome gives the extension access to network requests. Kareero uses it to check a Lever receipt for this session only. Allowing access does not submit your application.</p>
+      </div>
+      <button id="allow-receipt" type="button" aria-describedby="receipt-origin receipt-scope" hidden>Allow receipt verification</button>
+      <button id="cancel-receipt" type="button" class="secondary" hidden>Cancel attachment</button>
     </section>
   </main>
 </body>

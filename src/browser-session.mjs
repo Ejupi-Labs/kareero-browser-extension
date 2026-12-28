@@ -5,6 +5,7 @@ import { portalAttachment, portalCommand, checkedPortalReply, hostedSelectionMat
 import { helloAddress, readerAttachment, readerCommand, readerResult, retainedAttachment, retainedCommand,
   retainedResult, retainedSelectionMatches } from './browser-configured-reader.mjs';
 import { readConfiguredPage } from './browser-reader-page.mjs';
+import { attachmentOwner } from './browser-session-attachment.mjs';
 import { automaticReader } from './browser-automatic-reader.mjs';
 
 export function browserSession(api, { delay = ms => new Promise(resolve => setTimeout(resolve, ms)), lifetime = 90_000 } = {}) {
@@ -26,10 +27,12 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
 
   function end() {
     generation++;
+    attaching = false;
     const active = current;
     current = null;
     if (active) {
       clearTimeout(active.timer);
+      clearTimeout(active.focusTimer);
       active.receipt?.watch.close();
       discardPortalDocument(active);
       active.resolve?.("unavailable");
@@ -258,6 +261,28 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     else void run(session, frame);
   }
 
+  // Only the attested popup may account for a temporarily unfocused host
+  // window. Its proof is consumed when the actual document is bound.
+  async function attachmentTab(proof) {
+    if (!proof) return activeTab();
+    if (!proof.valid() || !await proof.recheck() || !proof.valid()) return null;
+    return { id: proof.tabId, windowId: proof.windowId, url: proof.url };
+  }
+
+  async function waitForTabFocus(session) {
+    const until = performance.now() + 5000;
+    session.focusTimer = setTimeout(() => { if (live(session)) end(); }, 5000);
+    try {
+      while (live(session) && performance.now() < until) {
+        const owner = await api.windows.get(session.windowId);
+        if (!live(session) || !owner || performance.now() >= until) return false;
+        if (owner.focused) return await currentDocument(session) && performance.now() < until;
+        await delay(50);
+      }
+      return false;
+    } finally { clearTimeout(session.focusTimer); }
+  }
+
   async function bindAuthorizedDocument(session) {
     try {
       if ((session.retained && !await retainedSelectionMatches(session.retained, session.url))
@@ -265,31 +290,42 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
         if (live(session)) end();
         return;
       }
-      const tab = await activeTab();
+      const tab = await attachmentTab(session.proof);
       if (!live(session)) return;
       if (!sameTab(tab, session) || tab.url !== session.url) return end();
       const documentId = await witness(tab);
-      const after = await activeTab();
+      if (!live(session)) return;
+      const after = await attachmentTab(session.proof);
       if (!live(session)) return;
       if (!documentId || !sameTab(after, session) || after.url !== session.url) return end();
       session.documentId = documentId;
+      const state = session.reader || session.retained ? 'reader_attached' : session.portal ? 'portal_attached' : 'attached';
+      if (session.proof) {
+        if (!session.proof.valid() || !session.proof.commit()) return end();
+        session.proof = null;
+        // Let the popup return focus to the tab. Stay in binding so the
+        // existing one-frame queue cannot execute under toolbar authority.
+        session.resolve(state);
+        const ready = await waitForTabFocus(session);
+        if (!live(session)) return;
+        if (!ready) return end();
+      } else session.resolve(state);
       session.attached = true;
-      session.resolve(session.reader || session.retained ? 'reader_attached' : session.portal ? 'portal_attached' : 'attached');
       if (session.pending.length) runBound(session, session.pending.pop());
     } catch { if (live(session)) end(); }
   }
 
-  async function attach(verifyReceipt = false) {
+  async function attach(verifyReceipt = false, proof) {
     if (current || attaching) return 'unavailable';
     attaching = true;
     const token = ++generation;
     try {
-      const tab = await activeTab();
-      if (!tab || token !== generation) return 'unavailable';
+      const tab = await attachmentTab(proof);
+      if (!tab || token !== generation || (proof && !proof.valid())) return 'unavailable';
       const address = helloAddress(tab.url);
       const origin = address.origin;
       const port = api.runtime.connectNative(HOST_NAME);
-      const session = { port, tabId: tab.id, windowId: tab.windowId, url: tab.url, origin, sequence: 0, pending: [], verifyReceipt };
+      const session = { port, proof, tabId: tab.id, windowId: tab.windowId, url: tab.url, origin, sequence: 0, pending: [], verifyReceipt };
       current = session;
       session.timer = setTimeout(() => { if (live(session)) end(); }, lifetime);
       port.onDisconnect.addListener(() => {
@@ -299,6 +335,7 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
           session.receipt?.watch.close();
           session.resolve?.("unavailable");
           clearTimeout(session.timer);
+          clearTimeout(session.focusTimer);
         }
       });
       const accepted = new Promise(resolve => { session.resolve = resolve; });
@@ -324,7 +361,7 @@ export function browserSession(api, { delay = ms => new Promise(resolve => setTi
     } catch {
       if (token === generation) end();
       return 'unavailable';
-    } finally { attaching = false; }
+    } finally { if (token === generation) attaching = false; }
   }
 
   api.tabs.onRemoved.addListener(tabId => { if (current?.tabId === tabId) end(); });
@@ -356,10 +393,15 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
   const api = globalThis.chrome;
   const session = browserSession(api);
   const automatic = automaticReader(api);
+  const attachment = attachmentOwner(api, session, () => automatic.isOpen());
   const popup = api.runtime.getURL('browser-session.html');
   api.runtime.onConnect.addListener(port => {
+    if (port.name === 'attach_chosen_tab') {
+      attachment.observe(port, popup);
+      return;
+    }
     if (port.name === 'approved_read_open') {
-      automatic.observeOpen(port, popup, () => session.isOpen());
+      automatic.observeOpen(port, popup, () => session.isOpen() || attachment.isOpen());
       return;
     }
     if (port.name !== 'approved_read_decision') return;
@@ -381,6 +423,7 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
       return false;
     }
     if (exactKeys(message, ['type']) && message.type === 'end') {
+      attachment.end();
       session.end();
       automatic.end();
       respond({ state: 'ended' });
@@ -391,10 +434,6 @@ if (globalThis.chrome?.runtime?.onMessage && globalThis.chrome?.tabs) {
       automatic.approve(message.readId, message.granted).then(respond);
       return true;
     }
-    const requestedReceipt = exactKeys(message, ['type', 'verifyReceipt']) && message.verifyReceipt === true;
-    if (message?.type !== 'attach' || (!exactKeys(message, ['type']) && !requestedReceipt)) return false;
-    if (automatic.isOpen()) { respond({ state: 'unavailable' }); return false; }
-    session.attach(requestedReceipt).then(state => respond({ state }));
-    return true;
+    return false;
   });
 }

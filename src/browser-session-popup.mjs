@@ -23,10 +23,13 @@ function show(message, { idle = false, ending = false } = {}) {
   for (const control of starters) enable(control, idle);
   enable(stop, !ending);
   enable(allow, !!offer);
-  status.textContent = message;
+  // Keep the selected text node intact if a reply arrives while it is being read.
+  const selection = document.getSelection();
+  if (selection?.isCollapsed === false && selection.containsNode?.(status, true)) status.append(' ', message);
+  else status.textContent = message;
 }
 
-function action(control, perform) {
+function action(control, perform, { continuation = false } = {}) {
   const available = () => !dismissed && !control.hidden && control.getAttribute('aria-disabled') !== 'true';
   let blockedPress = false;
   control.addEventListener('pointerdown', event => {
@@ -37,7 +40,11 @@ function action(control, perform) {
   });
   control.addEventListener('click', event => {
     if (!event.isTrusted || !available() || event.detail > 1 || (event.detail > 0 && blockedPress)) return;
-    void perform(++version);
+    if (continuation || control === attach || control === withReceipt) {
+      if (event.button !== 0 || ![0, 1].includes(event.detail) || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+    }
+    if (!continuation && control !== stop) clearReceipt();
+    void perform(continuation ? version : ++version);
   });
 }
 
@@ -237,6 +244,8 @@ action(allow, async turn => {
 });
 
 action(stop, async turn => {
+  attachment?.dispose();
+  clearReceipt();
   retireOpening();
   clearOffer();
   show('Ending the browser session…', { ending: true });
@@ -254,6 +263,8 @@ action(stop, async turn => {
 window.addEventListener('pagehide', () => {
   dismissed = true;
   version++;
+  attachment?.dispose();
+  clearReceipt();
   retireOpening();
   clearOffer();
 });
@@ -275,27 +286,204 @@ const attach = document.querySelector('#attachment');
 const withReceipt = document.querySelector('#attachment-with-receipt');
 starters.push(attach, withReceipt);
 
-async function attachTab(turn, requestReceipt) {
-  show('Checking the current tab…');
-  let verifyReceipt = false;
-  if (requestReceipt) {
+const details = document.querySelector('#receipt-details');
+const receiptOrigin = document.querySelector('#receipt-origin');
+const allowReceipt = document.querySelector('#allow-receipt');
+const cancelReceipt = document.querySelector('#cancel-receipt');
+const declined = 'Receipt verification is off. This tab is unattached. Choose Attach this tab to continue without verification.';
+const lost = 'Kareero could not confirm the tab. Return to the tab you want and start again.';
+const ineligible = 'Open a Lever application form to verify a receipt. You can also choose Attach this tab without verification.';
+const clock = () => performance.timeOrigin + performance.now();
+const validId = id => Number.isSafeInteger(id) && id >= 0;
+const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
+let attachment = null;
+
+function clearReceipt() {
+  const selection = document.getSelection();
+  if (selection?.isCollapsed !== false || !selection.containsNode?.(details, true)) {
+    details.hidden = true;
+    receiptOrigin.textContent = '';
+  }
+  for (const control of [allowReceipt, cancelReceipt]) {
+    enable(control, false);
+    control.hidden = control !== document.activeElement;
+  }
+}
+
+function attachTab(turn, receipt) {
+  const start = receipt ? withReceipt : attach;
+  let deadline = Math.floor(clock()) + 5000;
+  let phase = 'choosing', windowId, tabId, port, timer, sample;
+  let initiator = document.activeElement === start ? start : null;
+  const removals = [];
+  const owner = { dispose, request, cancel };
+  attachment = owner;
+  const live = () => attachment === owner && current(turn) && clock() < deadline;
+  const visible = () => document.visibilityState === 'visible' && document.hasFocus() &&
+    window.top === window && chrome.extension.getViews({ type: 'popup' }).includes(window);
+  const selected = () => document.getSelection()?.isCollapsed === false;
+  function follow(next) {
+    if (initiator && document.activeElement === initiator && document.hasFocus() && !selected()) next.focus();
+    initiator = null;
+  }
+  function dispose() {
+    if (attachment !== owner) return;
+    attachment = null;
+    clearTimeout(timer);
+    for (const remove of removals) remove();
+    try { port?.disconnect(); } catch { /* Already closed. */ }
+  }
+  function finish(message) {
+    if (attachment !== owner) return;
+    dispose();
+    show(message, { idle: true });
+    follow(attach);
+    clearReceipt();
+  }
+  function fail() { finish(lost); }
+  function bound(end) {
+    deadline = end;
+    clearTimeout(timer);
+    timer = setTimeout(fail, Math.max(0, Math.ceil(end - clock())));
+  }
+  function watch(event, fn) {
+    event.addListener(fn);
+    removals.push(() => event.removeListener(fn));
+  }
+  function listen(target, type, fn) {
+    target.addEventListener(type, fn);
+    removals.push(() => target.removeEventListener(type, fn));
+  }
+  // The host window may report unfocused while its toolbar popup has focus.
+  // Never infer that exception from a window ID alone.
+  async function checkTab() {
+    if (!live() || !visible()) return false;
+    const host = await chrome.windows.getCurrent();
+    if (!live() || !visible() || !validId(host?.id) || host.type !== 'normal' || host.incognito !== false ||
+        (windowId !== undefined && host.id !== windowId)) return false;
+    windowId = host.id;
+    const tabs = await chrome.tabs.query({ active: true, windowId });
+    if (!live() || !visible() || !Array.isArray(tabs) || tabs.length !== 1) return false;
+    const tab = tabs[0];
+    if (!validId(tab?.id) || tab.windowId !== windowId || tab.active !== true || tab.incognito !== false ||
+        tab.status === 'loading' || tab.discarded || tab.pendingUrl ||
+        (tabId !== undefined && tab.id !== tabId)) return false;
+    tabId = tab.id;
+    return true;
+  }
+  async function choose() {
     try {
-      verifyReceipt = await chrome.permissions.request({ permissions: ['webRequest'] }) === true;
-    } catch { /* Keep the ordinary attachment path without receipt verification. */ }
-    if (!current(turn)) return;
+      if (!await checkTab() || !live() || !visible()) return fail();
+      phase = 'initial-proof';
+      port.postMessage({ type: 'choose_tab', windowId, tabId, receipt, expiresAt: deadline });
+    } catch { fail(); }
+  }
+  async function challenge(event) {
+    try {
+      const data = event.data;
+      if (!['initial-proof', 'final-proof'].includes(phase) || !live() ||
+          event.source?.scriptURL !== chrome.runtime.getURL('browser-session.mjs') ||
+          !exact(data, ['type', 'sample', 'windowId', 'tabId']) || data.type !== 'check_attachment_popup' ||
+          data.windowId !== windowId || data.tabId !== tabId || data.sample === sample ||
+          typeof data.sample !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(data.sample)) return fail();
+      const awaitingOffer = phase === 'initial-proof' && receipt;
+      phase = 'checking';
+      sample = data.sample;
+      if (!await checkTab() || !live() || !visible()) return fail();
+      phase = awaitingOffer ? 'awaiting-offer' : 'binding';
+      port.postMessage({ type: 'attachment_popup_checked', sample, focused: true });
+    } catch { fail(); }
+  }
+  function reply(value) {
+    if (!live() || !visible()) return fail();
+    if (phase === 'awaiting-offer' && exact(value, ['state', 'origin']) && value.state === 'receipt_offer' &&
+        ['https://jobs.lever.co', 'https://jobs.eu.lever.co'].includes(value.origin)) {
+      phase = 'offered';
+      bound(Math.floor(clock()) + 45_000);
+      receiptOrigin.textContent = value.origin;
+      details.hidden = allowReceipt.hidden = cancelReceipt.hidden = false;
+      enable(allowReceipt, true);
+      enable(cancelReceipt, true);
+      show('Choose whether to allow receipt verification.');
+      follow(allowReceipt);
+      return;
+    }
+    if (!exact(value, ['state'])) return fail();
+    if (value.state === 'ineligible' && phase === 'awaiting-offer') return finish(ineligible);
+    if (phase !== 'binding' || !['attached', 'reader_attached', 'portal_attached'].includes(value.state)) return fail();
+    dispose();
+    clearReceipt();
+    show(value.state === 'portal_attached' ? 'Tab attached to Kareero. Returning to the portal.'
+      : value.state === 'reader_attached' ? 'Tab attached for read-only observation. Results appear in Kareero.'
+      : 'Tab attached to Kareero.');
+    window.close();
+  }
+  function cancel() {
+    initiator = cancelReceipt;
+    finish(declined);
+  }
+  async function request() {
+    initiator = allowReceipt;
+    try {
+      if (phase !== 'offered' || !live() || !visible()) return fail();
+      phase = 'prompt';
+      enable(allowReceipt, false);
+      show('Waiting for your receipt decision…');
+      port.postMessage({ type: 'request_receipt' });
+      if (!live() || phase !== 'prompt') return fail();
+      const granted = await chrome.permissions.request({ permissions: ['webRequest'] });
+      if (!live()) return fail();
+      if (granted !== true) return finish(declined);
+      phase = 'returning';
+      resume();
+    } catch { finish(declined); }
+  }
+  async function resume() {
+    if (phase !== 'returning' || !document.hasFocus()) return;
+    phase = 'rechecking';
+    const expiresAt = Math.floor(clock()) + 5000;
+    try {
+      if (!await checkTab() || !live() || !visible() || clock() >= expiresAt) return fail();
+      phase = 'final-proof';
+      bound(expiresAt);
+      enable(cancelReceipt, false);
+      show('Attaching the chosen tab…');
+      port.postMessage({ type: 'receipt_granted', expiresAt });
+    } catch { fail(); }
   }
   try {
-    const reply = await chrome.runtime.sendMessage(verifyReceipt ? { type: 'attach', verifyReceipt: true } : { type: 'attach' });
-    if (!current(turn)) return;
-    if (reply?.state === 'portal_attached' || reply?.state === 'reader_attached') {
-      show(reply.state === 'portal_attached' ? 'Tab attached to Kareero. Returning to the portal.'
-        : 'Tab attached for read-only observation. Results appear in Kareero.');
-      window.close();
-    } else show(reply?.state === 'attached' ? 'Tab attached to Kareero.' : unavailable);
-  } catch { if (current(turn)) show(unavailable); }
+    show('Checking the current tab…');
+    if (!visible()) return fail();
+    port = chrome.runtime.connect({ name: 'attach_chosen_tab' });
+    bound(deadline);
+    listen(window, 'blur', () => { if (phase !== 'prompt') fail(); });
+    listen(window, 'focus', resume);
+    listen(document, 'visibilitychange', () => { if (document.visibilityState !== 'visible') fail(); });
+    listen(document, 'focusin', () => { if (document.activeElement !== initiator) initiator = null; });
+    listen(document, 'selectionchange', () => { if (selected()) initiator = null; });
+    watch(chrome.tabs.onActivated, info => { if (windowId === undefined || info.windowId === windowId) fail(); });
+    watch(chrome.windows.onRemoved, id => { if (windowId === undefined || id === windowId) fail(); });
+    watch(chrome.tabs.onRemoved, id => { if (tabId === undefined || id === tabId) fail(); });
+    watch(chrome.tabs.onDetached, id => { if (tabId === undefined || id === tabId) fail(); });
+    watch(chrome.tabs.onReplaced, (added, id) => { if (tabId === undefined || added === tabId || id === tabId) fail(); });
+    watch(chrome.tabs.onUpdated, (id, change) => {
+      if ((tabId === undefined || id === tabId) && (change.status === 'loading' || 'url' in change || change.discarded)) fail();
+    });
+    watch(chrome.windows.onFocusChanged, id => {
+      if (id === (chrome.windows.WINDOW_ID_NONE ?? -1) && ['prompt', 'returning'].includes(phase)) return;
+      if (windowId === undefined || id !== windowId) fail();
+    });
+    watch(port.onDisconnect, fail);
+    watch(port.onMessage, reply);
+    listen(navigator.serviceWorker, 'message', challenge);
+    void choose();
+  } catch { fail(); }
 }
 
 action(attach, turn => attachTab(turn, false));
 action(withReceipt, turn => attachTab(turn, true));
+action(allowReceipt, () => attachment?.request(), { continuation: true });
+action(cancelReceipt, () => attachment?.cancel(), { continuation: true });
 
 void recover(version);
