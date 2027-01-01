@@ -379,8 +379,10 @@ export function createDeliveryBroker({
     if (!result || result.outcome === 'UNAVAILABLE') {
       return projection(retainedOutcome(record), record, result?.currentSlot ?? unknownSlot);
     }
-    if (record.initialRefused || (result.receipt && result.receipt.committedExchangeId !== attemptExchangeId) ||
-      (knownReceipt && knownReceipt.commitReceiptId !== result.receipt?.commitReceiptId)) {
+    // A reply without a receipt does not contradict a retained one: Kareero's
+    // data can be removed or restored after it confirmed the send.
+    if (record.initialRefused || (result.receipt && (result.receipt.committedExchangeId !== attemptExchangeId ||
+      (knownReceipt && knownReceipt.commitReceiptId !== result.receipt.commitReceiptId)))) {
       return projection(retainedOutcome(record), record, unknownSlot);
     }
     if (!record.receipt && result.receipt) await rememberReceipt(record, result.receipt);
@@ -389,9 +391,11 @@ export function createDeliveryBroker({
     const grant = excludedGrantIds.includes(result.retryExchangeId) ? null : result.retryExchangeId;
     status = {
       operationId, payloadSha256, attemptExchangeId, approvedAt, grant,
-      replaceable: result.currentSlot.state === 'EMPTY' && !!confirmedReceipt(record),
+      // A verified reply sees an empty inbox only with this send's receipt or
+      // with proof that it was not recorded. Both allow a newly reviewed send.
+      replaceable: result.currentSlot.state === 'EMPTY',
     };
-    return projection(result.outcome, record, result.currentSlot);
+    return projection(confirmedReceipt(record) ? 'RECORDED_FOR_THIS_SEND' : result.outcome, record, result.currentSlot);
   }
 
   async function perform(message, lifetime) {

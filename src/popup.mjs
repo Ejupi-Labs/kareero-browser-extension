@@ -60,10 +60,10 @@ function normalizedDelivery(value, fresh = false) {
   if (value.received && ['EMPTY', 'VERIFIED_EMPTY_NOT_COMMITTED'].includes(value.outcome)) return null;
   if (!fresh) slot = null;
   const canRetry = fresh && value.canRetry && !value.received && value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' && slot?.state === 'EMPTY';
-  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.outcome === 'SUPPORT_UNAVAILABLE' || value.received);
+  const canSend = value.canSend && (value.outcome === 'EMPTY' || value.outcome === 'STALE_PREVIEW' || value.outcome === 'BUSY_REFUSED' || value.outcome === 'NOT_DISPATCHED' || value.outcome === 'SUPPORT_UNAVAILABLE' || value.outcome === 'VERIFIED_EMPTY_NOT_COMMITTED' || value.received);
   return {outcome: value.outcome, currentSlot: slot, received: value.received, priorReceived: value.priorReceived, canCheck: value.canCheck, canRetry, canSend, retryToken: canRetry ? value.retryToken : null, operationToken: value.operationToken};
 }
-function deliveryCopy(state, checked, freshPreview) {
+function deliveryCopy(state, checked, freshPreview, retryOffered) {
   if (!state || state.outcome === 'EMPTY') return '';
   if (state.outcome === 'SUPPORT_UNAVAILABLE') {
     const earlier = state.received ? ' The earlier receipt is still available.' :
@@ -88,13 +88,16 @@ function deliveryCopy(state, checked, freshPreview) {
     }
   } else {
     const copy = {
-      UNCONFIRMED: freshPreview && state.canCheck
-        ? 'Couldn’t confirm the previous send. Check its status before sending this listing.'
-        : 'Couldn’t confirm this send. Check Kareero before trying again.',
-      IDENTICAL_ALREADY_WAITING: 'A matching listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
-      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      UNCONFIRMED: checked
+        ? `Couldn’t confirm ${freshPreview ? 'the previous' : 'this'} send. Check again. If this stays, update Kareero and pair this browser again.`
+        : freshPreview && state.canCheck
+          ? 'Couldn’t confirm the previous send. Check its status before sending this listing.'
+          : 'Couldn’t confirm this send. Check Kareero before trying again.',
+      IDENTICAL_ALREADY_WAITING: 'A matching listing was waiting in Kareero when this send was checked. Review the Browser inbox in Kareero, then check again.',
+      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.',
       VERIFIED_EMPTY_NOT_COMMITTED: 'This send was not recorded and no listing was waiting at the last check.' +
-        (freshPreview ? ' You can’t retry the previous send with this preview.' : ''),
+        (freshPreview ? state.canSend ? ' You can send this listing.' : ' You can’t retry the previous send with this preview.'
+          : retryOffered ? '' : ' Read a listing to start a new send.'),
       UNAVAILABLE: 'Kareero is unavailable or the send could not be checked. Keep this listing open and try again later.',
       INVALID_INPUT: 'This listing couldn’t be sent. Read it again before trying.',
       BUSY_REFUSED: state.canSend
@@ -128,7 +131,9 @@ export function createController({api, view, delivery = null, timeoutMs = 8000, 
     const result = arrived ? 'Listing saved. Open Browser inbox in Kareero to choose a goal.'
       : deliveryState?.outcome === 'UNAVAILABLE' && !history
       ? 'Kareero delivery is unavailable. You can keep viewing the listing.'
-      : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture);
+      : deliveryCopy(deliveryState, deliveryChecked, previous && !!capture,
+        // While a Read is running, whether Retry will stay is not yet known.
+        canRetry || readState === 'reading' && !!deliveryState?.canRetry);
     const earlierReceipt = priorReceipt && !deliveryState?.received;
     const summary = previous && !['PREVIOUS_CHECK_REQUIRED', 'SUPPORT_UNAVAILABLE'].includes(deliveryState.outcome) ? `Previous send: ${result}` : result;
     const deliveryMessage = earlierReceipt ? `An earlier send reached Kareero on this device. ${summary}`.trim() : summary;

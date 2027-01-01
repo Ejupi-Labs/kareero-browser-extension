@@ -1258,14 +1258,126 @@ test('only a confirmed empty replacement or a fresh refusal allows a new reviewe
     assert.equal(calls[3].operationId, second);
     assert.equal(calls[3].payloadSha256, calls[2].payloadSha256);
     assert.equal(view().delivery.retry, false);
-    assert.equal(view().delivery.send, committed);
+    assert.equal(view().delivery.send, true);
     await controller.retry();
     await controller.send();
     assert.deepEqual(calls.map(x => [x.operationId, x.kind]), [
-      [operationId, 'SUBMIT'], [operationId, 'STATUS'], [second, 'SUBMIT'], [second, 'STATUS'],
-      ...(committed ? [[third, 'SUBMIT']] : []),
+      [operationId, 'SUBMIT'], [operationId, 'STATUS'], [second, 'SUBMIT'], [second, 'STATUS'], [third, 'SUBMIT'],
     ]);
-    if (committed) assert.notEqual(calls[4].payloadSha256, calls[2].payloadSha256);
+    assert.notEqual(calls[4].payloadSha256, calls[2].payloadSha256);
+  });
+});
+
+const hours = count => count * 60 * 60 * 1000;
+const otherPage = { observation: { ...observation, title: 'Synthetic Field Coordinator', observedAt: observedCheck },
+  binding: { tabId: 7, windowId: 3, documentId: 'another-listing' } };
+const notRecorded = (sent, grant) => answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: empty, retryExchangeId: grant });
+
+test('a verified not-recorded answer lets one newly reviewed listing replace an attempt of any age', async t => {
+  for (const [name, age, restart] of [['recent', 0, false], ['30 hours old', hours(30), false],
+    ['after a background restart', 0, true]]) await t.test(name, async () => {
+    const h = harness();
+    h.clock(checkMs - age);
+    h.host(() => null);
+    assert.equal((await h.broker(message('send', capture))).outcome, 'UNCONFIRMED');
+    h.clock(checkMs);
+    const broker = restart ? h.create() : h.broker;
+    const grant = id(80);
+    h.host(sent => notRecorded(sent, grant));
+    const checked = await broker(message('check'));
+    assert.equal(checked.outcome, 'VERIFIED_EMPTY_NOT_COMMITTED');
+    assert.equal(checked.canSend, true);
+    assert.equal(checked.canRetry, age === 0);
+    assert.deepEqual(Object.keys(h.share()).sort(), ['approvedAt', 'attemptExchangeId', 'initialRefused', 'operationId', 'payloadSha256', 'prepared', 'priorReceipt', 'receipt', 'version']);
+    h.host(() => null);
+    const next = await broker(message('send', otherPage, null, id(60)));
+    assert.equal(next.outcome, 'UNCONFIRMED');
+    assert.equal(next.operationToken, id(60));
+    assert.equal(next.canSend, false);
+    assert.equal(next.canRetry, false);
+    assert.equal((await broker(message('retry', capture, grant))).canRetry, false);
+    assert.equal((await broker(message('send', capture, null, id(61)))).canSend, false);
+    assert.deepEqual(h.outbound.map(sent => [sent.kind, sent.operationId]),
+      [['SUBMIT', operationId], ['STATUS', operationId], ['SUBMIT', id(60)]]);
+    assert.notEqual(h.outbound[2].exchangeId, grant);
+  });
+});
+
+test('permission to replace is forgotten with the background script until another Check', async () => {
+  const h = harness();
+  h.host(() => null);
+  await h.broker(message('send', capture));
+  h.host(sent => notRecorded(sent, id(80)));
+  assert.equal((await h.broker(message('check'))).canSend, true);
+  const restarted = h.create();
+  assert.equal((await restarted(message('load'))).canSend, false);
+  assert.equal((await restarted(message('send', otherPage, null, id(60)))).outcome, 'PREVIOUS_CHECK_REQUIRED');
+  assert.equal((await restarted(message('check'))).canSend, true);
+  assert.deepEqual(h.outbound.map(sent => sent.kind), ['SUBMIT', 'STATUS', 'STATUS']);
+});
+
+test('a second popup on another page sends its own listing after checking the lost one', async t => {
+  const next = id(60);
+  const surface = await popupSurface(sent => {
+    if (sent.kind === 'STATUS') return answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', {
+      currentSlot: freshEmpty(), retryExchangeId: id(80),
+    });
+    return sent.operationId === next
+      ? answer(sent, 'COMMITTED', { commitReceiptId: receiptId, committedExchangeId: sent.exchangeId }) : undefined;
+  }, [operationId, next]);
+  const { calls, controller, view, faults, reopenPopup, setObservedAt } = surface;
+  await controller.read();
+  await controller.send();
+  controller.dispose();
+  const second = await reopenPopup();
+  t.after(() => second.dispose());
+  faults.currentTitle = 'Synthetic Field Coordinator';
+  setObservedAt(observedCheck);
+  await second.read();
+  assert.equal(view().delivery.send, false);
+  await second.check();
+  assert.equal(view().delivery.send, true);
+  assert.equal(view().delivery.retry, false);
+  await second.send();
+  assert.deepEqual(calls.map(call => [call.kind, call.operationId]),
+    [['SUBMIT', operationId], ['STATUS', operationId], ['SUBMIT', next]]);
+  assert.equal(calls[2].payload.title, 'Synthetic Field Coordinator');
+  assert.match(view().delivery.message, /reached Kareero/);
+});
+
+test('a held receipt stays true when Kareero no longer has the listing, and the attempt can be replaced', async () => {
+  const h = harness();
+  h.host(sent => answer(sent, 'COMMITTED', commit));
+  await h.broker(message('send', capture));
+  const stored = structuredClone(h.share());
+  h.host(sent => notRecorded(sent, id(80)));
+  const checked = await h.broker(message('check'));
+  assert.equal(checked.outcome, 'RECORDED_FOR_THIS_SEND');
+  assert.equal(checked.received, true);
+  assert.deepEqual(checked.currentSlot, empty);
+  assert.equal(checked.canSend, true);
+  assert.equal(checked.canRetry, false);
+  assert.equal(checked.retryToken, null);
+  assert.deepEqual(h.share(), stored);
+  assert.equal((await h.broker(message('retry', capture, id(80)))).canRetry, false);
+  h.host(sent => answer(sent, 'COMMITTED', { commitReceiptId: id(91), committedExchangeId: sent.exchangeId }));
+  assert.equal((await h.broker(message('send', otherPage, null, id(60)))).received, true);
+  assert.deepEqual(h.share().priorReceipt, { operationId, payloadSha256: digest, ...commit });
+  assert.deepEqual(h.outbound.map(sent => sent.kind), ['SUBMIT', 'STATUS', 'SUBMIT']);
+});
+
+test('an answer with a different receipt permits nothing', async t => {
+  for (const [name, edit] of [['another receipt', { commitReceiptId: id(91) }],
+    ['another exchange', { committedExchangeId: id(92) }]]) await t.test(name, async () => {
+    const h = harness();
+    h.host(sent => answer(sent, 'COMMITTED', commit));
+    await h.broker(message('send', capture));
+    h.host(sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { ...commit, ...edit, currentSlot: empty }));
+    const checked = await h.broker(message('check'));
+    assert.equal(checked.received, true);
+    assert.equal(checked.canSend, false);
+    assert.equal((await h.broker(message('send', otherPage, null, id(60)))).canSend, false);
+    assert.deepEqual(h.outbound.map(sent => sent.kind), ['SUBMIT', 'STATUS']);
   });
 });
 
