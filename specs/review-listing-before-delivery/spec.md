@@ -56,7 +56,7 @@ Use the warm neutral canvas and existing light and dark palettes, system type, a
   - When the old action disappears and no eligible delivery control can take its place, retain the named **Delivery result** group. Convey its visible previous-send qualification, outcome and any next step once. Count repetitions inside one spoken sentence as well as multiple speech requests. Keep the next safe keyboard destination.
   With a keyboard action still in control, the installed reader must convey one complete Read, Send, Check or Retry outcome, including the applicable next step. Count both a description spoken on focus and a live announcement. A silent result and a repeated receipt both fail. Preserve later focus, scrolling, selection and the description available on returning to an action.
 - **FR-006 · Explicit delivery.** Only trusted **Send to Kareero** on the eligible, current reviewed capture starts a new send. Keep pending controls stable and guard against duplicate activation. Distinguish confirmed receipt from the last observation of inbox occupancy. Identify the local Browser inbox and the next desktop step on confirmation. An occupied slot, matching title, rejection or uncertain reply cannot establish receipt. Do not promise an item still awaits review after it has moved.
-- **FR-007 · Recovery.** **Check review status** inspects the original operation without submitting. Reopening uses only retained recovery evidence. Attribute any confirmed receipt to its own attempt. Require a new Check for occupancy and never restore a Retry grant from storage. A new Check supersedes the prior occupancy and grant. If an earlier receipt, a later uncertain send and a fresh same-title preview coexist, only the uncertain send owns Check. The fresh preview follows the existing replacement rules. Permit **Retry send** only on trusted activation with the same still-live capture after Check confirms an empty inbox and an uncommitted attempt with a valid one-use grant. Keep the original operation and payload. Revocation, expiry, stale preview, newer capture or closure preclude that Retry. Preserve an attributed late result or bound predecessor refusal. Never let an obsolete Check confer authority on a newer preview.
+- **FR-007 · Recovery.** **Check review status** inspects the original operation without submitting. Reopening uses only retained recovery evidence. Attribute any confirmed receipt to its own attempt. Require a new Check for occupancy and never restore a Retry grant from storage. A new Check supersedes the prior occupancy and grant. If an earlier receipt, a later uncertain send and a fresh same-title preview coexist, only the uncertain send owns Check. The fresh preview follows the existing replacement rules. Permit **Retry send** only on trusted activation with the same still-live capture after Check confirms an empty inbox and an uncommitted attempt with a valid one-use grant. Keep the original operation and payload. Revocation, expiry, stale preview, newer capture or closure preclude that Retry. Preserve an attributed late result or bound predecessor refusal. Never let an obsolete Check confer authority on a newer preview. A Check that verifies an empty inbox, with this send’s receipt or with proof that it was not recorded, allows a newly reviewed send to replace the attempt, as [Settle a send that left no record](#settle-a-send-that-left-no-record) states.
 - **FR-008 · Compatibility.** Preserve preview-only Firefox and Safari, paired Firefox and Chromium, each package’s existing capability checks and the two separate Chrome Companion interfaces. Retain existing extraction, validation, manifests, storage, protocol, host and installed data. No new site access, persistence, telemetry, desktop action or application authority.
 
 ## Success criteria
@@ -130,3 +130,49 @@ A person who has just read pairing help can close it from the keyboard, see wher
 After a change at the same address, the person returning from pairing help needs to read why the previous listing is gone. In the measured paired Firefox layout at 320 × 389 and doubled text, keep the full warning, Read, permission answer and collapsed summary together, including the complete active outline. Verify the initial recovery, the collapsed guide after scrolling and both reverse release orders in both themes. This is the existing [changed-page return](#recover-the-focused-action-after-reading-pairing-help). A release the browser cannot identify still authorizes no scripted movement.
 
 Keep all wording, text size, normal scaling, selection, margins between controls, minimum targets, focus clearance and the original disclosure. Longer content still scrolls in the document. Preserve the existing priority when a group genuinely cannot fit. Keep ordinary first use, other permission states, the refreshed identity and the decision to Send unchanged.
+
+## Settle a send that left no record
+
+Kareero on the desktop can be stopped while it saves, or a send can fail to reach it at all. The browser then holds an attempt with no answer. When I check it, I learn whether it arrived, and I can go on without clearing any data.
+
+### Rules
+
+- **Verified means replaceable.** Only a verified Check reply can report an empty inbox for an attempt: either with the receipt of that send, or with proof that it was not recorded. Either reply allows one newly reviewed, explicitly sent listing to replace the attempt. This holds for an attempt of any age. A reply that reports another listing waiting, an unknown inbox, no answer, an answer for another exchange or a receipt that differs from the retained one allows nothing.
+- **A retained receipt stays true.** A verified reply without a receipt does not contradict a receipt the browser already holds. The popup keeps saying that the send reached Kareero and reports what the Check saw in the inbox. This covers desktop data that was removed or restored after the send.
+- **Nothing new is stored.** The permission to replace lives in the memory of the background script, like a Retry grant. After the popup is reopened, or the browser unloads the script, I press Check once more. The stored record keeps its present fields, so the previous extension can still read it.
+- **Retry keeps its limits.** Retry needs the original preview in the same popup, a live one-use grant and an approval less than 24 hours old. An older attempt can be verified as not recorded and replaced, with no Retry. A new send discards any earlier grant before it sends anything.
+- **One action at a time.** A popup offers either Send for a newly read listing or Retry for the original preview, never both.
+- **No second copy by itself.** Nothing is sent without a click. The browser reports “not recorded” only from a verified reply. Kareero keeps a record of a Check before it answers, so a copy of the original send that arrives later is refused. One limit remains: removing or restoring the Kareero inbox file removes these records. A send still held by a stalled program at that same moment could then be saved into the new file.
+
+### What the popup says and permits
+
+“Checked” means that I pressed **Check review status**. Send means that I read a listing and send that one.
+
+| What happened to the send | Answer to a Check | Popup says | Next step |
+| --- | --- | --- | --- |
+| Held back before it left the browser | Not asked | This send didn’t reach Kareero. | Send |
+| Held back because the page changed, and the earlier send must be checked again | Not asked | This preview couldn’t be sent. Read the listing again before trying. After the reading: Check the previous send before sending this listing. | Read, Check, then Send |
+| Never reached Kareero, stopped while saving, or could not be saved | Not recorded, inbox empty | A | Same popup: Retry. Another reading: Send |
+| Older than 24 hours, or the computer clock changed | Not recorded, inbox empty | A | Send. Retry only while the approval is less than 24 hours old |
+| Any unsaved send while another listing waits | Another listing waits | B | File that listing in Kareero, Check, then Send |
+| Saved, answer lost, still waiting | Receipt, inbox occupied | This send reached Kareero on this device. The listing was waiting at the last check. | Review the Browser inbox, Check, then Send |
+| Saved, answer lost, already filed | Receipt, inbox empty | This send reached Kareero on this device. No listing was waiting at the last check. | Send |
+| Receipt held, but Kareero’s data was removed or restored | Not recorded, inbox empty | This send reached Kareero on this device. No listing was waiting at the last check. | Send |
+| Kareero still busy, missing, or unable to answer | No verified answer | D | Check again |
+
+| | When | Text |
+| --- | --- | --- |
+| A | Verified as not recorded | “This send was not recorded and no listing was waiting at the last check.” With another listing read, add “You can send this listing.” With nothing read and no Retry, add “Read a listing to start a new send.” With Retry, add nothing. A Read that begins while Retry is offered adds nothing until it ends. |
+| B | Another listing waits | “A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.” For an identical listing: “A matching listing was waiting in Kareero when this send was checked. Review the Browser inbox in Kareero, then check again.” |
+| D | A Check could not settle it | “Couldn’t confirm this send. Check again. If this stays, update Kareero and pair this browser again.” With another listing read, say “the previous send”. When the reply still saw the inbox, keep the sentence that says whether a listing was waiting. |
+| D with a receipt | A Check could not settle the inbox, and another listing is read | “This send reached Kareero on this device.” Then the sentence about the inbox, then “Check again. If this stays, update Kareero and pair this browser again.” |
+
+Each answer replaces the visible result once. Keyboard focus stays on Check, and a newly offered Send or Retry is reached in the ordinary Tab order. Permission, focus and announcement rules in FR-003 to FR-005 are unchanged.
+
+### Older Kareero
+
+An installed Kareero that does not keep a record of a Check answers as before. It verifies only attempts it already knows, and leaves the others unconfirmed with text D, which leads to the update. Pairing again is part of the update, because the browser pairing keeps its own copy of the desktop program. This extension is released before the Kareero version that records a Check.
+
+| Criterion | Pass condition |
+| --- | --- |
+| **SC-007** | In `tests/listing-delivery.test.mjs` a verified answer allows exactly one newly reviewed send, for an attempt of 30 hours, after a background restart, in a second popup on another page and with a retained receipt whose data was removed. An answer with a different receipt allows nothing. In `tests/popup.test.mjs` texts A, B and D appear as above, exactly one of Send and Retry is offered, focus stays on Check and the changed result is announced once. A Check that sees a waiting listing allows nothing. After a send held back because the page changed, a new reading says to check the previous send. A Read that begins without Retry leaves the result unchanged while it runs. |

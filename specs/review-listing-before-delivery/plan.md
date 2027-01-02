@@ -39,7 +39,7 @@ Preserve unrelated presentations, including Chromium, Read recovery, permission 
 
 ## State and authority
 
-Preserve the [client](../../src/listing-delivery-client.mjs), [broker](../../src/listing-delivery-background.mjs), [Firefox background](../../src/firefox-listing-background.mjs) and [v1 messages](../../src/listing-delivery-protocol.mjs). Render the existing evidence and eligibility. A visual state never authorizes an action.
+Preserve the [client](../../src/listing-delivery-client.mjs), [broker](../../src/listing-delivery-background.mjs), [Firefox background](../../src/firefox-listing-background.mjs) and [v1 messages](../../src/listing-delivery-protocol.mjs). Render the existing evidence and eligibility. A visual state never authorizes an action. The broker keeps these files’ stored record and messages, and its replacement decision follows [Settle a send that left no record](spec.md#settle-a-send-that-left-no-record): a verified reply that saw an empty inbox permits one newly reviewed send.
 
 | Evidence | Presentation and next step |
 | --- | --- |
@@ -47,10 +47,10 @@ Preserve the [client](../../src/listing-delivery-client.mjs), [broker](../../src
 | Valid capture | Show the role, employer, source and time, then the relevant action. In delivery packages keep the destination visible. Make the exact outbound values inspectable before Send. Pairing help remains secondary. |
 | Firefox checking, off, unavailable or revoked | Keep the current valid preview readable. Explain checking, how to Allow when supported or how to reopen and check again. Withhold transmission until all three permissions are effective. Never infer a grant from prompt closure. Invalidate popup Retry eligibility when permission is lost. Accept no grant from a Check begun before loss, even after regrant. Retain attributable receipt evidence independently. A new explicit eligible Check is required to offer Retry again. |
 | Confirmed | “Reached Browser inbox on this device.” Direct the person to review it in Kareero. A subsequent Check separately reports matching, empty, another listing or unknown at the last check. Keep the receipt even if the item has moved. |
-| Unconfirmed, matching listing already waiting or different listing waiting | Identify the uncertainty or occupied inbox. Suggest checking the attempt or reviewing the desktop as applicable. These outcomes alone confer no receipt or Retry. |
+| Unconfirmed, matching listing already waiting or different listing waiting | Identify the uncertainty or occupied inbox. Suggest checking the attempt or reviewing the desktop as applicable. After a Check that settles nothing, say to check again and, if that stays, to update Kareero and pair the browser again. These outcomes alone confer no receipt, Retry or replacement. |
 | First Send refused or locally withheld | Distinguish a proven initial busy refusal from a prepared operation confirmed locally as never dispatched. Offer Check or fresh Read only as the broker permits. Local readback may need no native exchange. |
 | Retry refused, stale or invalid | Preserve the original operation and its Check when available. A busy Retry cannot establish that the initial Send was refused or make the operation replaceable. Require a fresh eligible Read for stale evidence. |
-| Verified empty and uncommitted | Allow Retry only with the broker’s live grant, original capture and same operation. Check supersedes an earlier grant even if its reply is lost. An empty inbox alone cannot enable Retry. |
+| Verified empty and uncommitted | Allow Retry only with the broker’s live grant, original capture and same operation. Allow Send only for a newly reviewed capture. Offer one of the two, never both. With neither, say to read a listing. Check supersedes an earlier grant even if its reply is lost. An empty inbox alone cannot enable Retry. |
 | A newer observation or reopened popup | Separate Previous send from the current preview. Keep Check attached to the one operation the broker makes checkable. A bound predecessor refusal restores that Check and fences the superseded Check. Preserve the newer observation. A late ordinary Check cannot restore obsolete occupancy or grant. A closed popup has no continuation. |
 
 ### Three simultaneous observations
@@ -59,7 +59,7 @@ Use A, B and C as test names only. A was confirmed and is now represented solely
 
 ### What an admitted Retry proves
 
-The [receiver’s decision](https://github.com/Ejupi-Labs/kareero-harness/blob/ff4febfde1b317bfef4c4fb49151dbb6748500d6/src-tauri/crates/listing-inbox/src/store.rs#L336-L448) distinguishes admission and grant consumption from a listing commit. An operation the receiver has never seen cannot get a grant from an empty inbox. For an admitted uncommitted operation, a fresh empty STATUS can issue a grant. Converting its exchange to SUBMIT while another listing is waiting can consume that grant without committing a listing. Conversely a commit can survive a lost reply. Render only what the current operation’s verified reply establishes. Keep attempted transport, grant use, committed record, receipt and visible outcome separately attributable.
+The [receiver’s decision](https://github.com/Ejupi-Labs/kareero-harness/blob/ff4febfde1b317bfef4c4fb49151dbb6748500d6/src-tauri/crates/listing-inbox/src/store.rs#L336-L448) distinguishes admission and grant consumption from a listing commit. An older receiver cannot give a grant for an operation it has never seen, even with an empty inbox. A newer receiver records the Check first, so it can verify such an operation and refuse a late copy of the original send. For an admitted uncommitted operation, a fresh empty STATUS can issue a grant. Converting its exchange to SUBMIT while another listing is waiting can consume that grant without committing a listing. Conversely a commit can survive a lost reply. Render only what the current operation’s verified reply establishes. Keep attempted transport, grant use, committed record, receipt and visible outcome separately attributable.
 
 ## Package impact
 

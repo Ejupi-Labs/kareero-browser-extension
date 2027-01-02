@@ -1764,7 +1764,7 @@ test('returning from Retry exposes the same Check with its finished Firefox resu
     reply.resolve(result(outcome)); await settling; popup.reveal();
     const expected = {
       UNCONFIRMED: 'Couldn’t confirm this send. Check Kareero before trying again.',
-      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      OCCUPIED_DIFFERENT: 'A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.',
       COMMITTED: 'This send reached Kareero on this device.\nOpen Browser inbox in Kareero.',
     }[outcome];
     assert.deepEqual(descriptions, [['Retrying this send…', true], [expected, false]]);
@@ -3785,6 +3785,155 @@ test('the current read, the only checkable attempt and an earlier receipt have d
   });
 });
 
+const certified = (extra = {}) => deliveryState('VERIFIED_EMPTY_NOT_COMMITTED', {
+  canCheck: true, canSend: true, currentSlot: {state: 'EMPTY', checkedAt}, ...extra,
+});
+const notRecordedText = 'This send was not recorded and no listing was waiting at the last check.';
+
+test('a send verified as not recorded asks for a reading, then offers Send for it', async () => {
+  const d = deliveryFixture({load: async () => deliveryState('UNCONFIRMED', {canCheck: true}), check: async () => certified()});
+  const f = setup({delivery: d.client}); await flush();
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.message, `Previous send: ${notRecordedText} Read a listing to start a new send.`);
+  assert.equal(f.states.at(-1).delivery.send, false);
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, `Previous send: ${notRecordedText} You can send this listing.`);
+  assert.equal(f.states.at(-1).delivery.send, true);
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  f.controller.dispose();
+});
+
+test('a send verified as not recorded offers only Retry for its own preview, then asks for a new reading', async () => {
+  const d = deliveryFixture({check: async token => certified({operationToken: token, canRetry: true, retryToken})});
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read();
+  await f.controller.send(); await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.message, notRecordedText);
+  assert.equal(f.states.at(-1).delivery.retry, true);
+  assert.equal(f.states.at(-1).delivery.send, false);
+  f.events.updated.emit(tab.id, {status: 'loading'});
+  assert.equal(f.states.at(-1).delivery.message, `Previous send: ${notRecordedText} Read a listing to start a new send.`);
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  assert.equal(f.states.at(-1).delivery.send, false);
+  f.controller.dispose();
+});
+
+test('a waiting listing says the checked send was not saved and what to do', async () => {
+  for (const [outcome, text] of [
+    ['OCCUPIED_DIFFERENT', 'A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.'],
+    ['IDENTICAL_ALREADY_WAITING', 'A matching listing was waiting in Kareero when this send was checked. Review the Browser inbox in Kareero, then check again.'],
+  ]) {
+    const d = deliveryFixture({check: async token => deliveryState(outcome, {canCheck: true, operationToken: token,
+      currentSlot: {state: 'OTHER', checkedAt}})});
+    const f = setup({delivery: d.client}); await flush(); await f.controller.read();
+    await f.controller.send(); await f.controller.check();
+    assert.equal(f.states.at(-1).delivery.message, text);
+    assert.equal(f.states.at(-1).delivery.send, false);
+    assert.equal(f.states.at(-1).delivery.retry, false);
+    f.controller.dispose();
+  }
+});
+
+test('a Check that cannot settle a send says to check again and how to go on if that stays', async () => {
+  const advice = 'Check again. If this stays, update Kareero and pair this browser again.';
+  const d = deliveryFixture();
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read(); await f.controller.send();
+  assert.equal(f.states.at(-1).delivery.message, 'Couldn’t confirm this send. Check Kareero before trying again.');
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.message, `Couldn’t confirm this send. ${advice}`);
+  assert.equal(f.states.at(-1).delivery.check, true);
+  f.events.updated.emit(tab.id, {status: 'loading'}); await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, `Previous send: Couldn’t confirm the previous send. ${advice}`);
+  f.controller.dispose();
+});
+
+test('a send held back because the page changed asks for a Check after the new reading', async () => {
+  let sends = 0;
+  const d = deliveryFixture({
+    load: async () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true}),
+    check: async () => certified({operationToken: previousOperation}),
+    send: async () => { sends++; return deliveryState('STALE_PREVIEW', {operationToken: previousOperation, canCheck: true}); },
+  });
+  const f = setup({delivery: d.client}); await flush();
+  await f.controller.check(); await f.controller.read(); await f.controller.send();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This preview couldn’t be sent. Read the listing again before trying.');
+  await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, 'Check the previous send before sending this listing.');
+  assert.equal(f.states.at(-1).delivery.previous, true);
+  assert.equal(f.states.at(-1).delivery.send, false);
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  assert.equal(f.states.at(-1).delivery.check, true);
+  await f.controller.send(); assert.equal(sends, 1);
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.send, true);
+  f.controller.dispose();
+});
+
+test('a Check that cannot see the inbox after a receipt says to check again and how to go on if that stays', async () => {
+  const held = {operationToken: previousOperation, received: true, canCheck: true};
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', held),
+    check: async () => deliveryState('RECORDED_FOR_THIS_SEND', {...held, currentSlot: {state: 'UNKNOWN', checkedAt: null}}),
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This send reached Kareero. Check the previous send before sending this listing.');
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This send reached Kareero on this device. We can’t confirm whether a listing is waiting for review right now. Check again. If this stays, update Kareero and pair this browser again.');
+  assert.equal(f.states.at(-1).delivery.send, false);
+  assert.equal(f.states.at(-1).delivery.check, true);
+  f.controller.dispose();
+});
+
+test('reading after a send was not recorded changes the spoken result once', async t => {
+  for (const [name, retry, pageChanged] of [
+    ['Retry not offered', false, true], ['Retry offered', true, false], ['Retry withdrawn by a page change', true, true],
+  ]) await t.test(name, async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('EMPTY', {canSend: true}),
+      send: ({operationToken}) => deliveryState('UNCONFIRMED', {operationToken, canCheck: true}),
+      check: ({operationToken}) => certified({operationToken, ...(retry && {canRetry: true, retryToken})}),
+    });
+    const message = popup.elements.get('delivery-message');
+    await popup.press('send'); await popup.press('check');
+    if (pageChanged) {
+      popup.setDocument('document-b'); popup.events.updated.emit(5, {status: 'loading'});
+      assert.equal(message.textContent, `${notRecordedText} Read a listing to start a new send.`);
+    } else assert.equal(message.textContent, notRecordedText);
+    const texts = [];
+    const text = Object.getOwnPropertyDescriptor(message, 'textContent');
+    Object.defineProperty(message, 'textContent', {...text, set(value) { texts.push(value); text.set.call(this, value); }});
+    await popup.press('read');
+    const changes = texts.filter((value, index) => value !== texts[index - 1]);
+    assert.deepEqual(changes, [`${notRecordedText} You can send this listing.`]);
+    assert.equal(popup.elements.get('previous-send').hidden, false);
+  });
+});
+
+test('checking a send that was not recorded keeps Check focused and says the result once', async t => {
+  for (const firefox of [false, true]) await t.test(firefox ? 'Firefox' : 'Chromium', async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true}),
+      check: ({operationToken}) => certified({operationToken}),
+    }, firefox ? {firefoxPermission: {getAll: async () => firefoxGrants, request: () => assert.fail('Check requested permission'),
+      onRemoved: event(), onAdded: event()}} : {});
+    const [check, send, retry, message] = ['check', 'send', 'retry', 'delivery-message'].map(id => popup.elements.get(id));
+    const notices = [], texts = [];
+    popup.doc.ariaNotify = text => notices.push(text);
+    const text = Object.getOwnPropertyDescriptor(message, 'textContent');
+    Object.defineProperty(message, 'textContent', {...text, set(value) { texts.push(value); text.set.call(this, value); }});
+    check.focus(); await popup.press('check'); popup.reveal();
+    const expected = `${notRecordedText} You can send this listing.`;
+    assert.equal(message.textContent, expected);
+    assert.equal(popup.elements.get('previous-send').hidden, false);
+    assert.deepEqual(texts.filter(value => value === expected), [expected]);
+    assert.deepEqual(notices, firefox ? [`Previous send. ${expected}`] : []);
+    assert.equal(popup.doc.activeElement, check);
+    assert.equal(send.hidden, false);
+    assert.equal(retry.hidden, true);
+    assert.equal(popup.nextTabTarget('backward'), send);
+  });
+});
+
 test('the smaller visual viewport includes the whole delivery result and its owned focus', async t => {
   const popup = await mountDeliveryPopup(t);
   const {boxes, doc, view, elements, scroll} = popup;
@@ -5780,7 +5929,7 @@ test('Firefox Check after Retry preserves the shared previous receipt and exact 
     const expected = {
       missing: 'This send was not recorded and no listing was waiting at the last check.',
       lost: 'This send reached Kareero on this device. The listing was waiting at the last check.\nOpen Browser inbox in Kareero.',
-      occupied: 'A listing was waiting in Kareero when this send was checked. Review Kareero before trying again.',
+      occupied: 'A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.',
     }[history];
     assert.equal(result.textContent, expected);
     assert.deepEqual(notices, [expected]);
@@ -6642,7 +6791,9 @@ test('both popup message adapters keep the original uncertain Lever operation th
       assertOdoo(reopened);
       await checkOnly(reopened);
       assert.match(reopened.elements.get('delivery-message').textContent, confirmed
-        ? /This send reached Kareero on this device/ : /This send was not recorded.*can’t retry the previous send/);
+        ? /This send reached Kareero on this device/ : /This send was not recorded and no listing was waiting at the last check\. You can send this listing\./);
+      if (!confirmed) assert.equal(reopened.elements.get('send').hidden, false);
+      assert.equal(reopened.elements.get('retry').hidden, true);
       assert.deepEqual(first.calls, ['load', 'send', 'check']);
       assert.deepEqual(reopened.calls, ['load', 'check']);
       assert.deepEqual(requests.map(({kind}) => kind), ['LISTING_SUPPORT', 'SUBMIT', 'STATUS', 'STATUS']);
