@@ -151,6 +151,7 @@ Kareero on the desktop can be stopped while it saves, or a send can fail to reac
 | What happened to the send | Answer to a Check | Popup says | Next step |
 | --- | --- | --- | --- |
 | Held back before it left the browser | Not asked | This send didn’t reach Kareero. | Send |
+| Held back because the page changed, and the earlier send must be checked again | Not asked | This preview couldn’t be sent. Read the listing again before trying. After the reading: Check the previous send before sending this listing. | Read, Check, then Send |
 | Never reached Kareero, stopped while saving, or could not be saved | Not recorded, inbox empty | A | Same popup: Retry. Another reading: Send |
 | Older than 24 hours, or the computer clock changed | Not recorded, inbox empty | A | Send. Retry only while the approval is less than 24 hours old |
 | Any unsaved send while another listing waits | Another listing waits | B | File that listing in Kareero, Check, then Send |
@@ -161,9 +162,10 @@ Kareero on the desktop can be stopped while it saves, or a send can fail to reac
 
 | | When | Text |
 | --- | --- | --- |
-| A | Verified as not recorded | “This send was not recorded and no listing was waiting at the last check.” With another listing read, add “You can send this listing.” With nothing read and no Retry, add “Read a listing to start a new send.” With Retry, add nothing. |
+| A | Verified as not recorded | “This send was not recorded and no listing was waiting at the last check.” With another listing read, add “You can send this listing.” With nothing read and no Retry, add “Read a listing to start a new send.” With Retry, add nothing. A Read that begins while Retry is offered adds nothing until it ends. |
 | B | Another listing waits | “A listing was waiting in Kareero when this send was checked, so this one was not saved. Review the Browser inbox in Kareero, then check again.” For an identical listing: “A matching listing was waiting in Kareero when this send was checked. Review the Browser inbox in Kareero, then check again.” |
 | D | A Check could not settle it | “Couldn’t confirm this send. Check again. If this stays, update Kareero and pair this browser again.” With another listing read, say “the previous send”. When the reply still saw the inbox, keep the sentence that says whether a listing was waiting. |
+| D with a receipt | A Check could not settle the inbox, and another listing is read | “This send reached Kareero on this device.” Then the sentence about the inbox, then “Check again. If this stays, update Kareero and pair this browser again.” |
 
 Each answer replaces the visible result once. Keyboard focus stays on Check, and a newly offered Send or Retry is reached in the ordinary Tab order. Permission, focus and announcement rules in FR-003 to FR-005 are unchanged.
 
@@ -173,4 +175,4 @@ An installed Kareero that does not keep a record of a Check answers as before. I
 
 | Criterion | Pass condition |
 | --- | --- |
-| **SC-007** | In `tests/listing-delivery.test.mjs` a verified answer allows exactly one newly reviewed send, for an attempt of 30 hours, after a background restart, in a second popup on another page and with a retained receipt whose data was removed. An answer with a different receipt allows nothing. In `tests/popup.test.mjs` texts A, B and D appear as above, exactly one of Send and Retry is offered, focus stays on Check and the changed result is announced once. |
+| **SC-007** | In `tests/listing-delivery.test.mjs` a verified answer allows exactly one newly reviewed send, for an attempt of 30 hours, after a background restart, in a second popup on another page and with a retained receipt whose data was removed. An answer with a different receipt allows nothing. In `tests/popup.test.mjs` texts A, B and D appear as above, exactly one of Send and Retry is offered, focus stays on Check and the changed result is announced once. A Check that sees a waiting listing allows nothing. After a send held back because the page changed, a new reading says to check the previous send. A Read that begins without Retry leaves the result unchanged while it runs. |
