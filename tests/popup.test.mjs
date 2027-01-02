@@ -3847,6 +3847,66 @@ test('a Check that cannot settle a send says to check again and how to go on if 
   f.controller.dispose();
 });
 
+test('a send held back because the page changed asks for a Check after the new reading', async () => {
+  let sends = 0;
+  const d = deliveryFixture({
+    load: async () => deliveryState('UNCONFIRMED', {operationToken: previousOperation, canCheck: true}),
+    check: async () => certified({operationToken: previousOperation}),
+    send: async () => { sends++; return deliveryState('STALE_PREVIEW', {operationToken: previousOperation, canCheck: true}); },
+  });
+  const f = setup({delivery: d.client}); await flush();
+  await f.controller.check(); await f.controller.read(); await f.controller.send();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This preview couldn’t be sent. Read the listing again before trying.');
+  await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, 'Check the previous send before sending this listing.');
+  assert.equal(f.states.at(-1).delivery.previous, true);
+  assert.equal(f.states.at(-1).delivery.send, false);
+  assert.equal(f.states.at(-1).delivery.retry, false);
+  assert.equal(f.states.at(-1).delivery.check, true);
+  await f.controller.send(); assert.equal(sends, 1);
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.send, true);
+  f.controller.dispose();
+});
+
+test('a Check that cannot see the inbox after a receipt says to check again and how to go on if that stays', async () => {
+  const held = {operationToken: previousOperation, received: true, canCheck: true};
+  const d = deliveryFixture({
+    load: async () => deliveryState('RECORDED_FOR_THIS_SEND', held),
+    check: async () => deliveryState('RECORDED_FOR_THIS_SEND', {...held, currentSlot: {state: 'UNKNOWN', checkedAt: null}}),
+  });
+  const f = setup({delivery: d.client}); await flush(); await f.controller.read();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This send reached Kareero. Check the previous send before sending this listing.');
+  await f.controller.check();
+  assert.equal(f.states.at(-1).delivery.message, 'Previous send: This send reached Kareero on this device. We can’t confirm whether a listing is waiting for review right now. Check again. If this stays, update Kareero and pair this browser again.');
+  assert.equal(f.states.at(-1).delivery.send, false);
+  assert.equal(f.states.at(-1).delivery.check, true);
+  f.controller.dispose();
+});
+
+test('reading after a send was not recorded changes the spoken result once', async t => {
+  for (const retry of [false, true]) await t.test(retry ? 'Retry offered' : 'Retry not offered', async subtest => {
+    const popup = await mountDeliveryPopup(subtest, {
+      load: () => deliveryState('EMPTY', {canSend: true}),
+      send: ({operationToken}) => deliveryState('UNCONFIRMED', {operationToken, canCheck: true}),
+      check: ({operationToken}) => certified({operationToken, ...(retry && {canRetry: true, retryToken})}),
+    });
+    const message = popup.elements.get('delivery-message');
+    await popup.press('send'); await popup.press('check');
+    if (!retry) {
+      popup.setDocument('document-b'); popup.events.updated.emit(5, {status: 'loading'});
+      assert.equal(message.textContent, `${notRecordedText} Read a listing to start a new send.`);
+    } else assert.equal(message.textContent, notRecordedText);
+    const texts = [];
+    const text = Object.getOwnPropertyDescriptor(message, 'textContent');
+    Object.defineProperty(message, 'textContent', {...text, set(value) { texts.push(value); text.set.call(this, value); }});
+    await popup.press('read');
+    const changes = texts.filter((value, index) => value !== texts[index - 1]);
+    assert.deepEqual(changes, [`${notRecordedText} You can send this listing.`]);
+    assert.equal(popup.elements.get('previous-send').hidden, false);
+  });
+});
+
 test('checking a send that was not recorded keeps Check focused and says the result once', async t => {
   for (const firefox of [false, true]) await t.test(firefox ? 'Firefox' : 'Chromium', async subtest => {
     const popup = await mountDeliveryPopup(subtest, {

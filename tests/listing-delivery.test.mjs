@@ -1316,6 +1316,29 @@ test('permission to replace is forgotten with the background script until anothe
   assert.deepEqual(h.outbound.map(sent => sent.kind), ['SUBMIT', 'STATUS', 'STATUS']);
 });
 
+test('a send held back because the page changed leaves a Check as the next step', async t => {
+  const surface = await popupSurface(sent => sent.kind === 'STATUS'
+    ? answer(sent, 'VERIFIED_EMPTY_NOT_COMMITTED', { currentSlot: freshEmpty(), retryExchangeId: id(80) })
+    : undefined, [operationId, id(60), id(61)]);
+  const { calls, controller, view, faults, setObservedAt } = surface;
+  t.after(() => controller.dispose());
+  await controller.read();
+  await controller.send();
+  await controller.check();
+  setObservedAt(observedCheck);
+  await controller.read();
+  faults.finalWitness = true;
+  await controller.send();
+  faults.finalWitness = false;
+  await controller.read();
+  assert.equal(view().delivery.send, false);
+  assert.equal(view().delivery.check, true);
+  assert.equal(view().delivery.message, 'Check the previous send before sending this listing.');
+  await controller.check();
+  assert.equal(view().delivery.send, true);
+  assert.deepEqual(calls.map(call => call.kind), ['SUBMIT', 'STATUS', 'STATUS']);
+});
+
 test('a second popup on another page sends its own listing after checking the lost one', async t => {
   const next = id(60);
   const surface = await popupSurface(sent => {
@@ -1343,6 +1366,22 @@ test('a second popup on another page sends its own listing after checking the lo
     [['SUBMIT', operationId], ['STATUS', operationId], ['SUBMIT', next]]);
   assert.equal(calls[2].payload.title, 'Synthetic Field Coordinator');
   assert.match(view().delivery.message, /reached Kareero/);
+});
+
+test('a Check that sees a waiting listing permits nothing', async t => {
+  const other = { state: 'OTHER', checkedAt: observedCheck };
+  for (const [name, reply] of [['another listing', sent => answer(sent, 'OCCUPIED_DIFFERENT', { currentSlot: other })],
+    ['a receipt with an occupied inbox', sent => answer(sent, 'RECORDED_FOR_THIS_SEND', { ...commit, currentSlot: other })]]) {
+    await t.test(name, async () => {
+      const h = harness();
+      h.host(() => null);
+      await h.broker(message('send', capture));
+      h.host(reply);
+      assert.equal((await h.broker(message('check'))).canSend, false);
+      assert.equal((await h.broker(message('send', otherPage, null, id(60)))).canSend, false);
+      assert.deepEqual(h.outbound.map(sent => sent.kind), ['SUBMIT', 'STATUS']);
+    });
+  }
 });
 
 test('a held receipt stays true when Kareero no longer has the listing, and the attempt can be replaced', async () => {
