@@ -3885,7 +3885,9 @@ test('a Check that cannot see the inbox after a receipt says to check again and 
 });
 
 test('reading after a send was not recorded changes the spoken result once', async t => {
-  for (const retry of [false, true]) await t.test(retry ? 'Retry offered' : 'Retry not offered', async subtest => {
+  for (const [name, retry, pageChanged] of [
+    ['Retry not offered', false, true], ['Retry offered', true, false], ['Retry withdrawn by a page change', true, true],
+  ]) await t.test(name, async subtest => {
     const popup = await mountDeliveryPopup(subtest, {
       load: () => deliveryState('EMPTY', {canSend: true}),
       send: ({operationToken}) => deliveryState('UNCONFIRMED', {operationToken, canCheck: true}),
@@ -3893,7 +3895,7 @@ test('reading after a send was not recorded changes the spoken result once', asy
     });
     const message = popup.elements.get('delivery-message');
     await popup.press('send'); await popup.press('check');
-    if (!retry) {
+    if (pageChanged) {
       popup.setDocument('document-b'); popup.events.updated.emit(5, {status: 'loading'});
       assert.equal(message.textContent, `${notRecordedText} Read a listing to start a new send.`);
     } else assert.equal(message.textContent, notRecordedText);
